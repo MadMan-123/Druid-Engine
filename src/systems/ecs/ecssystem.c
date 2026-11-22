@@ -585,6 +585,11 @@ b8 generateArchetypeFiles(const c8 *projectDir,
 
     fprintf(sf, "// Optional render: define it, then use DRUID_SYSTEM_WITH_RENDER below instead.\n");
     fprintf(sf, "/*\nvoid %sRender(Archetype *arch, Renderer *r) { (void)arch; (void)r; }\n*/\n\n", camelCaseName);
+    // Three hint lines for touch handling; the full story is in druid.h above DRUID_SYSTEM.
+    fprintf(sf, "// Optional start, runs once: static void %sStart(Archetype *arch) { archetypeOnTriggerEnter(arch, onTouched); }\n", camelCaseName);
+    fprintf(sf, "//   then use DRUID_SYSTEM_WITH_START below (DRUID_SYSTEM_WITH_START_AND_RENDER with a render too).\n");
+    fprintf(sf, "// In a callback: %sChunk e = %sEntity(info->other); if (e.count == 0) return; ... entityDespawn(info->self);\n\n",
+            archetypeName, camelCaseName);
 
     // Init, Destroy, GetArchetype and druidGetECSSystem_<Name>. druid.h shows the
     // expansion to copy out if you need your own Init.

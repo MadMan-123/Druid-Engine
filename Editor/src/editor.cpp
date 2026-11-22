@@ -1221,6 +1221,11 @@ static void populateEcsArchetypes()
             continue;
         }
 
+        // The archetype exists and is empty: the same moment runtimeAddSystem calls init.
+        // The system keeps this pointer (and may register callbacks on it); the slot's address
+        // is fixed for the whole play session. Rows are copied in below, after init.
+        if (g_ecsSystems[a].init) g_ecsSystems[a].init(sysArch);
+
         g_ecsSceneMap[a] = matchCount > 0 ? (u32 *)calloc(matchCount, sizeof(u32)) : nullptr;
 
         // Build field mapping: for each system field, find a scene field with
@@ -1304,8 +1309,14 @@ static void populateEcsArchetypes()
                 fieldValuesApplyToRow(entityFieldValues + (u64)SCENE_FIELD_VALUES_SIZE * id, dllLayout,
                                       sysFields, fieldTypes, idx, label);
             }
-            // The pool already counted this row for buffered archetypes.
-            if (!isBufferedArch) sysArch->arena[0].count++;
+            // The pool already counted this row for buffered archetypes. A normal archetype keeps
+            // two counts, and removeEntityFromArchetype subtracts from the cached one: leaving it
+            // at 0 would make the first despawn wrap it around to 4 billion.
+            if (!isBufferedArch)
+            {
+                sysArch->arena[0].count++;
+                sysArch->cachedEntityCount++;
+            }
             // After the count, so the attach calls see a spawned row.
             attachStoreIdsFromScene(sysArch, idx, id);
             if (sysArch->bodyField < 0)
@@ -1342,6 +1353,44 @@ static void cleanupEcsArchetypes()
         free(g_ecsSceneMap[a]);
         g_ecsSceneMap[a] = nullptr;
         g_ecsArchEntityCount[a] = 0;
+    }
+}
+
+// A g_ecsSceneMap entry with no scene entity behind it: the entity was despawned during play
+// (entityDespawn), so its row is gone or now belongs to something spawned at runtime.
+static const u32 ECS_NO_SCENE_ENTITY = (u32)-1;
+
+// Told by entityApplyDespawns about every removal, so the scene-to-row table follows the
+// archetype instead of pointing at rows that are gone or have moved:
+//   - the removed row's scene entity loses its row (ecsSlotIDs -1) and is never synced again,
+//     so it stays hidden for the rest of the session (Stop restores it from the snapshot);
+//   - a swap-remove moved the last row into the hole, so that row's scene entity follows it.
+// The table keeps its length, and every entry is either still right or ECS_NO_SCENE_ENTITY,
+// so nothing indexes a row that no longer matches the archetype.
+static void onEcsEntityDespawned(Archetype *arch, u32 removedRow, u32 movedFromRow)
+{
+    for (u32 a = 0; a < MAX_ARCHETYPE_SYSTEMS; a++)
+    {
+        if (arch != &g_ecsArchetypes[a]) continue;
+
+        u32 *map    = g_ecsSceneMap[a];
+        u32  mapLen = g_ecsArchEntityCount[a];
+        if (!map) return;   // no scene entity of this archetype: only runtime spawns
+
+        if (removedRow < mapLen)
+        {
+            u32 removedScene = map[removedRow];
+            if (removedScene != ECS_NO_SCENE_ENTITY && ecsSlotIDs) ecsSlotIDs[removedScene] = (u32)-1;
+            map[removedRow] = ECS_NO_SCENE_ENTITY;
+        }
+        if (movedFromRow == ARCHETYPE_NO_ROW || movedFromRow >= mapLen) return;
+
+        // movedFromRow > removedRow, so removedRow is inside the table too.
+        u32 movedScene = map[movedFromRow];
+        map[movedFromRow] = ECS_NO_SCENE_ENTITY;
+        map[removedRow]   = movedScene;
+        if (movedScene != ECS_NO_SCENE_ENTITY && ecsSlotIDs) ecsSlotIDs[movedScene] = removedRow;
+        return;
     }
 }
 
@@ -1392,8 +1441,9 @@ static void syncEcsToScene()
             TransformID *ids = (TransformID *)sysFields[transformField];
             for (u32 idx = 0; idx < g_ecsArchEntityCount[a]; idx++)
             {
-                if (!transformIsValid(ids[idx])) continue;
                 u32 sceneID = g_ecsSceneMap[a][idx];
+                if (sceneID == ECS_NO_SCENE_ENTITY) continue;   // despawned: stays where it was
+                if (!transformIsValid(ids[idx])) continue;
                 Transform t = transformGet(ids[idx]);
                 positions[sceneID] = t.pos;
                 rotations[sceneID] = t.rot;
@@ -1404,6 +1454,7 @@ static void syncEcsToScene()
         for (u32 idx = 0; idx < g_ecsArchEntityCount[a]; idx++)
         {
             u32 sceneID = g_ecsSceneMap[a][idx];
+            if (sceneID == ECS_NO_SCENE_ENTITY) continue;
             for (u32 f = 0; f < sysLayout->count && f < PREFAB_UI_MAX_FIELDS; f++)
             {
                 i32 sf = g_ecsFieldMap[a][f];
@@ -8806,6 +8857,8 @@ static void drawStoreEntityTable(Archetype *arch, const c8 *tableId)
 
 static u32 archetypeRowCount(const Archetype *arch)
 {
+    // A pool's chunk count is a high-water mark: despawned rows stay below it. Count the live ones.
+    if (FLAG_CHECK(arch->flags, ARCH_BUFFERED)) return arch->cachedEntityCount;
     u32 count = 0;
     for (u32 c = 0; c < arch->activeChunkCount; c++)
         count += arch->arena[c].count;
@@ -9141,9 +9194,9 @@ void doBuildAndRun()
             g_ecsSystems[a] = sys;
             g_ecsSystemLoaded[a] = true;
             g_ecsSystemCount++;
-            // The slot's address is fixed, so the system can keep this pointer
-            // even though the archetype itself is filled in afterwards.
-            if (sys.init) sys.init(&g_ecsArchetypes[a]);
+            // init is NOT called here: populateEcsArchetypes (below) destroys, zeroes and
+            // re-creates the archetype slot, which would wipe whatever init registered on it
+            // (collision callbacks, trigger flag). It calls init once the archetype exists.
             INFO("Loaded ECS system: %s", g_archRegistry.entries[a].name);
         }
         else
@@ -9155,6 +9208,7 @@ void doBuildAndRun()
     // Create per-system archetypes so each ECS system only touches its own
     // entities (those with a matching archetypeID in the scene).
     populateEcsArchetypes();
+    entitySetDespawnObserver(onEcsEntityDespawned);
 
     // Physics world with the game's configured gravity and timestep. It simulates every
     // body in the body store: the archetype rows got theirs in populateEcsArchetypes,
@@ -9190,7 +9244,9 @@ void doStopGame()
     physShutdown();
 
     // Destroy per-system archetypes (must happen while DLL is still loaded
-    // since the layouts belong to the DLL).
+    // since the layouts belong to the DLL). This also drops their queued despawns and
+    // zeroes their collision callbacks, so nothing points into the DLL after it unloads.
+    entitySetDespawnObserver(NULL);
     cleanupEcsArchetypes();
 
     if (g_gameDLL.loaded)
@@ -11292,6 +11348,372 @@ static void selfTestUnsavedBlock(u32 frame, u32 blockStart)
 }
 
 //---------------------------------------------------------------------------------------------------------------------
+// Block 5: entityDespawn, <name>Entity and a callback registered in start, through the editor's play mode.
+// Needs the project's Player (with a Score field), a pooled Pickup (trigger: gives the Player a point and
+// despawns itself) and a normal Coin archetype. Pickup A sits under the falling Player; pickup B does not
+// get touched. The block plays twice: the second Play has a freshly loaded game DLL.
+//
+// The editor's frame rate varies a lot from run to run, and physics follows the wall clock, so the
+// play part waits for what it needs (the Player landed, then a settle time) instead of counting frames.
+
+static const u32 PICKUP_STEP_BUILD      = 0;
+static const u32 PICKUP_STEP_SAVE       = 3;     // only when DRUID_EDITOR_SELFTEST_PICKUP_SCENE names a file
+static const u32 PICKUP_STEP_EDIT_SHOT  = 6;
+static const u32 PICKUP_STEP_PLAY_1     = 8;
+static const u32 PICKUP_FRAMES_BEFORE   = 6;     // play frames before the "before" picture: the Player is still high
+static const f32 PICKUP_LANDED_Y        = 1.05f; // the Player rests at about 1.0
+static const f64 PICKUP_LAND_TIMEOUT_S  = 20.0;
+static const f64 PICKUP_SETTLE_S        = 1.5;   // after landing: long enough for a wrong second point to show
+static const u32 PICKUP_SETTLE_FRAMES   = 30;
+static const f64 PICKUP_LOG_EVERY_S     = 0.5;
+static const f64 PICKUP_BLOCK_TIMEOUT_S = 180.0;
+static const u32 PICKUP_COIN_FRAMES     = 4;     // frames from the coin despawns to the check
+static b8 g_selfTestPickupDone = false;          // the self-test exits when this is true
+
+typedef enum
+{
+    PICKUP_PHASE_EDIT,
+    PICKUP_PHASE_STARTING,
+    PICKUP_PHASE_BEFORE,
+    PICKUP_PHASE_FALLING,
+    PICKUP_PHASE_SETTLING,
+    PICKUP_PHASE_COINS,
+    PICKUP_PHASE_STOPPING,
+    PICKUP_PHASE_DONE
+} PickupPhase;
+
+static u32 selfTestArchetypeIndex(const c8 *name)
+{
+    for (u32 a = 0; a < g_archRegistry.count; a++)
+    {
+        if (strcmp(g_archRegistry.entries[a].name, name) == 0) return a;
+    }
+    return (u32)-1;
+}
+
+// One scene entity of the pickup block: a box (or monkey) of an archetype, static, at a place.
+static u32 selfTestAddOfArchetype(const c8 *name, const c8 *model, u32 archID, Vec3 position, Vec3 scale,
+                                  u32 bodyType)
+{
+    u32 id = addSceneEntity(name, model, SCENE_COLLIDER_BOX);
+    if (id == NO_ENTITY) return NO_ENTITY;
+    positions[id] = position;
+    scales[id]    = scale;
+    if (physicsBodyTypes) physicsBodyTypes[id] = bodyType;
+    archetypeIDs[id] = archID;
+    return id;
+}
+
+// The Player's live Score, read the way the Inspector's Runtime values do.
+static b8 selfTestPlayerScore(u32 playerArch, u32 playerEntity, u32 *outScore)
+{
+    u32 size = 0;
+    void *value = liveFieldValue(playerArch, playerEntity, "Score", &size);
+    if (!value || size != sizeof(u32)) return false;
+    memcpy(outScore, value, sizeof(u32));
+    return true;
+}
+
+// What the engine says, what the Runtime tab prints, and what the editor's scene-to-row table says
+// about one archetype's scene entities. All three must agree.
+typedef struct
+{
+    u32 live;       // archetypeEntityCount: entities that exist
+    u32 tabRows;    // archetypeRowCount: the number the Runtime tab prints in its header
+    u32 withRow;    // listed scene entities that still have a running row
+} PickupCounts;
+
+static PickupCounts selfTestPickupCounts(u32 archID, const u32 *sceneEntities, u32 sceneEntityCount)
+{
+    PickupCounts counts = {0, 0, 0};
+    Archetype *arch = &g_ecsArchetypes[archID];
+    if (!arch->arena) return counts;
+    counts.live    = archetypeEntityCount(arch);
+    counts.tabRows = archetypeRowCount(arch);
+    for (u32 i = 0; i < sceneEntityCount; i++)
+    {
+        if (liveRowOfEntity(archID, sceneEntities[i]) != (u32)-1) counts.withRow++;
+    }
+    return counts;
+}
+
+static void selfTestPickupLog(const c8 *tag, u32 playerArch, u32 playerEntity, u32 pickupArch,
+                              const u32 *pickups, u32 pickupCount, u32 *outScore, PickupCounts *outCounts)
+{
+    u32 score = (u32)-1;
+    if (!selfTestPlayerScore(playerArch, playerEntity, &score))
+        ERROR("selftest: pickup [%s]: cannot read the Player's Score", tag);
+    PickupCounts counts = selfTestPickupCounts(pickupArch, pickups, pickupCount);
+    INFO("selftest: pickup [%s]: Player score %u, live pickups %u, Runtime tab rows %u, scene pickups with a row %u",
+         tag, score, counts.live, counts.tabRows, counts.withRow);
+    *outScore  = score;
+    *outCounts = counts;
+}
+
+typedef struct
+{
+    PickupPhase phase;
+    u32 run;            // 0 = first Play, 1 = second
+    u32 frames;         // frames since the phase began
+    f64 phaseStart;     // wall clock, seconds
+    f64 lastLog;
+} PickupState;
+
+static void selfTestPickupEnter(PickupState *state, PickupPhase next, f64 now)
+{
+    state->phase      = next;
+    state->frames     = 0;
+    state->phaseStart = now;
+    state->lastLog    = now;
+}
+
+static void selfTestPickupBlock(u32 frame, u32 blockStart, const c8 *outDir)
+{
+    if (frame < blockStart || g_selfTestPickupDone) return;
+    u32 step = frame - blockStart;
+
+    const Vec3 PLAYER_START   = {0.0f, 5.0f, 0.0f};       // falls onto pickup A
+    const Vec3 PICKUP_A_POS   = {0.0f, 1.0f, 0.0f};
+    const Vec3 PICKUP_B_POS   = {4.0f, 1.0f, 3.0f};
+    const Vec3 PICKUP_SCALE   = {0.6f, 0.6f, 0.6f};
+    const Vec3 COIN_POS[3]    = {{-3.0f, 1.0f, -4.0f}, {0.0f, 1.0f, -4.0f}, {3.0f, 1.0f, -4.0f}};
+    const Vec3 EDITOR_EYE     = {-8.0f, 6.0f, 11.0f};
+    const Vec3 EDITOR_TARGET  = {0.0f, 1.0f, 0.0f};
+
+    static PickupState state = {PICKUP_PHASE_EDIT, 0, 0, 0.0, 0.0};
+    static f64 blockStartTime = 0.0;
+    static u32 playerEntity = NO_ENTITY;
+    static u32 pickups[2]   = {NO_ENTITY, NO_ENTITY};
+    static u32 coins[3]     = {NO_ENTITY, NO_ENTITY, NO_ENTITY};
+    static u32 playerArch   = (u32)-1;
+    static u32 pickupArch   = (u32)-1;
+    static u32 coinArch     = (u32)-1;
+    static u32 builtEntityCount = 0;
+    static const void *callbackFirstPlay = NULL;
+
+    f64 now = ImGui::GetTime();
+    u32 score = 0;
+    PickupCounts counts = {0, 0, 0};
+    c8 text[160];
+
+    if (step == PICKUP_STEP_BUILD)
+    {
+        blockStartTime = now;
+        playerArch = selfTestArchetypeIndex("Player");
+        pickupArch = selfTestArchetypeIndex("Pickup");
+        coinArch   = selfTestArchetypeIndex("Coin");
+        if (playerArch == (u32)-1 || pickupArch == (u32)-1 || coinArch == (u32)-1)
+        {
+            ERROR("selftest: pickup: the project needs Player, Pickup and Coin archetypes; this block is skipped");
+            g_selfTestPickupDone = true;
+            return;
+        }
+        entityCount = 0;
+        sceneArchetype.arena[0].count = 0;
+        addSceneFloor();
+        playerEntity = selfTestAddOfArchetype("Player", "Box", playerArch, PLAYER_START, {1.0f, 1.0f, 1.0f},
+                                              PHYS_BODY_DYNAMIC);
+        pickups[0] = selfTestAddOfArchetype("Pickup A", SAMECAM_MODEL, pickupArch, PICKUP_A_POS, PICKUP_SCALE, PHYS_BODY_STATIC);
+        pickups[1] = selfTestAddOfArchetype("Pickup B", SAMECAM_MODEL, pickupArch, PICKUP_B_POS, PICKUP_SCALE, PHYS_BODY_STATIC);
+        for (u32 i = 0; i < 3; i++)
+            coins[i] = selfTestAddOfArchetype("Coin", "Box", coinArch, COIN_POS[i], {0.5f, 0.5f, 0.5f}, PHYS_BODY_STATIC);
+        syncSceneArchetypeHashesFromIDs();
+        builtEntityCount = entityCount;
+
+        currentInspectorState = EMPTY_VIEW;
+        manipulateTransform   = false;
+        ImGui::SetWindowFocus("Viewport");
+        selfTestAimAt(EDITOR_EYE, EDITOR_TARGET);
+        INFO("selftest: pickup: scene built, %u entities (Player %u, pickups %u and %u, coins %u %u %u)",
+             entityCount, playerEntity, pickups[0], pickups[1], coins[0], coins[1], coins[2]);
+    }
+    if (playerEntity == NO_ENTITY || pickups[0] == NO_ENTITY || pickups[1] == NO_ENTITY)
+    {
+        ERROR("selftest: pickup: the scene could not be built; this block is skipped");
+        g_selfTestPickupDone = true;
+        return;
+    }
+    if (now - blockStartTime > PICKUP_BLOCK_TIMEOUT_S)
+    {
+        selfTestCheck(false, "pickup: the block finished in time");
+        g_selfTestPickupDone = true;
+        return;
+    }
+    state.frames++;
+    const c8 *runTag = state.run == 0 ? "play 1" : "play 2";
+
+    // A saved copy of the scene, so the standalone exe can run the same one.
+    if (step == PICKUP_STEP_SAVE)
+    {
+        const c8 *scenePath = getenv("DRUID_EDITOR_SELFTEST_PICKUP_SCENE");
+        if (scenePath && scenePath[0] != '\0')
+        {
+            snprintf(scenePathBuffer, sizeof(scenePathBuffer), "%s", scenePath);
+            c8 why[256];
+            selfTestCheck(editorSaveCurrentScene(why, sizeof(why)), "pickup: the scene was saved for the standalone run");
+        }
+    }
+    if (step == PICKUP_STEP_EDIT_SHOT) selfTestSaveViewport(outDir, "selftest_pickup_edit.bmp");
+
+    if (state.phase == PICKUP_PHASE_EDIT)
+    {
+        if (step == PICKUP_STEP_PLAY_1)
+        {
+            doBuildAndRun();
+            selfTestPickupEnter(&state, PICKUP_PHASE_STARTING, now);
+        }
+        return;
+    }
+
+    if (state.phase == PICKUP_PHASE_STARTING)
+    {
+        if (state.frames != 2) return;
+        Archetype *arch = &g_ecsArchetypes[pickupArch];
+        INFO("selftest: pickup [%s]: callback %p, trigger flag %d", runTag, (const void *)arch->cbs.onTriggerEnter,
+             (int)arch->isTrigger);
+        snprintf(text, sizeof(text), "pickup %s: pickupStart registered the trigger callback and the trigger flag", runTag);
+        selfTestCheck(arch->cbs.onTriggerEnter != NULL && arch->isTrigger, text);
+        if (state.run == 0)
+            callbackFirstPlay = (const void *)arch->cbs.onTriggerEnter;
+        else
+            INFO("selftest: pickup: callback address play 1 %p, play 2 %p (a fresh DLL; the score below shows it fires once)",
+                 callbackFirstPlay, (const void *)arch->cbs.onTriggerEnter);
+        selfTestPickupEnter(&state, PICKUP_PHASE_BEFORE, now);
+        return;
+    }
+
+    if (state.phase == PICKUP_PHASE_BEFORE)
+    {
+        if (state.frames != PICKUP_FRAMES_BEFORE) return;
+        selfTestPickupLog(runTag, playerArch, playerEntity, pickupArch, pickups, 2, &score, &counts);
+        snprintf(text, sizeof(text), "pickup %s before the touch: score 0, 2 live pickups, tab and table agree", runTag);
+        selfTestCheck(score == 0 && counts.live == 2 && counts.tabRows == 2 && counts.withRow == 2, text);
+        selfTestSaveViewport(outDir, state.run == 0 ? "selftest_pickup_before_1.bmp" : "selftest_pickup_before_2.bmp");
+        selfTestSaveGameView(outDir, state.run == 0 ? "selftest_pickup_game_before_1.bmp" : "selftest_pickup_game_before_2.bmp");
+        selfTestPickupEnter(&state, PICKUP_PHASE_FALLING, now);
+        return;
+    }
+
+    if (state.phase == PICKUP_PHASE_FALLING)
+    {
+        // Progress lines, so a wrong count on the way down shows (a score of 2 would appear here).
+        if (now - state.lastLog >= PICKUP_LOG_EVERY_S)
+        {
+            state.lastLog = now;
+            selfTestPickupLog(runTag, playerArch, playerEntity, pickupArch, pickups, 2, &score, &counts);
+            INFO("selftest: pickup [%s]: Player y %.2f", runTag, positions[playerEntity].y);
+            if (score > 1) ERROR("selftest: pickup [%s]: the score went past 1", runTag);
+        }
+        b8 landed   = positions[playerEntity].y <= PICKUP_LANDED_Y;
+        b8 timedOut = now - state.phaseStart > PICKUP_LAND_TIMEOUT_S;
+        if (timedOut)
+        {
+            snprintf(text, sizeof(text), "pickup %s: the Player landed in time", runTag);
+            selfTestCheck(false, text);
+        }
+        if (landed || timedOut) selfTestPickupEnter(&state, PICKUP_PHASE_SETTLING, now);
+        return;
+    }
+
+    if (state.phase == PICKUP_PHASE_SETTLING)
+    {
+        if (now - state.phaseStart < PICKUP_SETTLE_S || state.frames < PICKUP_SETTLE_FRAMES) return;
+        selfTestPickupLog(runTag, playerArch, playerEntity, pickupArch, pickups, 2, &score, &counts);
+        snprintf(text, sizeof(text), "pickup %s: the Player rests at y about 1.00 (%.3f)", runTag, positions[playerEntity].y);
+        selfTestCheck(fabsf(positions[playerEntity].y - 1.0f) < 0.05f, text);
+        snprintf(text, sizeof(text), "pickup %s after the touch: score exactly 1, 1 live pickup, tab and table agree", runTag);
+        selfTestCheck(score == 1 && counts.live == 1 && counts.tabRows == 1 && counts.withRow == 1, text);
+        snprintf(text, sizeof(text), "pickup %s: A is gone, B still runs", runTag);
+        selfTestCheck(liveRowOfEntity(pickupArch, pickups[0]) == (u32)-1
+                      && liveRowOfEntity(pickupArch, pickups[1]) != (u32)-1, text);
+        snprintf(text, sizeof(text), "pickup %s: A has no slot any more (ecsSlotID -1)", runTag);
+        selfTestCheck(ecsSlotIDs && ecsSlotIDs[pickups[0]] == (u32)-1, text);
+        selfTestSaveViewport(outDir, state.run == 0 ? "selftest_pickup_after_1.bmp" : "selftest_pickup_after_2.bmp");
+        selfTestSaveGameView(outDir, state.run == 0 ? "selftest_pickup_game_after_1.bmp" : "selftest_pickup_game_after_2.bmp");
+        selfTestPickupEnter(&state, state.run == 0 ? PICKUP_PHASE_COINS : PICKUP_PHASE_STOPPING, now);
+        return;
+    }
+
+    // Normal (swap-remove) archetype: coin 0 and coin 2 of 3 go in the same frame, from normal code.
+    // Coin 1 then moves to row 0, and the editor's table has to follow it. The queue is applied by the
+    // next physics step.
+    if (state.phase == PICKUP_PHASE_COINS)
+    {
+        Archetype *arch = &g_ecsArchetypes[coinArch];
+        if (state.frames == 1)
+        {
+            INFO("selftest: pickup: coins before: %u live, rows of the scene coins %u %u %u", archetypeEntityCount(arch),
+                 liveRowOfEntity(coinArch, coins[0]), liveRowOfEntity(coinArch, coins[1]), liveRowOfEntity(coinArch, coins[2]));
+            snprintf(text, sizeof(text), "coins: 3 live before (%u)", archetypeEntityCount(arch));
+            selfTestCheck(archetypeEntityCount(arch) == 3 && archetypeRowCount(arch) == 3, text);
+            entityDespawn({arch, liveRowOfEntity(coinArch, coins[0])});
+            entityDespawn({arch, liveRowOfEntity(coinArch, coins[2])});
+        }
+        if (state.frames == 1 + PICKUP_COIN_FRAMES)
+        {
+            u32 rowOfMiddle = liveRowOfEntity(coinArch, coins[1]);
+            INFO("selftest: pickup: coins after: %u live, rows of the scene coins %u %u %u", archetypeEntityCount(arch),
+                 liveRowOfEntity(coinArch, coins[0]), rowOfMiddle, liveRowOfEntity(coinArch, coins[2]));
+            selfTestCheck(archetypeEntityCount(arch) == 1 && archetypeRowCount(arch) == 1,
+                          "coins: 1 of 3 left after two despawns in one frame");
+            selfTestCheck(liveRowOfEntity(coinArch, coins[0]) == (u32)-1 && liveRowOfEntity(coinArch, coins[2]) == (u32)-1
+                          && rowOfMiddle == 0, "coins: the middle coin moved to row 0, the others have no row");
+            selfTestCheck(ecsSlotIDs && ecsSlotIDs[coins[1]] == 0 && ecsSlotIDs[coins[0]] == (u32)-1
+                          && ecsSlotIDs[coins[2]] == (u32)-1, "coins: ecsSlotIDs follow the swap");
+            // The moved row really is the middle coin: its transform is where the scene put it.
+            if (rowOfMiddle != (u32)-1 && arch->transformField >= 0)
+            {
+                TransformID *ids = (TransformID *)getArchetypeFields(arch, 0)[arch->transformField];
+                Vec3 at = transformGetPosition(ids[rowOfMiddle]);
+                selfTestCheck(v3Mag(v3Sub(at, COIN_POS[1])) < 0.001f, "coins: row 0 is the middle coin (its transform)");
+                selfTestCheck(v3Mag(v3Sub(positions[coins[1]], COIN_POS[1])) < 0.001f
+                              && v3Mag(v3Sub(positions[coins[0]], COIN_POS[0])) < 0.001f,
+                              "coins: syncing to the scene moved nobody");
+            }
+            g_entitiesTabRequest     = ENTITIES_TAB_RUNTIME;
+            g_selfTestWindowShotName = "selftest_window_pickup_runtime.bmp";   // taken at the end of this frame
+        }
+        if (state.frames == 2 + PICKUP_COIN_FRAMES) selfTestPickupEnter(&state, PICKUP_PHASE_STOPPING, now);
+        return;
+    }
+
+    if (state.phase == PICKUP_PHASE_STOPPING)
+    {
+        if (state.frames == 1) doStopGame();
+        if (state.frames == 4)
+        {
+            Archetype *arch = &g_ecsArchetypes[pickupArch];
+            snprintf(text, sizeof(text), "pickup after Stop (%s): no callback pointer survives", runTag);
+            selfTestCheck(arch->cbs.onTriggerEnter == NULL && !arch->isTrigger, text);
+            snprintf(text, sizeof(text), "pickup after Stop (%s): the scene is back (%u entities, both pickups)", runTag, entityCount);
+            selfTestCheck(entityCount == builtEntityCount && isActive[pickups[0]] && isActive[pickups[1]]
+                          && positions[pickups[0]].x == PICKUP_A_POS.x && positions[pickups[0]].y == PICKUP_A_POS.y
+                          && positions[playerEntity].y == PLAYER_START.y, text);
+        }
+        if (state.frames == 6)
+        {
+            if (state.run == 0)
+            {
+                state.run = 1;
+                doBuildAndRun();
+                selfTestPickupEnter(&state, PICKUP_PHASE_STARTING, now);
+            }
+            else
+            {
+                selfTestPickupEnter(&state, PICKUP_PHASE_DONE, now);
+            }
+        }
+        return;
+    }
+
+    if (state.phase == PICKUP_PHASE_DONE)
+    {
+        selfTestCheck(g_ecsArchetypes[pickupArch].arena == NULL, "pickup: nothing is left running at the end of the block");
+        g_selfTestPickupDone = true;
+    }
+}
+
+//---------------------------------------------------------------------------------------------------------------------
 // Quit modes (DRUID_EDITOR_SELFTEST_QUIT): instead of the long run, build the Player scene, get
 // into a state, ask to quit the way the window close button does (editorRequestQuit), and
 // report what happened. "clean" and "play" must exit without the dialog; "dirty" and "playdirty"
@@ -11489,7 +11911,7 @@ static void editorSelfTestTick(void)
     const u32 FRAME_INSPECT_BLOCK  = FRAME_MARKER_BLOCK + MARKER_BLOCK_FRAMES;
     const u32 FRAME_MATERIAL_BLOCK = FRAME_INSPECT_BLOCK + INSPECT_BLOCK_FRAMES;
     const u32 FRAME_UNSAVED_BLOCK  = FRAME_MATERIAL_BLOCK + MAT_BLOCK_FRAMES;
-    const u32 FRAME_EXIT           = FRAME_UNSAVED_BLOCK + UNSAVED_BLOCK_FRAMES;
+    const u32 FRAME_PICKUP_BLOCK   = FRAME_UNSAVED_BLOCK + UNSAVED_BLOCK_FRAMES;   // runs until it says it is done
 
     if (frame == FRAME_BUILD_SCENE)
     {
@@ -11701,7 +12123,8 @@ static void editorSelfTestTick(void)
     selfTestInspectorBlock(frame, FRAME_INSPECT_BLOCK);
     selfTestMaterialBlock(frame, FRAME_MATERIAL_BLOCK, outDir);
     selfTestUnsavedBlock(frame, FRAME_UNSAVED_BLOCK);
-    if (frame == FRAME_EXIT)
+    selfTestPickupBlock(frame, FRAME_PICKUP_BLOCK, outDir);
+    if (frame >= FRAME_PICKUP_BLOCK && g_selfTestPickupDone)
     {
         selfTestSaveLog(outDir);
         exit(0);

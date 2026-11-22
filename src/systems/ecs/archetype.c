@@ -413,6 +413,41 @@ void archetypeSetCollisionCallbacks(Archetype *arch, CollisionCallbacks cbs)
     if (arch) arch->cbs = cbs;
 }
 
+// The four one-callback setters. A NULL archetype is a bug in the caller, so unlike the
+// two setters above they say so.
+static b8 callbackTargetIsValid(Archetype *arch, const c8 *caller)
+{
+    if (arch) return true;
+    ERROR("%s: NULL archetype", caller);
+    return false;
+}
+
+void archetypeOnTriggerEnter(Archetype *arch, ContactCallback cb)
+{
+    if (!callbackTargetIsValid(arch, "archetypeOnTriggerEnter")) return;
+    arch->cbs.onTriggerEnter = cb;
+    if (cb) arch->isTrigger = true;     // trigger callbacks only fire for a trigger archetype
+}
+
+void archetypeOnTriggerExit(Archetype *arch, ContactCallback cb)
+{
+    if (!callbackTargetIsValid(arch, "archetypeOnTriggerExit")) return;
+    arch->cbs.onTriggerExit = cb;
+    if (cb) arch->isTrigger = true;
+}
+
+void archetypeOnCollideEnter(Archetype *arch, ContactCallback cb)
+{
+    if (!callbackTargetIsValid(arch, "archetypeOnCollideEnter")) return;
+    arch->cbs.onCollideEnter = cb;
+}
+
+void archetypeOnCollideExit(Archetype *arch, ContactCallback cb)
+{
+    if (!callbackTargetIsValid(arch, "archetypeOnCollideExit")) return;
+    arch->cbs.onCollideExit = cb;
+}
+
 //=====================================================================================================================
 // createArchetype
 
@@ -606,6 +641,8 @@ b8 createArchetype(StructLayout *layout, u32 capacity, Archetype *outArchetype)
 //=====================================================================================================================
 // destroyArchetype
 
+static void despawnQueueDropArchetype(const Archetype *arch);   // with the despawn queue, below
+
 b8 destroyArchetype(Archetype *arch)
 {
     if (arch == NULL)
@@ -613,6 +650,13 @@ b8 destroyArchetype(Archetype *arch)
         ERROR("destroyArchetype: Invalid archetype");
         return false;
     }
+
+    // Removals still queued for this archetype would hit freed (or, in the editor, reused)
+    // memory, and function pointers into a game DLL that is about to be unloaded must not
+    // survive into the next Play.
+    despawnQueueDropArchetype(arch);
+    memset(&arch->cbs, 0, sizeof(arch->cbs));
+    arch->isTrigger = false;
 
     // Give back every store id a row still owns. Dead buffered rows and unused
     // rows hold INVALID, which the destroy calls skip.
@@ -991,6 +1035,46 @@ b8 archetypeFillChunk(Archetype *arch, u32 chunkIndex, void *chunkOut, u32 chunk
     return true;
 }
 
+b8 archetypeFillRow(Archetype *arch, u32 row, void *chunkOut, u32 chunkSize)
+{
+    if (!chunkOut || chunkSize == 0)
+    {
+        ERROR("archetypeFillRow: no output struct");
+        return false;
+    }
+    memset(chunkOut, 0, chunkSize);
+
+    // No archetype, or one that is not created: the caller asked about an entity that is
+    // not there (a ref with arch == NULL is a scene collider). Not an error.
+    if (!arch || !arch->arena || !arch->layout || arch->chunkCapacity == 0) return false;
+
+    u32 fieldCount = arch->layout->count;
+    u32 expected   = chunkStructSize(fieldCount);
+    if (chunkSize != expected)
+    {
+        ERROR("archetypeFillRow: '%s' has %u fields, so its chunk struct must be %u bytes, but the "
+              "struct passed is %u bytes. Regenerate the archetype so the struct and the layout agree.",
+              arch->layout->name, fieldCount, expected, chunkSize);
+        return false;
+    }
+
+    u32 chunkIdx = row / arch->chunkCapacity;
+    u32 localIdx = row % arch->chunkCapacity;
+    if (chunkIdx >= arch->arenaCount) return false;
+    EntityArena *chunk = &arch->arena[chunkIdx];
+    if (!chunk->fields || localIdx >= chunk->count) return false;
+    // A pooled row below the high-water mark may be dead; Alive is its field 0.
+    if (FLAG_CHECK(arch->flags, ARCH_BUFFERED) && !((b8 *)chunk->fields[0])[localIdx]) return false;
+
+    void **columns = (void **)chunkOut;
+    for (u32 i = 0; i < fieldCount; i++)
+        columns[i] = (u8 *)chunk->fields[i] + (u64)arch->layout->fields[i].size * localIdx;
+
+    u32 one = 1;
+    memcpy((u8 *)chunkOut + fieldCount * sizeof(void *), &one, sizeof(u32));
+    return true;
+}
+
 //=====================================================================================================================
 // Pool API for buffered archetypes (chunk-aware)
 
@@ -1193,4 +1277,118 @@ ArchetypeSpawnData archetypeSpawnInWithCallback(Archetype *arch,
     }
 
     return result;
+}
+
+//=====================================================================================================================
+// Deferred removal: entityDespawn
+
+// ponytail: fixed queue of ENTITY_DESPAWN_QUEUE_MAX refs per physics step. A step that
+// removes more than that logs an ERROR for each extra ref and keeps them alive. Make it
+// growable if a game really despawns thousands of entities in one step.
+static EntityRef             s_despawnQueue[ENTITY_DESPAWN_QUEUE_MAX];
+static u32                   s_despawnCount = 0;
+static EntityDespawnObserver s_despawnObserver = NULL;
+
+void entitySetDespawnObserver(EntityDespawnObserver observer)
+{
+    s_despawnObserver = observer;
+}
+
+void entityDespawn(EntityRef ref)
+{
+    if (ref.arch == NULL)
+    {
+        ERROR("entityDespawn: ref has no archetype (a scene collider has none)");
+        return;
+    }
+    if (s_despawnCount >= ENTITY_DESPAWN_QUEUE_MAX)
+    {
+        ERROR("entityDespawn: queue is full (%u refs), so row %u of '%s' was not queued",
+              (u32)ENTITY_DESPAWN_QUEUE_MAX, ref.poolIdx,
+              ref.arch->layout ? ref.arch->layout->name : "?");
+        return;
+    }
+    s_despawnQueue[s_despawnCount++] = ref;
+}
+
+// A queued ref whose archetype was destroyed must never be applied.
+static void despawnQueueDropArchetype(const Archetype *arch)
+{
+    u32 kept = 0;
+    for (u32 i = 0; i < s_despawnCount; i++)
+    {
+        if (s_despawnQueue[i].arch == arch) continue;
+        s_despawnQueue[kept++] = s_despawnQueue[i];
+    }
+    s_despawnCount = kept;
+}
+
+// Sort by archetype, then highest row first. A swap-remove moves the LAST row of the
+// chunk into the removed slot, so going from the top down means every row still queued
+// is below the removed one and keeps its index.
+static int despawnRefCompare(const void *a, const void *b)
+{
+    const EntityRef *ra = (const EntityRef *)a;
+    const EntityRef *rb = (const EntityRef *)b;
+    if (ra->arch != rb->arch) return ra->arch < rb->arch ? -1 : 1;
+    if (ra->poolIdx != rb->poolIdx) return ra->poolIdx > rb->poolIdx ? -1 : 1;
+    return 0;
+}
+
+// True when ref still names a spawned row of a created archetype.
+static b8 despawnRefIsLive(EntityRef ref)
+{
+    Archetype *arch = ref.arch;
+    if (!arch->arena || !arch->layout || arch->chunkCapacity == 0) return false;
+
+    u32 chunkIdx = ref.poolIdx / arch->chunkCapacity;
+    u32 localIdx = ref.poolIdx % arch->chunkCapacity;
+    if (chunkIdx >= arch->arenaCount) return false;
+    if (localIdx >= arch->arena[chunkIdx].count) return false;
+    if (FLAG_CHECK(arch->flags, ARCH_BUFFERED))
+        return ((b8 *)arch->arena[chunkIdx].fields[0])[localIdx];
+    return true;
+}
+
+// Removes one row that despawnRefIsLive accepted, then tells the observer.
+static void despawnLiveRow(EntityRef ref)
+{
+    Archetype *arch = ref.arch;
+    u32 movedFrom = ARCHETYPE_NO_ROW;
+
+    if (FLAG_CHECK(arch->flags, ARCH_BUFFERED))
+    {
+        archetypePoolDespawn(arch, ref.poolIdx);
+    }
+    else
+    {
+        u32 chunkIdx = ref.poolIdx / arch->chunkCapacity;
+        u32 localIdx = ref.poolIdx % arch->chunkCapacity;
+        u32 lastIdx  = arch->arena[chunkIdx].count - 1;
+        if (!removeEntityFromArchetype(arch, chunkIdx, localIdx))
+            return;     // it logged why
+        if (localIdx != lastIdx) movedFrom = chunkIdx * arch->chunkCapacity + lastIdx;
+    }
+    if (s_despawnObserver) s_despawnObserver(arch, ref.poolIdx, movedFrom);
+}
+
+void entityApplyDespawns(void)
+{
+    if (s_despawnCount == 0) return;
+
+    // Work on a copy and empty the queue first: an observer may call entityDespawn, and
+    // that must wait for the next step instead of growing the list being walked.
+    u32       count = s_despawnCount;
+    EntityRef batch[ENTITY_DESPAWN_QUEUE_MAX];
+    memcpy(batch, s_despawnQueue, sizeof(EntityRef) * count);
+    s_despawnCount = 0;
+
+    qsort(batch, count, sizeof(EntityRef), despawnRefCompare);
+
+    for (u32 i = 0; i < count; i++)
+    {
+        if (i > 0 && despawnRefCompare(&batch[i], &batch[i - 1]) == 0) continue;   // duplicate
+        if (!despawnRefIsLive(batch[i])) continue;                                 // stale: dropped quietly
+        despawnLiveRow(batch[i]);
+    }
 }

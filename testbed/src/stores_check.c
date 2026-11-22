@@ -1157,6 +1157,469 @@ static void testGatherInFrame(void)
     printf("gather in frame arena: ok\n");
 }
 
+//=====================================================================================================================
+// Entity rows (<name>Entity), the one-callback setters and entityDespawn
+
+// Counts ERROR lines, so a test can say "this call is silent" or "this call logs exactly one ERROR".
+static u32 s_errorLines = 0;
+static void countErrorLines(LogLevel level, const c8 *message)
+{
+    (void)message;
+    if (level <= LOG_ERROR) s_errorLines++;
+}
+
+// The chunk structs a generated header would write, and the one-liners DRUID_CHUNK_FN makes
+// from them (playerEntity and friends).
+typedef struct BufferedChunk
+{
+    b8          *Alive;
+    TransformID *Transform;
+    RenderID    *Render;
+    f32         *Health;
+    u32 count;
+} BufferedChunk;
+DRUID_CHUNK_FN(Buffered, buffered)
+
+typedef struct BallChunk
+{
+    b8          *Alive;
+    TransformID *Transform;
+    RenderID    *Render;
+    BodyID      *Body;
+    u32 count;
+} BallChunk;
+DRUID_CHUNK_FN(Ball, ball)
+
+typedef struct SolidChunk
+{
+    TransformID *Transform;
+    BodyID      *Body;
+    u32 count;
+} SolidChunk;
+DRUID_CHUNK_FN(Solid, solid)
+
+static void testEntityRow(void)
+{
+    useCustomOutputSrc = true;
+    logOutputSrc       = countErrorLines;
+
+    // A dense archetype with a tiny chunk (4 rows each: 60 bytes / 12 per row = 5, aligned down to the
+    // SIMD width 4), so row 6 is chunk 1, slot 2.
+    Archetype dense;
+    memset(&dense, 0, sizeof(dense));
+    dense.chunkSizeBytes = 60;
+    CHECK(createArchetype(&Dense_layout, 8, &dense));
+    CHECK(dense.chunkCapacity == 4);
+    for (u32 i = 0; i < 7; i++)
+    {
+        CHECK(archetypeSpawn(&dense, (Vec3){(f32)i, 0.0f, 0.0f}, TEST_MODEL_ID, NULL) == i);
+        DenseChunk chunk = denseChunk(&dense, i / dense.chunkCapacity);
+        chunk.Speed[i % dense.chunkCapacity] = 10.0f * (f32)i;
+    }
+
+    // The right archetype: every pointer is the row's slot of the column, count is 1.
+    u32 errorsBefore = s_errorLines;
+    for (u32 row = 0; row < 7; row++)
+    {
+        u32 chunkIdx = row / dense.chunkCapacity;
+        u32 slot     = row % dense.chunkCapacity;
+        DenseChunk whole = denseChunk(&dense, chunkIdx);
+        DenseChunk one   = denseEntity((EntityRef){&dense, row});
+        CHECK(one.count == 1);
+        CHECK(one.Transform == whole.Transform + slot);
+        CHECK(one.Render    == whole.Render + slot);
+        CHECK(one.Speed     == whole.Speed + slot);
+        CHECK(*one.Speed == 10.0f * (f32)row);
+        CHECK(ID_EQ(one.Transform[0], rowTransform(&dense, row)));
+    }
+    DenseChunk six = denseEntity((EntityRef){&dense, 6});
+    *six.Speed += 1.0f;                                              // a write goes to the real row
+    CHECK(denseChunk(&dense, 1).Speed[2] == 61.0f);
+    CHECK(s_errorLines == errorsBefore);
+
+    // A pooled archetype: a live row works, a dead row is count 0.
+    Archetype pool;
+    memset(&pool, 0, sizeof(pool));
+    FLAG_SET(pool.flags, ARCH_BUFFERED);
+    pool.poolCapacity = 4;
+    CHECK(createArchetype(&Buffered_layout, 4, &pool));
+    for (u32 i = 0; i < 3; i++) CHECK(archetypeSpawn(&pool, v3Zero, TEST_MODEL_ID, NULL) == i);
+    archetypePoolDespawn(&pool, 1);
+    BufferedChunk alive = bufferedEntity((EntityRef){&pool, 2});
+    CHECK(alive.count == 1 && alive.Alive != NULL && *alive.Alive);
+    CHECK(alive.Health == bufferedChunk(&pool, 0).Health + 2);
+    BufferedChunk dead = bufferedEntity((EntityRef){&pool, 1});
+    CHECK(dead.count == 0 && dead.Alive == NULL && dead.Transform == NULL && dead.Health == NULL);
+    CHECK(s_errorLines == errorsBefore);
+
+    // Everything that is "not this entity" is a silent zeroed struct: wrong archetype, NULL
+    // archetype (a scene collider), row out of range, row past the high-water mark of a pool.
+    Archetype labeled;
+    memset(&labeled, 0, sizeof(labeled));
+    CHECK(createArchetype(&Labeled_layout, 4, &labeled));
+    CHECK(archetypeSpawn(&labeled, v3Zero, 0, NULL) == 0);
+    DenseChunk wrong = denseEntity((EntityRef){&labeled, 0});          // a Labeled row, asked as Dense
+    CHECK(wrong.count == 0 && wrong.Transform == NULL && wrong.Speed == NULL);
+    DenseChunk asPool = denseEntity((EntityRef){&pool, 0});
+    CHECK(asPool.count == 0 && asPool.Transform == NULL);
+    DenseChunk noArch = denseEntity((EntityRef){NULL, 0});
+    CHECK(noArch.count == 0 && noArch.Transform == NULL && noArch.Render == NULL && noArch.Speed == NULL);
+    DenseChunk past = denseEntity((EntityRef){&dense, 7});             // first unspawned row
+    CHECK(past.count == 0 && past.Speed == NULL);
+    DenseChunk far = denseEntity((EntityRef){&dense, 0xFFFFFFFFu});
+    CHECK(far.count == 0 && far.Speed == NULL);
+    DenseChunk beyondChunks = denseEntity((EntityRef){&dense, 4 * 1000});
+    CHECK(beyondChunks.count == 0);
+    BufferedChunk poolPast = bufferedEntity((EntityRef){&pool, 3});    // never spawned
+    CHECK(poolPast.count == 0 && poolPast.Alive == NULL);
+    Archetype blank;
+    memset(&blank, 0, sizeof(blank));                                  // never created
+    blank.layout = &Dense_layout;                                      // same layout, no storage
+    DenseChunk uncreated = denseEntity((EntityRef){&blank, 0});
+    CHECK(uncreated.count == 0);
+    CHECK(s_errorLines == errorsBefore);
+
+    // A struct that does not match the layout, or no output, is a bug: ERROR each time.
+    WrongSizeChunk badStruct;
+    memset(&badStruct, 0xAB, sizeof(badStruct));
+    CHECK(!archetypeFillRow(&dense, 0, &badStruct, (u32)sizeof(badStruct)));
+    CHECK(s_errorLines == errorsBefore + 1);
+    CHECK(badStruct.a == NULL && badStruct.b == NULL && badStruct.count == 0);
+    CHECK(!archetypeFillRow(&dense, 0, NULL, 24));
+    CHECK(s_errorLines == errorsBefore + 2);
+    CHECK(!archetypeFillRow(&dense, 0, &badStruct, 0));
+    CHECK(s_errorLines == errorsBefore + 3);
+    printf("(3 ERROR lines above were counted: bad struct size, NULL output, size 0)\n");
+
+    CHECK(destroyArchetype(&dense));
+    CHECK(destroyArchetype(&pool));
+    CHECK(destroyArchetype(&labeled));
+    CHECK(transforms->liveCount == 0 && renderables->liveCount == 0);
+    useCustomOutputSrc = false;
+    logOutputSrc       = NULL;
+    printf("entity rows: ok\n");
+}
+
+static void callbackA(ContactInfo *info) { (void)info; }
+static void callbackB(ContactInfo *info) { (void)info; }
+static void callbackC(ContactInfo *info) { (void)info; }
+static void callbackD(ContactInfo *info) { (void)info; }
+static void callbackE(ContactInfo *info) { (void)info; }
+
+static void testCallbackSetters(void)
+{
+    useCustomOutputSrc = true;
+    logOutputSrc       = countErrorLines;
+
+    Archetype arch;
+    memset(&arch, 0, sizeof(arch));
+    CHECK(createArchetype(&Solid_layout, 4, &arch));
+    archetypeSetCollisionCallbacks(&arch, (CollisionCallbacks){callbackA, callbackB, callbackC, callbackD});
+    CHECK(!arch.isTrigger);
+
+    // Each setter changes its own callback and nothing else.
+    archetypeOnCollideEnter(&arch, callbackE);
+    CHECK(arch.cbs.onCollideEnter == callbackE && arch.cbs.onCollideExit == callbackB);
+    CHECK(arch.cbs.onTriggerEnter == callbackC && arch.cbs.onTriggerExit == callbackD);
+    CHECK(!arch.isTrigger);                                          // a collide setter leaves the flag alone
+    archetypeOnCollideExit(&arch, callbackE);
+    CHECK(arch.cbs.onCollideExit == callbackE && arch.cbs.onCollideEnter == callbackE);
+    CHECK(arch.cbs.onTriggerEnter == callbackC && arch.cbs.onTriggerExit == callbackD);
+    CHECK(!arch.isTrigger);
+
+    archetypeOnTriggerEnter(&arch, callbackA);
+    CHECK(arch.cbs.onTriggerEnter == callbackA && arch.cbs.onTriggerExit == callbackD);
+    CHECK(arch.cbs.onCollideEnter == callbackE && arch.cbs.onCollideExit == callbackE);
+    CHECK(arch.isTrigger);                                           // a trigger setter turns it on
+    archetypeSetTrigger(&arch, false);
+    archetypeOnTriggerExit(&arch, callbackB);
+    CHECK(arch.cbs.onTriggerExit == callbackB && arch.cbs.onTriggerEnter == callbackA);
+    CHECK(arch.isTrigger);
+
+    // NULL clears one callback; clearing a trigger one does not turn the flag on.
+    archetypeSetTrigger(&arch, false);
+    archetypeOnTriggerEnter(&arch, NULL);
+    CHECK(arch.cbs.onTriggerEnter == NULL && arch.cbs.onTriggerExit == callbackB);
+    CHECK(!arch.isTrigger);
+
+    // A NULL archetype is a bug: one ERROR each.
+    u32 errorsBefore = s_errorLines;
+    archetypeOnTriggerEnter(NULL, callbackA);
+    archetypeOnTriggerExit(NULL, callbackA);
+    archetypeOnCollideEnter(NULL, callbackA);
+    archetypeOnCollideExit(NULL, callbackA);
+    CHECK(s_errorLines == errorsBefore + 4);
+    printf("(4 ERROR lines above were counted: NULL archetype)\n");
+
+    // Destroying the archetype drops the callbacks (a game DLL may unload under them).
+    archetypeOnTriggerEnter(&arch, callbackA);
+    CHECK(destroyArchetype(&arch));
+    CHECK(arch.cbs.onTriggerEnter == NULL && arch.cbs.onTriggerExit == NULL);
+    CHECK(arch.cbs.onCollideEnter == NULL && arch.cbs.onCollideExit == NULL);
+    CHECK(!arch.isTrigger);
+
+    useCustomOutputSrc = false;
+    logOutputSrc       = NULL;
+    printf("callback setters: ok\n");
+}
+
+// What the despawn observer was told, in order.
+#define OBSERVED_MAX 16
+static struct { Archetype *arch; u32 removed; u32 moved; } s_observed[OBSERVED_MAX];
+static u32 s_observedCount;
+static void recordDespawn(Archetype *arch, u32 removedRow, u32 movedFromRow)
+{
+    if (s_observedCount < OBSERVED_MAX)
+    {
+        s_observed[s_observedCount].arch    = arch;
+        s_observed[s_observedCount].removed = removedRow;
+        s_observed[s_observedCount].moved   = movedFromRow;
+    }
+    s_observedCount++;
+}
+
+// Despawns from normal code, no physics world: the queue is applied by entityApplyDespawns.
+static void testDespawnQueue(void)
+{
+    useCustomOutputSrc = true;
+    logOutputSrc       = countErrorLines;
+    u32 liveT = transforms->liveCount, liveR = renderables->liveCount;
+
+    // Normal (swap-remove) archetype with 5 rows, speed 0, 10, 20, 30, 40.
+    Archetype dense;
+    memset(&dense, 0, sizeof(dense));
+    CHECK(createArchetype(&Dense_layout, 8, &dense));
+    for (u32 i = 0; i < 5; i++)
+    {
+        CHECK(archetypeSpawn(&dense, (Vec3){(f32)i, 0.0f, 0.0f}, TEST_MODEL_ID, NULL) == i);
+        *denseEntity((EntityRef){&dense, i}).Speed = 10.0f * (f32)i;
+    }
+    CHECK(transforms->liveCount == liveT + 5 && renderables->liveCount == liveR + 5);
+
+    // Rows 1 and 3, 3 twice, queued in the "wrong" order, plus a ref that is out of range.
+    // Applied highest first: 3 goes (row 4 moves into 3), then 1 (the row now at 3 moves into 1).
+    // Applied in the order queued, removing 1 first would move row 4 into 1, and the ref to
+    // row 3 would then remove the wrong entity.
+    entitySetDespawnObserver(recordDespawn);
+    s_observedCount = 0;
+    u32 errorsBefore = s_errorLines;
+    entityDespawn((EntityRef){&dense, 1});
+    entityDespawn((EntityRef){&dense, 3});
+    entityDespawn((EntityRef){&dense, 3});
+    entityDespawn((EntityRef){&dense, 40});
+    CHECK(archetypeEntityCount(&dense) == 5);                        // queued, not applied yet
+    entityApplyDespawns();
+    CHECK(s_errorLines == errorsBefore);                             // stale and duplicate are quiet
+    CHECK(archetypeEntityCount(&dense) == 3);
+    CHECK(*denseEntity((EntityRef){&dense, 0}).Speed == 0.0f);
+    CHECK(*denseEntity((EntityRef){&dense, 1}).Speed == 40.0f);
+    CHECK(*denseEntity((EntityRef){&dense, 2}).Speed == 20.0f);
+    CHECK(denseEntity((EntityRef){&dense, 3}).count == 0);
+    CHECK(s_observedCount == 2);
+    CHECK(s_observed[0].arch == &dense && s_observed[0].removed == 3 && s_observed[0].moved == 4);
+    CHECK(s_observed[1].arch == &dense && s_observed[1].removed == 1 && s_observed[1].moved == 3);
+    CHECK(transforms->liveCount == liveT + 3 && renderables->liveCount == liveR + 3);
+
+    // A ref to a row that no longer exists is dropped quietly.
+    entityDespawn((EntityRef){&dense, 3});
+    entityApplyDespawns();
+    CHECK(archetypeEntityCount(&dense) == 3 && s_errorLines == errorsBefore);
+
+    // The last row removed: nothing moves.
+    s_observedCount = 0;
+    entityDespawn((EntityRef){&dense, 2});
+    entityApplyDespawns();
+    CHECK(s_observedCount == 1 && s_observed[0].removed == 2 && s_observed[0].moved == ARCHETYPE_NO_ROW);
+    CHECK(archetypeEntityCount(&dense) == 2);
+
+    // Pooled archetype: rows stay where they are, a dead row is dropped quietly.
+    Archetype pool;
+    memset(&pool, 0, sizeof(pool));
+    FLAG_SET(pool.flags, ARCH_BUFFERED);
+    pool.poolCapacity = 4;
+    CHECK(createArchetype(&Buffered_layout, 4, &pool));
+    for (u32 i = 0; i < 4; i++) CHECK(archetypeSpawn(&pool, v3Zero, TEST_MODEL_ID, NULL) == i);
+    s_observedCount = 0;
+    entityDespawn((EntityRef){&pool, 0});
+    entityDespawn((EntityRef){&pool, 2});
+    entityDespawn((EntityRef){&pool, 2});
+    entityApplyDespawns();
+    CHECK(archetypeEntityCount(&pool) == 2);
+    CHECK(!archetypePoolIsAlive(&pool, 0) && archetypePoolIsAlive(&pool, 1));
+    CHECK(!archetypePoolIsAlive(&pool, 2) && archetypePoolIsAlive(&pool, 3));
+    CHECK(s_observedCount == 2 && s_observed[0].removed == 2 && s_observed[1].removed == 0);
+    CHECK(s_observed[0].moved == ARCHETYPE_NO_ROW && s_observed[1].moved == ARCHETYPE_NO_ROW);
+    entityDespawn((EntityRef){&pool, 0});                            // already dead
+    entityApplyDespawns();
+    CHECK(archetypeEntityCount(&pool) == 2 && s_errorLines == errorsBefore);
+
+    // Refs to an archetype that is destroyed (or never created) before the queue is applied
+    // are dropped; no stale memory is touched.
+    Archetype blank;
+    memset(&blank, 0, sizeof(blank));
+    entityDespawn((EntityRef){&blank, 0});
+    entityDespawn((EntityRef){&pool, 1});
+    entityDespawn((EntityRef){&dense, 0});
+    CHECK(destroyArchetype(&pool));
+    entityApplyDespawns();
+    CHECK(s_errorLines == errorsBefore);
+    CHECK(archetypeEntityCount(&dense) == 1);                        // row 0 went, its neighbour moved down
+    s_observedCount = 0;
+
+    // NULL arch is an ERROR; a full queue is an ERROR and keeps what it has.
+    entityDespawn((EntityRef){NULL, 0});
+    CHECK(s_errorLines == errorsBefore + 1);
+    for (u32 i = 0; i < ENTITY_DESPAWN_QUEUE_MAX; i++) entityDespawn((EntityRef){&dense, 0});
+    CHECK(s_errorLines == errorsBefore + 1);                         // exactly full, still quiet
+    entityDespawn((EntityRef){&dense, 0});
+    CHECK(s_errorLines == errorsBefore + 2);
+    printf("(2 ERROR lines above were counted: NULL ref arch, full queue)\n");
+    entityApplyDespawns();
+    CHECK(archetypeEntityCount(&dense) == 0);                        // 4096 duplicates removed one row, once
+    CHECK(s_observedCount == 1);
+
+    entitySetDespawnObserver(NULL);
+    CHECK(destroyArchetype(&dense));
+    CHECK(transforms->liveCount == liveT && renderables->liveCount == liveR);
+    useCustomOutputSrc = false;
+    logOutputSrc       = NULL;
+    printf("despawn queue: ok\n");
+}
+
+// A pickup: touching it despawns it from inside the trigger callback.
+static u32 s_padTouches, s_coinTouches, s_padExits, s_ballsSeen;
+static Archetype *s_padsArch;
+
+static void onPadTouched(ContactInfo *info)
+{
+    s_padTouches++;
+    // The row is still readable here: the removal waits until the step is done.
+    CHECK(solidEntity(info->self).count == 1);
+    BallChunk ball = ballEntity(info->other);
+    if (ball.count == 1) s_ballsSeen++;
+    entityDespawn(info->self);
+    entityDespawn(info->self);       // twice in one frame removes once
+}
+
+static void onCoinTouched(ContactInfo *info)
+{
+    s_coinTouches++;
+    CHECK(ballEntity(info->self).count == 1);
+    entityDespawn(info->self);
+}
+
+static void onPadExit(ContactInfo *info)
+{
+    s_padExits++;
+    CHECK(info->self.arch == s_padsArch);
+}
+
+static u32 spawnStaticCoin(Archetype *coins, Vec3 position)
+{
+    u32 row = archetypePoolSpawn(coins);
+    CHECK(row != (u32)-1);
+    CHECK(!transformIDIsInvalid(archetypeAttachTransform(coins, row, position, quatIdentity(), v3One)));
+    BodyDesc desc = bodyDescDefault();
+    desc.type        = PHYS_BODY_STATIC;
+    desc.shape       = PSHAPE_BOX;
+    desc.halfExtents = (Vec3){0.5f, 0.5f, 0.5f};
+    CHECK(!bodyIDIsInvalid(archetypeAttachBody(coins, row, &desc)));
+    return row;
+}
+
+// entityDespawn from trigger callbacks, for a normal and a pooled archetype, with two
+// removals in one physics step on each.
+static void testDespawnInCallbacks(void)
+{
+    useCustomOutputSrc = true;
+    logOutputSrc       = countErrorLines;
+    u32 errorsBefore = s_errorLines;
+    u32 liveT = transforms->liveCount, liveR = renderables->liveCount, liveB = bodies->liveCount;
+
+    PhysicsWorld *world = physWorldCreate((Vec3){0.0f, -9.81f, 0.0f}, PHYS_DT);
+    CHECK(world != NULL);
+
+    Archetype pads;        // normal (swap-remove), Solid layout
+    memset(&pads, 0, sizeof(pads));
+    CHECK(createArchetype(&Solid_layout, 8, &pads));
+    Archetype coins;       // pooled
+    memset(&coins, 0, sizeof(coins));
+    FLAG_SET(coins.flags, ARCH_BUFFERED);
+    coins.poolCapacity = 8;
+    CHECK(createArchetype(&Ball_layout, 8, &coins));
+    Archetype balls;       // the things that touch them: dynamic, pooled
+    memset(&balls, 0, sizeof(balls));
+    FLAG_SET(balls.flags, ARCH_BUFFERED);
+    balls.poolCapacity = 8;
+    CHECK(createArchetype(&Ball_layout, 8, &balls));
+    s_padsArch = &pads;
+
+    archetypeOnTriggerEnter(&pads, onPadTouched);
+    archetypeOnTriggerExit(&pads, onPadExit);
+    archetypeOnTriggerEnter(&coins, onCoinTouched);
+    CHECK(pads.isTrigger && coins.isTrigger && !balls.isTrigger);
+
+    // Pads at x = 0, 10, 20 (the middle one is never touched). Coins at x = 40, 50.
+    // One ball falls onto each of pad 0, pad 2, coin 0 and coin 1, all in the same step.
+    u32 padRows[3];
+    padRows[0] = spawnSolidBox(&pads, (Vec3){ 0.0f, 1.0f, 0.0f}, v3One);
+    padRows[1] = spawnSolidBox(&pads, (Vec3){10.0f, 1.0f, 0.0f}, v3One);
+    padRows[2] = spawnSolidBox(&pads, (Vec3){20.0f, 1.0f, 0.0f}, v3One);
+    spawnStaticCoin(&coins, (Vec3){40.0f, 1.0f, 0.0f});
+    spawnStaticCoin(&coins, (Vec3){50.0f, 1.0f, 0.0f});
+    const f32 ballXs[4] = {0.0f, 20.0f, 40.0f, 50.0f};
+    for (u32 i = 0; i < 4; i++) spawnBall(&balls, (Vec3){ballXs[i], 3.5f, 0.0f});
+    BodyID survivorBody = rowBody(&pads, padRows[1]);
+    CHECK(bodies->liveCount == liveB + 9);
+
+    s_padTouches = s_coinTouches = s_padExits = s_ballsSeen = 0;
+    stepWorld(world, 120);                                           // 2 s: the balls fall through everything
+
+    // Each pickup fired once and is gone; the untouched pad survived, moved to row 0.
+    CHECK(s_padTouches == 2 && s_coinTouches == 2);
+    CHECK(s_ballsSeen == 2);
+    CHECK(archetypeEntityCount(&pads) == 1);
+    CHECK(archetypeEntityCount(&coins) == 0);
+    CHECK(!archetypePoolIsAlive(&coins, 0) && !archetypePoolIsAlive(&coins, 1));
+    SolidChunk left = solidEntity((EntityRef){&pads, 0});
+    CHECK(left.count == 1 && ID_EQ(*left.Body, survivorBody) && bodyIsValid(survivorBody));
+    CHECK(fabsf(transformGetPosition(*left.Transform).x - 10.0f) < 1e-4f);
+    CHECK(bodies->owner[bodyIndex(survivorBody)].arch == &pads);
+    CHECK(bodies->owner[bodyIndex(survivorBody)].poolIdx == 0);      // its owner row followed the swap
+    CHECK(bodies->liveCount == liveB + 5);                           // 1 pad + 4 balls
+    CHECK(transforms->liveCount == liveT + 5);
+    CHECK(renderables->liveCount == liveR + 4);                      // balls only
+    CHECK(s_padExits <= 2);                                          // a removed body gets at most a clean exit
+    printf("pads touched %u, coins touched %u, balls seen %u, pad exits %u\n",
+           s_padTouches, s_coinTouches, s_ballsSeen, s_padExits);
+
+    // From normal code, outside any callback: one more step applies it.
+    entityDespawn((EntityRef){&pads, 0});
+    CHECK(archetypeEntityCount(&pads) == 1);
+    stepWorld(world, 1);
+    CHECK(archetypeEntityCount(&pads) == 0);
+    CHECK(!bodyIsValid(survivorBody));
+    entityDespawn((EntityRef){&pads, 0});                            // stale now: quiet
+    stepWorld(world, 5);
+    CHECK(s_errorLines == errorsBefore);
+
+    // Less than one fixed step still applies the queue (no substep runs).
+    u32 row = spawnStaticCoin(&coins, (Vec3){60.0f, 1.0f, 0.0f});
+    entityDespawn((EntityRef){&coins, row});
+    physWorldStep(world, PHYS_DT * 0.01f);
+    CHECK(!archetypePoolIsAlive(&coins, row));
+
+    CHECK(destroyArchetype(&pads));
+    CHECK(destroyArchetype(&coins));
+    CHECK(destroyArchetype(&balls));
+    physWorldDestroy(world);
+    CHECK(bodies->liveCount == liveB && transforms->liveCount == liveT && renderables->liveCount == liveR);
+    CHECK(s_errorLines == errorsBefore);
+    useCustomOutputSrc = false;
+    logOutputSrc       = NULL;
+    printf("despawn in callbacks: ok\n");
+}
+
 int main(void)
 {
     CHECK(transformStoreCreate(TEST_STORE_CAPACITY));
@@ -1178,6 +1641,10 @@ int main(void)
     testRenderableAccessors();
     testGatherScatter();
     testIdTypes();
+    testEntityRow();
+    testCallbackSetters();
+    testDespawnQueue();
+    testDespawnInCallbacks();
 
     bodyStoreDestroy();
     renderableStoreDestroy();

@@ -913,6 +913,16 @@ extern "C"
     // Returns true only when the struct was filled from a real chunk.
     DAPI b8 archetypeFillChunk(Archetype *arch, u32 chunkIndex, void *chunkOut, u32 chunkSize);
 
+    // The same chunk struct for ONE entity: every column pointer is moved to row `row`
+    // (poolIdx = chunkIdx * chunkCapacity + localIdx, as in EntityRef) and count is 1, so
+    // *chunk.Score and chunk.Score[0] are that entity's value.
+    // A row that is not there is a normal answer, not an error: arch NULL, an archetype
+    // that is not created, a row out of range, or (pooled) a row that is not alive all
+    // give a zeroed struct (NULL columns, count 0) and false, silently.
+    // A NULL output or a chunkSize that does not match the layout is a bug: ERROR, zeroed
+    // struct, false. Use the generated <name>Entity(ref) instead of calling this directly.
+    DAPI b8 archetypeFillRow(Archetype *arch, u32 row, void *chunkOut, u32 chunkSize);
+
     // Pool API for buffered archetypes (isBuffered == true).
     // Alive field is always at index 0; indices are stable (no swap-remove).
     DAPI u32  archetypePoolSpawn(Archetype *arch);
@@ -943,6 +953,41 @@ extern "C"
     // Collision callbacks
     DAPI void archetypeSetTrigger(Archetype *arch, b8 isTrigger);
     DAPI void archetypeSetCollisionCallbacks(Archetype *arch, CollisionCallbacks cbs);
+
+    // One callback at a time; the other three are left alone. Call them from nameStart
+    // (DRUID_SYSTEM_WITH_START), where the archetype exists and the callbacks live as long
+    // as it does. NULL clears that callback. A NULL arch is an ERROR.
+    // The two Trigger ones also turn the trigger flag on (a trigger archetype's bodies
+    // detect overlaps but are not pushed apart); passing NULL leaves the flag alone.
+    DAPI void archetypeOnTriggerEnter(Archetype *arch, ContactCallback cb);
+    DAPI void archetypeOnTriggerExit(Archetype *arch, ContactCallback cb);
+    DAPI void archetypeOnCollideEnter(Archetype *arch, ContactCallback cb);
+    DAPI void archetypeOnCollideExit(Archetype *arch, ContactCallback cb);
+
+    // Remove one entity, safe to call from anywhere, including inside a collision or trigger
+    // callback (where archetypePoolDespawn would free a body that physics is still using).
+    // The removal is queued and applied by the engine at the end of every physics step
+    // (and once more when the step call ends), so the entity is still there for the
+    // rest of the callbacks of the current step, and gone before the next one.
+    //   Pooled archetype: archetypePoolDespawn. Normal archetype: removeEntityFromArchetype
+    //   (swap-remove: the last row of that chunk takes the removed row's place).
+    // The row's body, renderable and transform are freed as with those calls.
+    // A ref that is stale when applied (archetype destroyed, row out of range, pooled row
+    // no longer alive) is dropped quietly; the same ref twice in one frame removes once.
+    // A full queue (ENTITY_DESPAWN_QUEUE_MAX) is an ERROR and the ref is not queued.
+    #define ENTITY_DESPAWN_QUEUE_MAX 4096
+    DAPI void entityDespawn(EntityRef ref);
+
+    // Applies the queue now. The physics step calls this for you in both the standalone
+    // runtime and the editor's play mode; call it yourself only if you run no physics.
+    DAPI void entityApplyDespawns(void);
+
+    // Optional: told about every removal entityApplyDespawns makes (the editor keeps its
+    // scene-to-row table in step with it). removedRow is the row that went away;
+    // movedFromRow is the row whose entity moved into removedRow (swap-remove), or
+    // ARCHETYPE_NO_ROW when nothing moved. One observer; NULL clears it.
+    typedef void (*EntityDespawnObserver)(Archetype *arch, u32 removedRow, u32 movedFromRow);
+    DAPI void entitySetDespawnObserver(EntityDespawnObserver observer);
 
     //=====================================================================================================================
 
@@ -978,43 +1023,42 @@ extern "C"
     // the DLL must export this
     typedef void (*GetECSSystemFn)(ECSSystemPlugin *out);
 
-    // DRUID_SYSTEM(Player, player)             uses playerUpdate
-    // DRUID_SYSTEM_WITH_RENDER(Player, player) also uses playerRender
+    // DRUID_SYSTEM(Player, player)                        uses playerUpdate
+    // DRUID_SYSTEM_WITH_RENDER(Player, player)            also uses playerRender
+    // DRUID_SYSTEM_WITH_START(Player, player)             also calls playerStart(arch) once
+    // DRUID_SYSTEM_WITH_START_AND_RENDER(Player, player)  both
     //
     // Writes the plumbing every archetype system needs. Define playerUpdate (and
-    // playerRender) before it; the generated header already declares playerUpdate.
+    // playerRender, playerStart) before it; the generated header already declares
+    // playerUpdate. playerStart is `static void playerStart(Archetype *arch)`: the place to
+    // register collision callbacks once, e.g. archetypeOnTriggerEnter(arch, onTouched).
     // To write your own Init, copy this expansion into your .c / .cpp and edit it:
     //
     //   static Archetype *s_arch = NULL;
-    //   void playerInit(Archetype *arch)  { s_arch = arch; }
+    //   void playerInit(Archetype *arch)  { s_arch = arch; playerStart(arch); }  // no playerStart for DRUID_SYSTEM
     //   void playerDestroy(void)          { s_arch = NULL; }
     //   Archetype *playerGetArchetype(void) { return s_arch; }
     //   void druidGetECSSystem_Player(ECSSystemPlugin *out)
     //   {
     //       out->init    = playerInit;
     //       out->update  = playerUpdate;
-    //       out->render  = NULL;          // playerRender for DRUID_SYSTEM_WITH_RENDER
+    //       out->render  = NULL;          // playerRender for the *_WITH_RENDER macros
     //       out->destroy = playerDestroy;
     //   }
     //
     // The runtime and the editor both call init with the archetype before the first
-    // update, so s_arch is set before any Spawn.
-    // DRUID_SYSTEM_BODY is the shared part: use the two macros below it.
-    #define DRUID_SYSTEM_BODY(Name, name, renderFn)                  \
-        static Archetype *s_arch = NULL;                             \
-        void name##Init(Archetype *arch) { s_arch = arch; }          \
-        void name##Destroy(void) { s_arch = NULL; }                  \
-        Archetype *name##GetArchetype(void) { return s_arch; }       \
-        void druidGetECSSystem_##Name(ECSSystemPlugin *out)          \
-        {                                                            \
-            out->init    = name##Init;                               \
-            out->update  = name##Update;                             \
-            out->render  = (renderFn);                               \
-            out->destroy = name##Destroy;                            \
-        }
+    // update, once the archetype itself has been created, so s_arch is set before any Spawn
+    // and playerStart can change the archetype (callbacks, trigger flag) without anything
+    // wiping it. Init runs BEFORE the scene's entities are copied in: do not spawn or read
+    // rows in playerStart. Every Play loads the game DLL again and calls init again, so
+    // nothing registered there is stale.
+    // DRUID_SYSTEM_BODY is the shared part: use the four macros below it.
+    #define DRUID_SYSTEM_BODY(Name, name, renderFn, startCall)               static Archetype *s_arch = NULL;                                     void name##Init(Archetype *arch) { s_arch = arch; startCall }        void name##Destroy(void) { s_arch = NULL; }                          Archetype *name##GetArchetype(void) { return s_arch; }               void druidGetECSSystem_##Name(ECSSystemPlugin *out)                  {                                                                        out->init    = name##Init;                                           out->update  = name##Update;                                         out->render  = (renderFn);                                           out->destroy = name##Destroy;                                    }
 
-    #define DRUID_SYSTEM(Name, name)             DRUID_SYSTEM_BODY(Name, name, NULL)
-    #define DRUID_SYSTEM_WITH_RENDER(Name, name) DRUID_SYSTEM_BODY(Name, name, name##Render)
+    #define DRUID_SYSTEM(Name, name)                       DRUID_SYSTEM_BODY(Name, name, NULL, )
+    #define DRUID_SYSTEM_WITH_RENDER(Name, name)           DRUID_SYSTEM_BODY(Name, name, name##Render, )
+    #define DRUID_SYSTEM_WITH_START(Name, name)            DRUID_SYSTEM_BODY(Name, name, NULL, name##Start(arch);)
+    #define DRUID_SYSTEM_WITH_START_AND_RENDER(Name, name) DRUID_SYSTEM_BODY(Name, name, name##Render, name##Start(arch);)
 
     //=====================================================================================================================
     // Chunk structs, as the generated archetype headers write them
@@ -1044,13 +1088,36 @@ extern "C"
     #define DRUID_COLD
     #endif
 
-    // DRUID_CHUNK_FN(Player, player): static inline PlayerChunk playerChunk(Archetype *, u32).
-    // Needs the PlayerChunk struct declared first.
+    // DRUID_CHUNK_FN(Player, player) writes two static inline functions. It needs the
+    // PlayerChunk struct and Player_layout (DECLARE_ARCHETYPE / DRUID_ARCHETYPE_DECLARE /
+    // DRUID_ARCHETYPE_DEFINE) declared first.
+    //   PlayerChunk playerChunk(Archetype *arch, u32 chunkIndex)
+    //       one chunk: a column pointer per field, count = entities in it.
+    //   PlayerChunk playerEntity(EntityRef ref)
+    //       ONE entity: the same struct with every pointer moved to its row and count == 1,
+    //       so *chunk.Score is its value. count == 0 (all pointers NULL) when ref is not a
+    //       live Player: ref.arch NULL (a scene collider), another archetype, a row out of
+    //       range, or a pooled row that is not alive. That is a normal answer and is silent.
+    // "Is a Player" means ref.arch->layout is Player_layout. The game DLL, the standalone
+    // runtime and the editor's play mode all create the archetype from that one layout, so
+    // it is the same check in all three; the archetype's address is not (the editor keeps
+    // its archetypes in its own array).
     #define DRUID_CHUNK_FN(Name, name)                                                    \
         static inline Name##Chunk name##Chunk(Archetype *arch, u32 chunkIndex)            \
         {                                                                                 \
             Name##Chunk chunk;                                                            \
             archetypeFillChunk(arch, chunkIndex, &chunk, (u32)sizeof(chunk));             \
+            return chunk;                                                                 \
+        }                                                                                 \
+        static inline Name##Chunk name##Entity(EntityRef ref)                             \
+        {                                                                                 \
+            Name##Chunk chunk;                                                            \
+            if (ref.arch == NULL || ref.arch->layout != &Name##_layout)                   \
+            {                                                                             \
+                memset(&chunk, 0, sizeof(chunk));                                         \
+                return chunk;                                                             \
+            }                                                                             \
+            archetypeFillRow(ref.arch, ref.poolIdx, &chunk, (u32)sizeof(chunk));          \
             return chunk;                                                                 \
         }
 

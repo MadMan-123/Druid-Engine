@@ -1139,10 +1139,19 @@ void physWorldStep(PhysicsWorld *world, f32 dt)
             fireContactEvents(world);
 
             csSwapAndClear();
+
+            // entityDespawn calls made by the callbacks above take effect here: every
+            // callback of this substep has run, and the next substep builds its body list
+            // and pairs from what is left.
+            entityApplyDespawns();
         }
         world->accumulator -= world->fixedTimestep;
         world->physFrameCounter++;
     }
+
+    // A frame shorter than one fixed step runs no substep. Despawns queued by game code
+    // since the last call still happen once per frame.
+    entityApplyDespawns();
 }
 
 //=====================================================================================================================
