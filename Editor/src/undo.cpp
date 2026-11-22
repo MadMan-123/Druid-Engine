@@ -272,6 +272,7 @@ static const c8 *verbForField(const c8 *fieldName)
     if (strcmp(fieldName, "rotation") == 0) return "Rotate";
     if (strcmp(fieldName, "scale") == 0)    return "Scale";
     if (strcmp(fieldName, "isActive") == 0) return "Toggle active on";
+    if (strcmp(fieldName, SCENE_FIELD_VALUES_NAME) == 0) return "Edit data of";
     return NULL;   // no short verb: the label names the field
 }
 

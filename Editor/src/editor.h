@@ -67,6 +67,9 @@ extern f32 *colliderHalfZs;
 extern f32 *colliderOffsetXs;
 extern f32 *colliderOffsetYs;
 extern f32 *colliderOffsetZs;
+// Each entity's data values for its archetype's own fields: SCENE_FIELD_VALUES_SIZE bytes
+// per entity (format in druid.h). NULL when the scene has no such field.
+extern u8  *entityFieldValues;
 extern b8  *isLight;
 extern u32 *lightTypes;
 extern f32 *lightRanges;

@@ -1261,7 +1261,9 @@ extern "C"
 #define MAX_SCENE_ARCHETYPES 32
 #define MAX_FIELD_NAME 64
 #define SCENE_MAGIC 0x43535244 // "DRSC"
-#define SCENE_VERSION 6
+// v7: the scene entity archetype may carry a "fieldValues" field (see SCENE_FIELD_VALUES_NAME);
+// loadScene checks every entity's block in it. Older files simply have no values.
+#define SCENE_VERSION 7
 // Texture slots per material in the v6 name block, in this order: albedo, normal, metallic, roughness
 #define SCENE_MATERIAL_TEX_SLOTS 4
 
@@ -1316,6 +1318,80 @@ extern "C"
         c8 name[MAX_FIELD_NAME];
         u32 size;
     } FieldFileHeader;
+
+    //=====================================================================================================================
+    // Per-entity values for an archetype's own fields (scene format v7)
+    //
+    // A scene entity assigned to an archetype (e.g. Player) keeps a value for each of that
+    // archetype's own fields (Health, Speed, ...) in its "fieldValues" scene field: a fixed
+    // block of SCENE_FIELD_VALUES_SIZE bytes holding records keyed by FIELD NAME. Keyed by name
+    // so the values survive the user adding, removing, reordering or retyping fields.
+    // When play starts the values are written into the entity's archetype row by name
+    // (fieldValuesApplyToRow), by the editor and by the standalone runtime alike.
+    //
+    // Record layout, packed, little endian:
+    //   u8  nameLength   1 .. FIELD_VALUE_NAME_MAX-1; a 0 here ends the list
+    //   u8  typeLength   0 .. FIELD_VALUE_TYPE_MAX-1; 0 = type not known
+    //   u16 valueSize    1 .. what is left of the block
+    //   c8  name[nameLength], c8 type[typeLength], u8 value[valueSize]
+    // Every byte after the end of the list is zero, so one set of values has exactly one byte
+    // form (undo compares bytes). A block that breaks any of these rules is corrupt.
+#define SCENE_FIELD_VALUES_NAME "fieldValues"
+    // ponytail: a fixed budget per scene entity, paid in memory, undo snapshots and the file.
+    // 512 holds one c8[256] text field (the Archetype Designer's text type) plus a dozen
+    // numbers. Raise it if archetypes need more data per entity. Old scenes with the old size
+    // then lose their values on migration (it copies fields of equal size only).
+#define SCENE_FIELD_VALUES_SIZE 512
+#define FIELD_VALUE_NAME_MAX    MAX_FIELD_NAME   // with the terminator
+#define FIELD_VALUE_TYPE_MAX    32               // with the terminator, "c8[256]" fits
+#define FIELD_VALUE_HEADER_SIZE 4
+    // Smallest record: header, a 1-character name, no type, a 1-byte value.
+#define FIELD_VALUES_MAX_COUNT  (SCENE_FIELD_VALUES_SIZE / (FIELD_VALUE_HEADER_SIZE + 2))
+
+    // One record of a block, decoded. The value stays in the block at `offset`.
+    typedef struct
+    {
+        c8  name[FIELD_VALUE_NAME_MAX];
+        c8  type[FIELD_VALUE_TYPE_MAX];   // "" when the type is not known
+        u32 size;
+        u32 offset;                       // first value byte, from the start of the block
+    } FieldValueInfo;
+
+    typedef struct
+    {
+        u32            count;
+        FieldValueInfo items[FIELD_VALUES_MAX_COUNT];
+    } FieldValueList;
+
+    // Decode a block (SCENE_FIELD_VALUES_SIZE bytes). False when it is corrupt; then `why`
+    // says what is wrong and `out` is empty. Never reads outside the block. Logs nothing:
+    // the caller knows which entity it is and logs.
+    DAPI b8 fieldValuesParse(const u8 *block, FieldValueList *out, c8 *why, u32 whySize);
+
+    // The record named `name` (exact match), or NULL.
+    DAPI const FieldValueInfo *fieldValuesFind(const FieldValueList *list, const c8 *name);
+
+    // Store a value. A record with the same name, type and size is overwritten in place;
+    // any other record of that name is replaced. False (and an ERROR) when the block is
+    // corrupt, the name or type is too long, or the value does not fit.
+    DAPI b8 fieldValuesSet(u8 *block, const c8 *name, const c8 *type, const void *value, u32 size);
+
+    // Remove the record named `name`. False when there is none (or the block is corrupt).
+    DAPI b8 fieldValuesRemove(u8 *block, const c8 *name);
+
+    // True for the fields the engine owns in every archetype (Transform, Render, Body, Alive).
+    // They are never given per-entity values.
+    DAPI b8 fieldValuesIsEngineField(const c8 *name);
+
+    // Write the values in `block` into row `row` of an archetype chunk (`fields` from
+    // getArchetypeFields), matching each value to a layout field by exact name.
+    // fieldTypes is NULL or a type name per layout field ("" = unknown); when both the value
+    // and the field know their type they must be equal. A value for an engine field, for a
+    // field the layout does not have, or whose size or type differs is skipped with a WARN
+    // naming entityName; nothing is ever written outside the field's own bytes.
+    // Returns the number of values written (0 and an ERROR when the block is corrupt).
+    DAPI u32 fieldValuesApplyToRow(const u8 *block, const StructLayout *layout, void **fields,
+                                   const c8 *const *fieldTypes, u32 row, const c8 *entityName);
 
 #define MATERIAL_MAGIC   0x544D5244  // "DRMT"
 #define MATERIAL_VERSION 2

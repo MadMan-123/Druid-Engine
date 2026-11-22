@@ -367,6 +367,19 @@ static void runtimeFillFromScene_(RuntimeSystem *sys)
         }
     }
 
+    // Per-entity values for the archetype's own fields (scene v7), and the entity name for
+    // their log lines. loadScene already reported a block of the wrong size; it is not used.
+    const u8 *valueBlocks = NULL;
+    const c8 *entityNames = NULL;
+    for (u32 sf = 0; sf < scnLayout->count; sf++)
+    {
+        const FieldInfo *info = &scnLayout->fields[sf];
+        if (nameEqualsNoCase(info->name, SCENE_FIELD_VALUES_NAME) && info->size == SCENE_FIELD_VALUES_SIZE)
+            valueBlocks = (const u8 *)scnFields[sf];
+        if (nameEqualsNoCase(info->name, "name") && info->size == MAX_NAME_SIZE)
+            entityNames = (const c8 *)scnFields[sf];
+    }
+
     u32 added = 0;
     u32 ignoredColliders = 0;   // scene colliders on entities of an archetype with no Body field
     for (u32 id = 0; id < scn->entityCount; id++)
@@ -390,6 +403,20 @@ static void runtimeFillFromScene_(RuntimeSystem *sys)
             if (sf < 0) continue;
             u32 size = layout->fields[f].size;
             memcpy((u8 *)dst[f] + (u64)size * localIdx, (u8 *)scnFields[sf] + (u64)size * id, size);
+        }
+        // After the name-matched copy: the entity's own values are the more specific ones.
+        // The runtime has no type names, so values are matched by name and size only;
+        // the editor also checks the type at play and flags a mismatch in its Inspector.
+        // ponytail: a value retyped at equal size (u32 -> f32) reaches the exe as raw bytes;
+        // put type names in the generated layouts if that ever bites.
+        if (valueBlocks)
+        {
+            c8 label[64];
+            snprintf(label, sizeof(label), "#%u", id);
+            if (entityNames && entityNames[(u64)MAX_NAME_SIZE * id] != '\0')
+                snprintf(label, sizeof(label), "%.63s", entityNames + (u64)MAX_NAME_SIZE * id);
+            fieldValuesApplyToRow(valueBlocks + (u64)SCENE_FIELD_VALUES_SIZE * id, layout, dst, NULL,
+                                  localIdx, label);
         }
         runtimeAttachStoreIds_(&sys->arch, poolIdx, scn, id);
         if (sys->arch.bodyField < 0)

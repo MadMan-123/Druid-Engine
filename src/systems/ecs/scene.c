@@ -588,6 +588,8 @@ SceneData bakeScene(Scene *scene)
 //     flags          (u8, v4+)
 //     entityCount    (u32)
 //     raw SOA data   (fieldCount blocks, each entityCount * fieldSize bytes)
+//                    v7: a "fieldValues" field holds each entity's archetype data values
+//                    (SCENE_FIELD_VALUES_SIZE bytes, format in druid.h); loadScene checks them
 //   materialCount    (u32)
 //   Material * materialCount   raw structs; their GL texture handles only mean something in
 //                              the process that saved them
@@ -876,6 +878,58 @@ static void readSceneTexRefs(FILE *f, const c8 *filePath, SceneData *out)
     out->texRefCount = nameCount;
 }
 
+// Upper bound on fields per archetype in a scene file. The scene entity has about 40; it stops
+// a corrupt count from asking for a huge layout.
+#define SCENE_MAX_FIELDS 256
+
+// The entity's name for a log line: its "name" field if the archetype has one, else its index.
+static void sceneEntityLabel(Archetype *arch, u32 chunk, u32 row, u32 index, c8 *out, u32 outSize)
+{
+    snprintf(out, outSize, "#%u", index);
+    i32 nameField = findFieldIndex(arch->layout, "name");
+    if (nameField < 0 || arch->layout->fields[nameField].size != MAX_NAME_SIZE) return;
+    const c8 *name = (const c8 *)arch->arena[chunk].fields[nameField] + (u64)MAX_NAME_SIZE * row;
+    if (name[0] != '\0') snprintf(out, outSize, "%.*s", (int)(outSize - 1), name);
+}
+
+// v7: the scene file is external input, so every entity's "fieldValues" block is checked here.
+// A corrupt block is zeroed (the entity loses its values, nothing else) with an ERROR naming
+// the entity; a field of the wrong size is reported and left for its users to skip.
+static void checkSceneFieldValues(Archetype *arch, const c8 *filePath)
+{
+    i32 field = findFieldIndex(arch->layout, SCENE_FIELD_VALUES_NAME);
+    if (field < 0) return;   // a scene from before v7: no values
+    if (arch->layout->fields[field].size != SCENE_FIELD_VALUES_SIZE)
+    {
+        ERROR("loadScene: %s: field '%s' is %u bytes, expected %u; entity values are not used",
+              filePath, SCENE_FIELD_VALUES_NAME, arch->layout->fields[field].size, SCENE_FIELD_VALUES_SIZE);
+        return;
+    }
+
+    u32 index = 0;
+    u32 rejected = 0;
+    for (u32 ch = 0; ch < arch->activeChunkCount; ch++)
+    {
+        u8 *blocks = (u8 *)arch->arena[ch].fields[field];
+        for (u32 row = 0; row < arch->arena[ch].count; row++, index++)
+        {
+            u8 *block = blocks + (u64)SCENE_FIELD_VALUES_SIZE * row;
+            FieldValueList list;
+            c8 why[128];
+            if (fieldValuesParse(block, &list, why, sizeof(why))) continue;
+
+            c8 label[64];
+            sceneEntityLabel(arch, ch, row, index, label, sizeof(label));
+            ERROR("loadScene: %s: entity '%s' has corrupt data values (%s); they were dropped",
+                  filePath, label, why);
+            memset(block, 0, SCENE_FIELD_VALUES_SIZE);
+            rejected++;
+        }
+    }
+    if (rejected > 0)
+        ERROR("loadScene: %s: %u entities lost their data values (see above)", filePath, rejected);
+}
+
 SceneData loadScene(const c8 *filePath)
 {
     SceneData out = {0};
@@ -920,6 +974,15 @@ SceneData loadScene(const c8 *filePath)
         WARN("loadScene: scene version %u < current %u — will migrate on next save",
              hdr.version, SCENE_VERSION);
 
+    // archetypeNames has MAX_SCENE_ARCHETYPES slots; a bigger count would write past it.
+    if (hdr.archetypeCount == 0 || hdr.archetypeCount > MAX_SCENE_ARCHETYPES)
+    {
+        ERROR("loadScene: %s has %u archetypes (must be 1 to %u)", filePath, hdr.archetypeCount,
+              MAX_SCENE_ARCHETYPES);
+        fclose(f);
+        return out;
+    }
+
     out.archetypeCount = hdr.archetypeCount;
     out.archetypes =
         (Archetype *)dalloc(sizeof(Archetype) * hdr.archetypeCount, MEM_TAG_SCENE);
@@ -935,10 +998,18 @@ SceneData loadScene(const c8 *filePath)
     {
         //archetype name 
         fread(out.archetypeNames[a], MAX_SCENE_NAME, 1, f);
+        out.archetypeNames[a][MAX_SCENE_NAME - 1] = '\0';   // strlen below must stop inside the buffer
 
-        // field layout 
+        // field layout
         u32 fieldCount = 0;
-        fread(&fieldCount, sizeof(u32), 1, f);
+        if (fread(&fieldCount, sizeof(u32), 1, f) != 1 || fieldCount == 0 || fieldCount > SCENE_MAX_FIELDS)
+        {
+            ERROR("loadScene: %s: archetype %u has a field count of %u (must be 1 to %u) or the file "
+                  "ends there; the scene was not loaded past it", filePath, a, fieldCount, SCENE_MAX_FIELDS);
+            fclose(f);
+            out.archetypeCount = a;
+            return out;
+        }
 
         FieldInfo *fields =
             (FieldInfo *)dalloc(sizeof(FieldInfo) * fieldCount, MEM_TAG_SCENE);
@@ -946,7 +1017,9 @@ SceneData loadScene(const c8 *filePath)
         for (u32 fi = 0; fi < fieldCount; fi++)
         {
             FieldFileHeader fh = {0};
-            fread(&fh, sizeof(FieldFileHeader), 1, f);
+            if (fread(&fh, sizeof(FieldFileHeader), 1, f) != 1)
+                ERROR("loadScene: %s ends inside the field list of archetype %u", filePath, a);
+            fh.name[MAX_FIELD_NAME - 1] = '\0';   // a corrupt name must not run past its buffer
 
             // duplicate name string so it persists
             u32 len = (u32)strlen(fh.name);
@@ -991,6 +1064,16 @@ SceneData loadScene(const c8 *filePath)
             capacity = 128;
         if (capacity < liveCount)
             capacity = liveCount;
+
+        // One chunk for all of it: the editor takes arena[0].count as the scene's entity count
+        // and indexes every field as one flat array, so a scene split over chunks would load
+        // short. Chunk views are contiguous per field anyway, so this costs nothing. The
+        // capacity is rounded up to the SIMD width createArchetype rounds the chunk down to.
+        capacity = ((capacity + CHUNK_SIMD_ALIGN - 1) / CHUNK_SIMD_ALIGN) * CHUNK_SIMD_ALIGN;
+        u64 wholeSceneBytes = (u64)getEntitySize(layout) * capacity;
+        if (wholeSceneBytes > CHUNK_DEFAULT_SIZE && wholeSceneBytes <= 0xFFFFFFFFull)
+            out.archetypes[a].chunkSizeBytes = (u32)wholeSceneBytes;
+
         if (!createArchetype(layout, capacity, &out.archetypes[a]))
         {
             ERROR("loadScene: failed to create archetype '%s'",
@@ -1019,9 +1102,11 @@ SceneData loadScene(const c8 *filePath)
                 for (u32 fi = 0; fi < fieldCount; fi++)
                 {
                     u32 bytes = fields[fi].size * toRead;
-                    if (bytes > 0)
+                    if (bytes > 0 && fread(loadArch->arena[chunkIdx].fields[fi], bytes, 1, f) != 1)
                     {
-                        fread(loadArch->arena[chunkIdx].fields[fi], bytes, 1, f);
+                        ERROR("loadScene: %s is cut short inside the data of field '%s' of '%s'; "
+                              "entities keep zeros or partial values there", filePath,
+                              fields[fi].name, out.archetypeNames[a]);
                     }
                 }
 
@@ -1030,6 +1115,7 @@ SceneData loadScene(const c8 *filePath)
             }
             loadArch->activeChunkCount = chunkIdx;
             loadArch->cachedEntityCount = liveCount;  // Update entity count cache
+            checkSceneFieldValues(loadArch, filePath);
         }
     }
 
