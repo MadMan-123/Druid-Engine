@@ -134,6 +134,74 @@ static void checkChunkStructLayout()
     printf("chunk struct layout: ok (%u fields)\n", Scout_layout.count);
 }
 
+// Store ids: operator== / != in the global namespace, and the druid:: overloads picked by id type.
+static void checkStoreIds()
+{
+    // A chunk struct column of ids is 4 bytes per element, taken from the pointed-to struct.
+    static_assert(sizeof(TransformID) == 4 && sizeof(RenderID) == 4 && sizeof(BodyID) == 4);
+    assert(Scout_layout.fields[1].size == sizeof(TransformID));
+    assert(Scout_layout.fields[2].size == sizeof(RenderID));
+
+    // INVALID is an expression, usable on either side of the operators, and equals all-ones bytes.
+    TransformID noTransform;
+    memset(&noTransform, 0xFF, sizeof(noTransform));
+    assert(noTransform == TRANSFORM_INVALID);
+    assert(!(noTransform != TRANSFORM_INVALID));
+    assert(RENDER_INVALID == RenderID{STORE_ID_INVALID_VALUE});
+    assert(BODY_INVALID == BodyID{STORE_ID_INVALID_VALUE});
+
+    assert(transformStoreCreate(16) && renderableStoreCreate(16) && bodyStoreCreate(16));
+    TransformID t = transformCreate(Vec3{1, 2, 3}, quatIdentity(), Vec3{1, 1, 1});
+    TransformID other = transformCreate(Vec3{0, 0, 0}, quatIdentity(), Vec3{1, 1, 1});
+    assert(t == t && t != other && t != TRANSFORM_INVALID);
+
+    RenderID r = renderableCreate(t, 0);
+    BodyDesc desc = bodyDescDefault();
+    BodyID body = bodyCreate(t, &desc);
+    assert(r != RENDER_INVALID && body != BODY_INVALID);
+    assert(body == body && r == r);
+    BodyID self = body;                                   // the Player.cpp pattern: if (hit.body != self)
+    assert(!(body != self));
+
+    // druid:: overloads: each forwards to the checked C function.
+    assert(druid::valid(t) && druid::valid(r) && druid::valid(body));
+    assert((druid::position(t) == Vec3{1, 2, 3}));
+    druid::setPosition(t, Vec3{4, 5, 6});
+    assert((druid::position(t) == Vec3{4, 5, 6}) && (transformGetPosition(t) == Vec3{4, 5, 6}));
+    druid::setScale(t, Vec3{2, 2, 2});
+    assert((druid::scale(t) == Vec3{2, 2, 2}));
+    Vec4 turn = {0.0f, 0.70710678f, 0.0f, 0.70710678f};
+    druid::setRotation(t, turn);
+    assert((druid::rotation(t) == turn));
+    druid::setVelocity(body, Vec3{0, 1, 0});
+    assert((druid::velocity(body) == Vec3{0, 1, 0}));
+    assert(druid::mass(body) == bodyGetMass(body));
+
+    // A new row of a generated-style archetype starts with INVALID ids, not zero (zero is slot 0).
+    Archetype arch = {};
+    FLAG_SET(arch.flags, ARCH_BUFFERED);
+    arch.poolCapacity = 4;
+    assert(createArchetype(&Scout_layout, 4, &arch));
+    ArchetypeSpawnData s = archetypeSpawnIn(&arch);
+    assert(s.fields);
+    ScoutChunk chunk = scoutChunk(&arch, s.chunkIdx);
+    assert(chunk.Transform[s.localIdx] == TRANSFORM_INVALID);
+    assert(chunk.Render[s.localIdx] == RENDER_INVALID);
+    assert(!druid::valid(chunk.Transform[s.localIdx]));
+    assert(destroyArchetype(&arch));
+
+    bodyDestroy(body);
+    renderableDestroy(r);
+    assert(!druid::valid(body) && !druid::valid(r));
+    transformDestroy(other);
+    transformDestroy(t);
+    assert(!druid::valid(t));
+    bodyStoreDestroy();
+    renderableStoreDestroy();
+    transformStoreDestroy();
+    printf("store ids: ok\n");
+}
+
 int main()
 {
     // 1. operators
@@ -195,6 +263,9 @@ int main()
 
     // 5. a chunk struct builds a layout equal to the X-macro one, and fills without per-field code
     checkChunkStructLayout();
+
+    // 6. store ids: C++ operators and druid:: overloads
+    checkStoreIds();
 
     printf("druid.hpp self-check passed (%u fields)\n", Enemy_layout.count);
     return 0;

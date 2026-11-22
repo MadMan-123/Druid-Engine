@@ -2,7 +2,7 @@
 // druid.hpp — optional C++ sugar over druid.h.
 //
 // The engine stays C. Nothing in here owns data or adds a new way to store it.
-// It gives you three things:
+// It gives you four things:
 //
 //   1. Operators on the maths types (any C++ standard).
 //        Vec3 p = a + b * 2.0f;      Mat4 mvp = proj * view * model;
@@ -24,6 +24,9 @@
 //        DRUID_ARCHETYPE_DEFINE(Player)      // in Player.cpp: builds Player_layout from the struct
 //      ChunkRange (the range-for over a generated archetype's chunks) and DRUID_HOT /
 //      DRUID_COLD live in druid.h, so a generated header needs no include but druid.h.
+//
+//   4. Store ids: == and != on TransformID / RenderID / BodyID, and short overloads
+//      (druid::position(id), druid::velocity(id), druid::valid(id)...).
 
 #include "druid.h"
 
@@ -74,6 +77,41 @@ inline bool operator==(Vec4 a, Vec4 b) { return a.x == b.x && a.y == b.y && a.z 
 inline Mat4 operator*(Mat4 a, Mat4 b)  { return mat4Mul(a, b); }
 inline Vec4 operator*(Mat4 m, Vec4 v)  { return mat4TransformVec4(m, v); }
 inline Mat4 &operator*=(Mat4 &a, Mat4 b) { a = mat4Mul(a, b); return a; }
+
+//=====================================================================================================================
+// Store ids (TransformID, RenderID, BodyID are one-member structs in druid.h).
+//
+// Comparison, so `if (hits[i].body != self)` reads like it did when ids were plain numbers.
+// These are global, not in namespace druid: the id types are global, and the compiler only
+// finds an operator in the namespace of its operands.
+inline bool operator==(TransformID a, TransformID b) { return transformIDEqual(a, b); }
+inline bool operator!=(TransformID a, TransformID b) { return !transformIDEqual(a, b); }
+inline bool operator==(RenderID a, RenderID b)       { return renderableIDEqual(a, b); }
+inline bool operator!=(RenderID a, RenderID b)       { return !renderableIDEqual(a, b); }
+inline bool operator==(BodyID a, BodyID b)           { return bodyIDEqual(a, b); }
+inline bool operator!=(BodyID a, BodyID b)           { return !bodyIDEqual(a, b); }
+
+// Short names, picked by the id's type: druid::position(transformId), druid::velocity(bodyId).
+// Each is one forward to the checked C function (a stale id logs an ERROR there). They live
+// in namespace druid because game code often has locals called position, scale, velocity...
+namespace druid
+{
+    inline Vec3 position(TransformID id)                 { return transformGetPosition(id); }
+    inline void setPosition(TransformID id, Vec3 value)  { transformSetPosition(id, value); }
+    inline Vec4 rotation(TransformID id)                 { return transformGetRotation(id); }
+    inline void setRotation(TransformID id, Vec4 value)  { transformSetRotation(id, value); }
+    inline Vec3 scale(TransformID id)                    { return transformGetScale(id); }
+    inline void setScale(TransformID id, Vec3 value)     { transformSetScale(id, value); }
+
+    inline Vec3 velocity(BodyID id)                      { return bodyGetVelocity(id); }
+    inline void setVelocity(BodyID id, Vec3 value)       { bodySetVelocity(id, value); }
+    inline f32  mass(BodyID id)                          { return bodyGetMass(id); }
+
+    // True if the id is live in its store (not just "not INVALID").
+    inline bool valid(TransformID id)                    { return transformIsValid(id); }
+    inline bool valid(RenderID id)                       { return renderableIsValid(id); }
+    inline bool valid(BodyID id)                         { return bodyIsValid(id); }
+}
 
 //=====================================================================================================================
 // Reflection: struct -> StructLayout and struct -> Columns.

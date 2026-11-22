@@ -20,12 +20,14 @@ static RenderableStore s_store;
 
 static RenderID makeRenderID(u32 slot, u8 generation)
 {
-    return ((u32)generation << RENDER_GENERATION_SHIFT) | slot;
+    RenderID id;
+    id.value = ((u32)generation << RENDER_GENERATION_SHIFT) | slot;
+    return id;
 }
 
 static u8 renderGeneration(RenderID id)
 {
-    return (u8)(id >> RENDER_GENERATION_SHIFT);
+    return (u8)(id.value >> RENDER_GENERATION_SHIFT);
 }
 
 b8 renderableStoreCreate(u32 capacity)
@@ -93,7 +95,7 @@ RenderID renderableCreate(TransformID transform, u32 modelID)
     }
     if (!transformIsValid(transform))
     {
-        ERROR("renderableCreate: transform 0x%08X is stale or invalid", transform);
+        ERROR("renderableCreate: transform 0x%08X is stale or invalid", transform.value);
         return RENDER_INVALID;
     }
 
@@ -127,7 +129,7 @@ RenderID renderableCreate(TransformID transform, u32 modelID)
 
 b8 renderableIsValid(RenderID id)
 {
-    if (!renderables || id == RENDER_INVALID) return false;
+    if (!renderables || renderableIDIsInvalid(id)) return false;
 
     u32 slot = renderableIndex(id);
     if (slot >= s_store.highWater) return false;
@@ -137,10 +139,10 @@ b8 renderableIsValid(RenderID id)
 
 void renderableDestroy(RenderID id)
 {
-    if (id == RENDER_INVALID) return;       // "no renderable" is a normal value to pass
+    if (renderableIDIsInvalid(id)) return;       // "no renderable" is a normal value to pass
     if (!renderableIsValid(id))
     {
-        ERROR("renderableDestroy: stale or invalid id 0x%08X", id);
+        ERROR("renderableDestroy: stale or invalid id 0x%08X", id.value);
         return;
     }
 
@@ -155,7 +157,7 @@ void renderableSetModel(RenderID id, u32 modelID)
 {
     if (!renderableIsValid(id))
     {
-        ERROR("renderableSetModel: stale or invalid id 0x%08X", id);
+        ERROR("renderableSetModel: stale or invalid id 0x%08X", id.value);
         return;
     }
     s_store.modelID[renderableIndex(id)] = modelID;
@@ -165,7 +167,7 @@ void renderableSetMaterial(RenderID id, u32 materialID)
 {
     if (!renderableIsValid(id))
     {
-        ERROR("renderableSetMaterial: stale or invalid id 0x%08X", id);
+        ERROR("renderableSetMaterial: stale or invalid id 0x%08X", id.value);
         return;
     }
     s_store.materialID[renderableIndex(id)] = materialID;
@@ -175,7 +177,7 @@ void renderableSetVisible(RenderID id, b8 visible)
 {
     if (!renderableIsValid(id))
     {
-        ERROR("renderableSetVisible: stale or invalid id 0x%08X", id);
+        ERROR("renderableSetVisible: stale or invalid id 0x%08X", id.value);
         return;
     }
     s_store.visible[renderableIndex(id)] = visible;
@@ -185,7 +187,7 @@ u32 renderableGetModel(RenderID id)
 {
     if (!renderableIsValid(id))
     {
-        ERROR("renderableGetModel: stale or invalid id 0x%08X", id);
+        ERROR("renderableGetModel: stale or invalid id 0x%08X", id.value);
         return 0;
     }
     return s_store.modelID[renderableIndex(id)];
@@ -195,7 +197,7 @@ TransformID renderableGetTransform(RenderID id)
 {
     if (!renderableIsValid(id))
     {
-        ERROR("renderableGetTransform: stale or invalid id 0x%08X", id);
+        ERROR("renderableGetTransform: stale or invalid id 0x%08X", id.value);
         return TRANSFORM_INVALID;
     }
     return s_store.transform[renderableIndex(id)];

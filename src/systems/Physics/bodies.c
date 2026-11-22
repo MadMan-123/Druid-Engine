@@ -35,12 +35,14 @@ static BodyStore s_store;
 
 static BodyID makeBodyID(u32 slot, u8 generation)
 {
-    return ((u32)generation << BODY_GENERATION_SHIFT) | slot;
+    BodyID id;
+    id.value = ((u32)generation << BODY_GENERATION_SHIFT) | slot;
+    return id;
 }
 
 static u8 bodyGeneration(BodyID id)
 {
-    return (u8)(id >> BODY_GENERATION_SHIFT);
+    return (u8)(id.value >> BODY_GENERATION_SHIFT);
 }
 
 //=====================================================================================================================
@@ -173,7 +175,7 @@ BodyID bodyCreate(TransformID transform, const BodyDesc *desc)
     }
     if (!transformIsValid(transform))
     {
-        ERROR("bodyCreate: transform 0x%08X is stale or invalid", transform);
+        ERROR("bodyCreate: transform 0x%08X is stale or invalid", transform.value);
         return BODY_INVALID;
     }
     if (desc->shape != PSHAPE_SPHERE && desc->shape != PSHAPE_BOX)
@@ -250,7 +252,7 @@ BodyID bodyCreate(TransformID transform, const BodyDesc *desc)
 
 b8 bodyIsValid(BodyID id)
 {
-    if (!bodies || id == BODY_INVALID) return false;
+    if (!bodies || bodyIDIsInvalid(id)) return false;
 
     u32 slot = bodyIndex(id);
     if (slot >= s_store.highWater) return false;
@@ -260,10 +262,10 @@ b8 bodyIsValid(BodyID id)
 
 void bodyDestroy(BodyID id)
 {
-    if (id == BODY_INVALID) return;         // "no body" is a normal value to pass
+    if (bodyIDIsInvalid(id)) return;         // "no body" is a normal value to pass
     if (!bodyIsValid(id))
     {
-        ERROR("bodyDestroy: stale or invalid id 0x%08X", id);
+        ERROR("bodyDestroy: stale or invalid id 0x%08X", id.value);
         return;
     }
 
@@ -278,7 +280,7 @@ void bodySetVelocity(BodyID id, Vec3 velocity)
 {
     if (!bodyIsValid(id))
     {
-        ERROR("bodySetVelocity: stale or invalid id 0x%08X", id);
+        ERROR("bodySetVelocity: stale or invalid id 0x%08X", id.value);
         return;
     }
     s_store.velocity[bodyIndex(id)] = velocity;
@@ -288,7 +290,7 @@ Vec3 bodyGetVelocity(BodyID id)
 {
     if (!bodyIsValid(id))
     {
-        ERROR("bodyGetVelocity: stale or invalid id 0x%08X", id);
+        ERROR("bodyGetVelocity: stale or invalid id 0x%08X", id.value);
         return v3Zero;
     }
     return s_store.velocity[bodyIndex(id)];
@@ -298,7 +300,7 @@ void bodyApplyImpulse(BodyID id, Vec3 impulse)
 {
     if (!bodyIsValid(id))
     {
-        ERROR("bodyApplyImpulse: stale or invalid id 0x%08X", id);
+        ERROR("bodyApplyImpulse: stale or invalid id 0x%08X", id.value);
         return;
     }
     u32 slot = bodyIndex(id);
@@ -309,7 +311,7 @@ void bodyApplyForce(BodyID id, Vec3 force)
 {
     if (!bodyIsValid(id))
     {
-        ERROR("bodyApplyForce: stale or invalid id 0x%08X", id);
+        ERROR("bodyApplyForce: stale or invalid id 0x%08X", id.value);
         return;
     }
     u32 slot = bodyIndex(id);
@@ -320,7 +322,7 @@ f32 bodyGetMass(BodyID id)
 {
     if (!bodyIsValid(id))
     {
-        ERROR("bodyGetMass: stale or invalid id 0x%08X", id);
+        ERROR("bodyGetMass: stale or invalid id 0x%08X", id.value);
         return 0.0f;
     }
     return s_store.mass[bodyIndex(id)];
@@ -330,7 +332,7 @@ void bodySetMass(BodyID id, f32 mass)
 {
     if (!bodyIsValid(id))
     {
-        ERROR("bodySetMass: stale or invalid id 0x%08X", id);
+        ERROR("bodySetMass: stale or invalid id 0x%08X", id.value);
         return;
     }
 
@@ -351,7 +353,7 @@ TransformID bodyGetTransform(BodyID id)
 {
     if (!bodyIsValid(id))
     {
-        ERROR("bodyGetTransform: stale or invalid id 0x%08X", id);
+        ERROR("bodyGetTransform: stale or invalid id 0x%08X", id.value);
         return TRANSFORM_INVALID;
     }
     return s_store.transform[bodyIndex(id)];
@@ -361,7 +363,7 @@ Vec3 bodyGetHalfExtents(BodyID id)
 {
     if (!bodyIsValid(id))
     {
-        ERROR("bodyGetHalfExtents: stale or invalid id 0x%08X", id);
+        ERROR("bodyGetHalfExtents: stale or invalid id 0x%08X", id.value);
         return v3Zero;
     }
     return s_store.halfExtents[bodyIndex(id)];
@@ -371,7 +373,7 @@ void bodySetHalfExtents(BodyID id, Vec3 halfExtents)
 {
     if (!bodyIsValid(id))
     {
-        ERROR("bodySetHalfExtents: stale or invalid id 0x%08X", id);
+        ERROR("bodySetHalfExtents: stale or invalid id 0x%08X", id.value);
         return;
     }
     // "!(x >= 0)" is true for negative and for NaN.
@@ -388,7 +390,7 @@ f32 bodyGetRadius(BodyID id)
 {
     if (!bodyIsValid(id))
     {
-        ERROR("bodyGetRadius: stale or invalid id 0x%08X", id);
+        ERROR("bodyGetRadius: stale or invalid id 0x%08X", id.value);
         return 0.0f;
     }
     return s_store.radius[bodyIndex(id)];
@@ -398,7 +400,7 @@ void bodySetRadius(BodyID id, f32 radius)
 {
     if (!bodyIsValid(id))
     {
-        ERROR("bodySetRadius: stale or invalid id 0x%08X", id);
+        ERROR("bodySetRadius: stale or invalid id 0x%08X", id.value);
         return;
     }
     if (!(radius >= 0.0f))
@@ -652,7 +654,7 @@ u32 sceneBodiesCreate(Archetype *sceneEntities, const b8 *claimed)
         Vec3 scl = scales    ? scales[e]    : v3One;
         TransformID t = transformCreate(positions[e], rot, scl);
         BodyID b = bodyCreate(t, &desc);
-        if (b == BODY_INVALID)
+        if (bodyIDIsInvalid(b))
         {
             transformDestroy(t);        // bodyCreate / transformCreate logged why
             failed++;

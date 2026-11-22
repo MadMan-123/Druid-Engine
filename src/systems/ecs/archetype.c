@@ -64,7 +64,7 @@ static b8 mapPoolIndexToChunkLocal(const Archetype *arch, u32 poolIndex,
 // that does not own an id holds the INVALID value, never 0: a zeroed field would read
 // as slot 0, generation 0, which is a live id belonging to someone else.
 
-#define STORE_ID_FIELD_SIZE 4   // TransformID, RenderID and BodyID are all u32
+#define STORE_ID_FIELD_SIZE 4   // TransformID, RenderID and BodyID are each one u32
 
 // Index of the field named exactly `name`, or -1. A field with that name but the
 // wrong size is not used, and says so.
@@ -91,19 +91,31 @@ static b8 layoutHasField(const StructLayout *layout, const c8 *name)
     return false;
 }
 
-static u32 *storeIdColumn(Archetype *arch, i32 field, u32 chunkIdx)
+// One typed accessor per id column, so a column of one kind cannot be read as another.
+// The caller checks that the archetype has the field (transformField >= 0 and so on).
+static TransformID *transformColumn(Archetype *arch, u32 chunkIdx)
 {
-    return (u32 *)arch->arena[chunkIdx].fields[field];
+    return (TransformID *)arch->arena[chunkIdx].fields[arch->transformField];
+}
+
+static RenderID *renderColumn(Archetype *arch, u32 chunkIdx)
+{
+    return (RenderID *)arch->arena[chunkIdx].fields[arch->renderField];
+}
+
+static BodyID *bodyColumn(Archetype *arch, u32 chunkIdx)
+{
+    return (BodyID *)arch->arena[chunkIdx].fields[arch->bodyField];
 }
 
 static void setRowIdsInvalid(Archetype *arch, u32 chunkIdx, u32 localIdx)
 {
     if (arch->transformField >= 0)
-        storeIdColumn(arch, arch->transformField, chunkIdx)[localIdx] = TRANSFORM_INVALID;
+        transformColumn(arch, chunkIdx)[localIdx] = TRANSFORM_INVALID;
     if (arch->renderField >= 0)
-        storeIdColumn(arch, arch->renderField, chunkIdx)[localIdx] = RENDER_INVALID;
+        renderColumn(arch, chunkIdx)[localIdx] = RENDER_INVALID;
     if (arch->bodyField >= 0)
-        storeIdColumn(arch, arch->bodyField, chunkIdx)[localIdx] = BODY_INVALID;
+        bodyColumn(arch, chunkIdx)[localIdx] = BODY_INVALID;
 }
 
 static b8 archetypeHasStoreIds(const Archetype *arch)
@@ -129,19 +141,19 @@ static void releaseRowIds(Archetype *arch, u32 chunkIdx, u32 localIdx)
 {
     if (arch->bodyField >= 0)
     {
-        u32 *column = storeIdColumn(arch, arch->bodyField, chunkIdx);
+        BodyID *column = bodyColumn(arch, chunkIdx);
         bodyDestroy(column[localIdx]);
         column[localIdx] = BODY_INVALID;
     }
     if (arch->renderField >= 0)
     {
-        u32 *column = storeIdColumn(arch, arch->renderField, chunkIdx);
+        RenderID *column = renderColumn(arch, chunkIdx);
         renderableDestroy(column[localIdx]);
         column[localIdx] = RENDER_INVALID;
     }
     if (arch->transformField >= 0)
     {
-        u32 *column = storeIdColumn(arch, arch->transformField, chunkIdx);
+        TransformID *column = transformColumn(arch, chunkIdx);
         transformDestroy(column[localIdx]);
         column[localIdx] = TRANSFORM_INVALID;
     }
@@ -189,11 +201,11 @@ TransformID archetypeAttachTransform(Archetype *arch, u32 row, Vec3 position,
         return TRANSFORM_INVALID;
     }
 
-    u32 *column = storeIdColumn(arch, arch->transformField, chunkIdx);
-    if (column[localIdx] != TRANSFORM_INVALID)
+    TransformID *column = transformColumn(arch, chunkIdx);
+    if (!transformIDIsInvalid(column[localIdx]))
     {
         ERROR("archetypeAttachTransform: row %u of '%s' already has transform 0x%08X",
-              row, arch->layout->name, column[localIdx]);
+              row, arch->layout->name, column[localIdx].value);
         return TRANSFORM_INVALID;
     }
 
@@ -221,7 +233,7 @@ RenderID archetypeAttachRenderable(Archetype *arch, u32 row, u32 modelID)
         return RENDER_INVALID;
     }
 
-    TransformID transform = storeIdColumn(arch, arch->transformField, chunkIdx)[localIdx];
+    TransformID transform = transformColumn(arch, chunkIdx)[localIdx];
     if (!transformIsValid(transform))
     {
         ERROR("archetypeAttachRenderable: row %u of '%s' has no valid transform; "
@@ -229,11 +241,11 @@ RenderID archetypeAttachRenderable(Archetype *arch, u32 row, u32 modelID)
         return RENDER_INVALID;
     }
 
-    u32 *column = storeIdColumn(arch, arch->renderField, chunkIdx);
-    if (column[localIdx] != RENDER_INVALID)
+    RenderID *column = renderColumn(arch, chunkIdx);
+    if (!renderableIDIsInvalid(column[localIdx]))
     {
         ERROR("archetypeAttachRenderable: row %u of '%s' already has renderable 0x%08X",
-              row, arch->layout->name, column[localIdx]);
+              row, arch->layout->name, column[localIdx].value);
         return RENDER_INVALID;
     }
 
@@ -260,7 +272,7 @@ BodyID archetypeAttachBody(Archetype *arch, u32 row, const BodyDesc *desc)
         return BODY_INVALID;
     }
 
-    TransformID transform = storeIdColumn(arch, arch->transformField, chunkIdx)[localIdx];
+    TransformID transform = transformColumn(arch, chunkIdx)[localIdx];
     if (!transformIsValid(transform))
     {
         ERROR("archetypeAttachBody: row %u of '%s' has no valid transform; "
@@ -268,17 +280,17 @@ BodyID archetypeAttachBody(Archetype *arch, u32 row, const BodyDesc *desc)
         return BODY_INVALID;
     }
 
-    u32 *column = storeIdColumn(arch, arch->bodyField, chunkIdx);
-    if (column[localIdx] != BODY_INVALID)
+    BodyID *column = bodyColumn(arch, chunkIdx);
+    if (!bodyIDIsInvalid(column[localIdx]))
     {
         ERROR("archetypeAttachBody: row %u of '%s' already has body 0x%08X",
-              row, arch->layout->name, column[localIdx]);
+              row, arch->layout->name, column[localIdx].value);
         return BODY_INVALID;
     }
 
     // BODY_INVALID when the description is bad or the store is full; bodyCreate logged why.
     BodyID id = bodyCreate(transform, desc);
-    if (id != BODY_INVALID)
+    if (!bodyIDIsInvalid(id))
         bodies->owner[bodyIndex(id)] = (EntityRef){arch, row};
     column[localIdx] = id;
     return id;
@@ -329,19 +341,19 @@ u32 archetypeSpawn(Archetype *arch, Vec3 position, u32 modelID, const BodyDesc *
 
     // Each step below logs its own reason. On any failure the row is removed again,
     // which frees the transform / renderable that were already attached.
-    if (archetypeAttachTransform(arch, row, position, quatIdentity(), v3One) == TRANSFORM_INVALID)
+    if (transformIDIsInvalid(archetypeAttachTransform(arch, row, position, quatIdentity(), v3One)))
     {
         ERROR("archetypeSpawn: no transform for a new '%s'; spawn undone", arch->layout->name);
         despawnRow(arch, row);
         return ARCHETYPE_NO_ROW;
     }
-    if (arch->renderField >= 0 && archetypeAttachRenderable(arch, row, modelID) == RENDER_INVALID)
+    if (arch->renderField >= 0 && renderableIDIsInvalid(archetypeAttachRenderable(arch, row, modelID)))
     {
         ERROR("archetypeSpawn: no renderable for a new '%s'; spawn undone", arch->layout->name);
         despawnRow(arch, row);
         return ARCHETYPE_NO_ROW;
     }
-    if (arch->bodyField >= 0 && bodyDesc && archetypeAttachBody(arch, row, bodyDesc) == BODY_INVALID)
+    if (arch->bodyField >= 0 && bodyDesc && bodyIDIsInvalid(archetypeAttachBody(arch, row, bodyDesc)))
     {
         ERROR("archetypeSpawn: no body for a new '%s'; spawn undone", arch->layout->name);
         despawnRow(arch, row);
@@ -873,7 +885,7 @@ b8 removeEntityFromArchetype(Archetype *arch, u32 arenaIndex, u32 index)
         // (collision callbacks report it). Read before the old slot is cleared below.
         if (arch->bodyField >= 0 && index != lastIndex)
         {
-            BodyID moved = storeIdColumn(arch, arch->bodyField, arenaIndex)[index];
+            BodyID moved = bodyColumn(arch, arenaIndex)[index];
             if (bodyIsValid(moved))
                 bodies->owner[bodyIndex(moved)].poolIdx = arenaIndex * arch->chunkCapacity + index;
         }
