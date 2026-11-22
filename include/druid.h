@@ -179,16 +179,46 @@ extern "C"
     b8 initLogging();
     void shutdownLogging();
 
+    // Where a log line came from. The editor's Output panel filters on this, so
+    // game messages are not buried under engine internals (and the other way round).
+    typedef enum LogSource
+    {
+        LOG_SRC_ENGINE = 0,     // code compiled into libdruid.dll
+        LOG_SRC_GAME,           // code compiled into a game project
+        LOG_SRC_APP,            // the host program: the editor, a test, a standalone main
+        LOG_SRC_BUILD,          // compiler output; only the editor adds these
+        LOG_SRC_MAX
+    } LogSource;
+
+    // The source is decided at compile time by which module the file belongs to,
+    // so INFO / WARN / ERROR need no extra argument. The engine build defines
+    // DRUID_EXPORT; a game project defines GAME_EXPORT. (DRUID_SYSTEM_EXPORT
+    // cannot be used for this: the editor defines it too.)
+#if defined(DRUID_EXPORT)
+#define DRUID_LOG_SOURCE LOG_SRC_ENGINE
+#elif defined(GAME_EXPORT)
+#define DRUID_LOG_SOURCE LOG_SRC_GAME
+#else
+#define DRUID_LOG_SOURCE LOG_SRC_APP
+#endif
+
+    // Optional extra sinks, used when useCustomOutputSrc is true. Lines still go
+    // to the terminal as well. logOutputSrcEx also receives the source; if both
+    // are set, only logOutputSrcEx is called.
     DAPI extern void (*logOutputSrc)(LogLevel level, const c8 *msg);
+    DAPI extern void (*logOutputSrcEx)(LogSource source, LogLevel level, const c8 *msg);
     DAPI extern b8 useCustomOutputSrc;
+
+    DAPI void logOutputFrom(LogSource source, LogLevel level, const c8 *message, ...);
+    // Kept for code built against an older header. Its lines count as LOG_SRC_APP.
     DAPI void logOutput(LogLevel level, const c8 *message, ...);
 
-#define FATAL(message, ...) logOutput(LOG_FATAL, message, ##__VA_ARGS__)
-#define ERROR(message, ...) logOutput(LOG_ERROR, message, ##__VA_ARGS__)
-#define WARN(message, ...) logOutput(LOG_WARNING, message, ##__VA_ARGS__)
-#define INFO(message, ...) logOutput(LOG_INFO, message, ##__VA_ARGS__)
-#define DEBUG(message, ...) logOutput(LOG_DEBUG, message, ##__VA_ARGS__)
-#define TRACE(message, ...) logOutput(LOG_TRACE, message, ##__VA_ARGS__)
+#define FATAL(message, ...) logOutputFrom(DRUID_LOG_SOURCE, LOG_FATAL, message, ##__VA_ARGS__)
+#define ERROR(message, ...) logOutputFrom(DRUID_LOG_SOURCE, LOG_ERROR, message, ##__VA_ARGS__)
+#define WARN(message, ...) logOutputFrom(DRUID_LOG_SOURCE, LOG_WARNING, message, ##__VA_ARGS__)
+#define INFO(message, ...) logOutputFrom(DRUID_LOG_SOURCE, LOG_INFO, message, ##__VA_ARGS__)
+#define DEBUG(message, ...) logOutputFrom(DRUID_LOG_SOURCE, LOG_DEBUG, message, ##__VA_ARGS__)
+#define TRACE(message, ...) logOutputFrom(DRUID_LOG_SOURCE, LOG_TRACE, message, ##__VA_ARGS__)
 
     //=====================================================================================================================
     // Bitwise flag utilities

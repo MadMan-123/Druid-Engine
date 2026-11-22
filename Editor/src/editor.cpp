@@ -7,6 +7,7 @@
 #include "project_builder.h"
 #include "archetype_header.h"
 #include "changes.h"
+#include "console.h"
 #include "../deps/imgui/imgui.h"
 #include "../deps/imgui/imgui_impl_opengl3.h"
 #include "../deps/imgui/imgui_impl_sdl3.h"
@@ -42,7 +43,7 @@
 #ifdef ERROR
 #undef ERROR
 #endif
-#define ERROR(message, ...) logOutput(LOG_ERROR, message, ##__VA_ARGS__)
+#define ERROR(message, ...) logOutputFrom(DRUID_LOG_SOURCE, LOG_ERROR, message, ##__VA_ARGS__)
 
 // SceneEntity archetype definition — field order matches rebindArchetypeFields() expectations
 #define SCENEENTITY_FIELDS(FIELD)                                                   \
@@ -147,8 +148,6 @@ void remapSceneArchetypeIDsFromHashes()
     }
 }
 
-const c8 **consoleLines = NULL;
-static u32 g_consoleCount = 0;
 
 Application *editor = nullptr;
 
@@ -2416,97 +2415,6 @@ static void drawDebugWindow()
 
     i32 dummy = -1; // No selection
     (void)dummy;
-    // ImGui::ListBox("Console", &dummy, consoleLines, MAX_CONSOLE_LINES, 10);
-    ImGui::End();
-}
-
-static void drawConsoleWindow()
-{
-    ImGui::Begin("Output");
-
-    if (ImGui::Button("Clear"))
-    {
-        for (u32 i = 0; i < g_consoleCount; i++)
-        {
-            free((void *)consoleLines[i]);
-            consoleLines[i] = NULL;
-        }
-        g_consoleCount = 0;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Copy All"))
-    {
-        // Build combined string and copy to clipboard
-        size_t totalLen = 0;
-        for (u32 i = 0; i < g_consoleCount; i++)
-            totalLen += strlen(consoleLines[i]) + 1; // +1 for newline
-        if (totalLen > 0)
-        {
-            c8 *buf = (c8 *)malloc(totalLen + 1);
-            if (buf)
-            {
-                size_t offset = 0;
-                for (u32 i = 0; i < g_consoleCount; i++)
-                {
-                    size_t len = strlen(consoleLines[i]);
-                    memcpy(buf + offset, consoleLines[i], len);
-                    offset += len;
-                    buf[offset++] = '\n';
-                }
-                buf[offset] = '\0';
-                ImGui::SetClipboardText(buf);
-                free(buf);
-            }
-        }
-    }
-    ImGui::SameLine();
-    static b8 autoScroll = true;
-    ImGui::Checkbox("Auto-scroll", (bool *)&autoScroll);
-    ImGui::Separator();
-
-    ImGui::BeginChild("##log_scroll", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar);
-    {
-        ImGuiListClipper clipper;
-        clipper.Begin((int)g_consoleCount);
-        while (clipper.Step())
-        {
-            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
-            {
-                const c8 *line = consoleLines[i];
-                if (!line) break;
-
-                // The terminal's colours (src/core/logging.c): red for errors,
-                // yellow warnings, green info, cyan debug, plain trace.
-                ImVec4 col = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-                if (strstr(line, "[ERROR]") || strstr(line, "[FATAL]"))
-                    col = ImVec4(0.96f, 0.38f, 0.36f, 1.0f);
-                else if (strstr(line, "[WARNING]"))
-                    col = ImVec4(0.90f, 0.76f, 0.35f, 1.0f);
-                else if (strstr(line, "[INFO]"))
-                    col = ImVec4(0.50f, 0.80f, 0.52f, 1.0f);
-                else if (strstr(line, "[DEBUG]"))
-                    col = ImVec4(0.42f, 0.74f, 0.80f, 1.0f);
-
-                ImGui::PushStyleColor(ImGuiCol_Text, col);
-                ImGui::TextUnformatted(line);
-                ImGui::PopStyleColor();
-
-                // Right-click any line to copy it
-                ImGui::PushID(i);
-                if (ImGui::BeginPopupContextItem("##linecopy", ImGuiPopupFlags_MouseButtonRight))
-                {
-                    if (ImGui::MenuItem("Copy Line"))
-                        ImGui::SetClipboardText(line);
-                    ImGui::EndPopup();
-                }
-                ImGui::PopID();
-            }
-        }
-    }
-    if (autoScroll && ImGui::GetScrollY() >= ImGui::GetScrollMaxY())
-        ImGui::SetScrollHereY(1.0f);
-    ImGui::EndChild();
-
     ImGui::End();
 }
 
@@ -7804,7 +7712,6 @@ static void drawResourceManagerWindow()
     ImGui::End();
 }
 
-static b8 showBuildLog = false;
 
 //=====================================================================================================================
 // loaded entities
@@ -7989,25 +7896,6 @@ static void drawRuntimeEntitiesTab(void)
                     bodies ? bodies->liveCount : 0);
 }
 
-static void drawBuildLogWindow()
-{
-    if (!showBuildLog) return;
-
-    ImGui::Begin("Build Log", &showBuildLog);
-    if (g_buildInProgress)
-        ImGui::TextColored(ImVec4(1.0f, 1.0f, 0.0f, 1.0f), "Building...");
-    else
-        ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "Idle");
-
-    ImGui::Separator();
-
-    // Read-only multiline text — supports selection and Ctrl+C
-    ImVec2 avail = ImGui::GetContentRegionAvail();
-    ImGui::InputTextMultiline("##buildlog", g_buildLog, sizeof(g_buildLog),
-                              avail, ImGuiInputTextFlags_ReadOnly);
-    ImGui::End();
-}
-
 // temporary file used to snapshot the scene before play-mode
 static const c8 *PLAY_SNAPSHOT_PATH = "__play_snapshot__.drsc";
 static b8 g_hasPlaySnapshot = false;
@@ -8136,9 +8024,11 @@ void doBuildAndRun()
         g_gameRunning = false;
     }
 
-    showBuildLog = true;
-
-    if (!buildProject(hubProjectDir, g_buildLog, sizeof(g_buildLog)))
+    // The compiler's output goes into the Output panel as "Build" lines.
+    consoleShowBuild();
+    b8 built = buildProject(hubProjectDir, g_buildLog, sizeof(g_buildLog));
+    consoleAddBuildLog(g_buildLog);
+    if (!built)
     {
         ERROR("Build failed");
         return;
@@ -8359,7 +8249,7 @@ static b8 g_resetLayout = false;
 //   |                            |  Runtime)    |             |
 //   |    Viewport (Game tab)     +--------------+-------------+
 //   |                            | Archetypes   | Output      |
-//   |                            | Scene Files  | Build Log   |
+//   |                            | Scene Files  | Changes     |
 //   |                            | Prefabs      |             |
 //   +----------------------------+--------------+-------------+
 //
@@ -8403,7 +8293,6 @@ static void buildDefaultLayout(ImGuiID dockspaceID, ImVec2 size)
     ImGui::DockBuilderDockWindow("Camera Settings", rightTop);
     ImGui::DockBuilderDockWindow("Skybox Settings", rightTop);
 
-    ImGui::DockBuilderDockWindow("Build Log", rightBottom);
     ImGui::DockBuilderDockWindow("Output", rightBottom);
     ImGui::DockBuilderDockWindow("Changes", rightBottom);
 
@@ -8555,10 +8444,7 @@ static void selfTestSaveLog(const c8 *outDir)
     snprintf(path, sizeof(path), "%s/selftest_log.txt", outDir);
     FILE *f = fopen(path, "w");
     if (!f) return;
-    for (u32 i = 0; i < g_consoleCount; i++)
-    {
-        if (consoleLines[i]) fprintf(f, "%s\n", consoleLines[i]);
-    }
+    consoleWriteAll(f);
     fclose(f);
 }
 
@@ -9002,10 +8888,6 @@ void drawDockspaceAndPanels()
             {
                 showProfiler = !showProfiler;
             }
-            if (ImGui::MenuItem("Build Log", NULL, showBuildLog))
-            {
-                showBuildLog = !showBuildLog;
-            }
             if (ImGui::MenuItem("Scene Files", NULL, showScenesPanel))
             {
                 showScenesPanel = !showScenesPanel;
@@ -9040,8 +8922,9 @@ void drawDockspaceAndPanels()
         {
             if (ImGui::MenuItem("Build", "Ctrl+B"))
             {
-                showBuildLog = true;
+                consoleShowBuild();
                 buildProject(hubProjectDir, g_buildLog, sizeof(g_buildLog));
+                consoleAddBuildLog(g_buildLog);
             }
             if (ImGui::MenuItem("Build & Run", "F5"))
             {
@@ -9061,20 +8944,24 @@ void drawDockspaceAndPanels()
             }
             if (ImGui::MenuItem("Update Engine Files"))
             {
-                showBuildLog = true;
-                if (updateProject(hubProjectDir, g_buildLog, sizeof(g_buildLog)))
+                consoleShowBuild();
+                b8 updated = updateProject(hubProjectDir, g_buildLog, sizeof(g_buildLog));
+                consoleAddBuildLog(g_buildLog);
+                if (updated)
                     INFO("Engine files updated in project.");
                 else
-                    ERROR("Failed to update engine files. Check Build Log for details.");
+                    ERROR("Failed to update engine files. See the Build lines above.");
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Build Game (Standalone)"))
             {
-                showBuildLog = true;
-                if (buildStandalone(hubProjectDir, scenePathBuffer, g_buildLog, sizeof(g_buildLog)))
+                consoleShowBuild();
+                b8 exported = buildStandalone(hubProjectDir, scenePathBuffer, g_buildLog, sizeof(g_buildLog));
+                consoleAddBuildLog(g_buildLog);
+                if (exported)
                     INFO("Standalone game built and packaged to export/");
                 else
-                    ERROR("Failed to build standalone game.");
+                    ERROR("Failed to build standalone game. See the Build lines above.");
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Reload Resources"))
@@ -9145,8 +9032,7 @@ void drawDockspaceAndPanels()
     drawProfilerWindow();
     drawSkyboxSettingsWindow();
     drawCameraSettingsWindow();
-    drawBuildLogWindow();
-    drawConsoleWindow();
+    consoleDraw();
     drawResourceManagerWindow();
     changesDrawPanel();
     checkForResourceChanges();
@@ -9363,11 +9249,4 @@ void drawDockspaceAndPanels()
     changesFrameEnd();
 }
 
-void editorLog(LogLevel level, const c8 *msg)
-{
-    if (!consoleLines) return;
-    if (g_consoleCount >= MAX_CONSOLE_LINES) return;
-    consoleLines[g_consoleCount] = strdup(msg);
-    g_consoleCount++;
-}
 

@@ -26,19 +26,17 @@ void shutdownLogging()
 	
 }
 
-void logOutput (LogLevel level, const c8* message, ...)
+DAPI void (*logOutputSrcEx)(LogSource source, LogLevel level, const c8* msg) = NULL;
+
+// The one place a log line is formatted and sent out.
+static void logWrite(LogSource source, LogLevel level, const c8* message, va_list args)
 {
 	const c8* levelStrings[LOG_MAX] = {"[FATAL]","[ERROR]","[WARNING]","[INFO]","[DEBUG]","[TRACE]" };
-	
+
 	c8 outBuffer[LOG_BUFFER_SIZE];
 	c8 buffer[LOG_BUFFER_SIZE];
 
-	va_list bufferArgs;
-	va_start(bufferArgs, message);
-	vsnprintf(buffer, sizeof(buffer), message, bufferArgs);
-
-	va_end(bufferArgs);
-
+	vsnprintf(buffer, sizeof(buffer), message, args);
 	snprintf(outBuffer, sizeof(outBuffer), "%s %s", levelStrings[level], buffer);
 
 	// Tee to the custom sink (e.g. the editor's in-app console) rather than
@@ -47,7 +45,9 @@ void logOutput (LogLevel level, const c8* message, ...)
 	// became invisible to stdout — so redirecting the editor to a file captured
 	// only the pre-editor hub output and nothing from the editor or play mode,
 	// making the app effectively undebuggable from outside its own UI.
-	if (useCustomOutputSrc && logOutputSrc)
+	if (useCustomOutputSrc && logOutputSrcEx)
+		logOutputSrcEx(source, level, outBuffer);
+	else if (useCustomOutputSrc && logOutputSrc)
 		logOutputSrc(level, outBuffer);
 
 	if (level < LOG_WARNING)
@@ -60,4 +60,21 @@ void logOutput (LogLevel level, const c8* message, ...)
 		printf("%s%s%s\n", colorCodes[level], outBuffer, colorReset);
 		fflush(stdout);
 	}
+}
+
+void logOutputFrom(LogSource source, LogLevel level, const c8* message, ...)
+{
+	va_list args;
+	va_start(args, message);
+	logWrite(source, level, message, args);
+	va_end(args);
+}
+
+// For code built against an older druid.h, whose macros still call this.
+void logOutput(LogLevel level, const c8* message, ...)
+{
+	va_list args;
+	va_start(args, message);
+	logWrite(LOG_SRC_APP, level, message, args);
+	va_end(args);
 }

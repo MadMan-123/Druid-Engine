@@ -5,7 +5,6 @@
 #include <imgui.h>
 #include <druid.h>
 #include "project_builder.h"
-#define MAX_CONSOLE_LINES 10000
 #define MAX_CONSOLE_LINE_LENGTH 256
 #define DRUID_PROFILE 1 // Set to 1 to enable profiling, 0 to disable
 
@@ -141,7 +140,6 @@ extern InspectorState currentInspectorState;
 extern u32 inspectorEntityID;
 
 extern ManipulateTransformState manipulateState;
-extern const c8** consoleLines;
 // Application lifecycle hooks implemented for the Editor
 void editorProcessInput(void* appData);
 void init();
@@ -211,7 +209,6 @@ void editorRefreshInspectorRotation(void);
 // Load the project skybox if present, otherwise fall back to defaults.
 void loadPreferredSkybox();
 
-void editorLog(LogLevel level, const c8* msg);
 
 // Multi-FBO system functions
 void initMultiFBOs();

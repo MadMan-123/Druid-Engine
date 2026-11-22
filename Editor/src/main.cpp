@@ -3,6 +3,7 @@
 #include "../deps/imgui/imgui_impl_sdl3.h"
 #include "../deps/imgui/imgui_internal.h"
 #include "editor.h"
+#include "console.h"
 #include "changes.h"
 #include "entitypicker.h"
 #include "hub.h"
@@ -1139,15 +1140,7 @@ void destroy()
     if (renderer)
         destroyRenderer(renderer);
 
-    if (consoleLines)
-    {
-        for (u32 i = 0; i < MAX_CONSOLE_LINES; i++)
-        {
-            if (consoleLines[i]) free((void *)consoleLines[i]);
-        }
-        free(consoleLines);
-        consoleLines = NULL;
-    }
+    consoleShutdown();
 
     modelThumbsClear();
     ImGui_ImplOpenGL3_Shutdown();
@@ -1182,9 +1175,10 @@ i32 main(i32 argc, char **argv)
         return 0;
     }
 
-    logOutputSrc = &editorLog;
+    // Every log line, with where it came from, goes to the Output panel.
+    consoleInit();
+    logOutputSrcEx = &consoleLogSink;
     useCustomOutputSrc = true;
-    consoleLines = (const c8**)calloc(MAX_CONSOLE_LINES, sizeof(c8*));
     editor = createApplication("Druid Editor",init, update, render, destroy);
 
     SDL_DisplayID displayID = SDL_GetPrimaryDisplay();
