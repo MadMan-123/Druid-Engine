@@ -538,24 +538,18 @@ DAPI void rendererLightingPass(Renderer *r, u32 lightingShader)
     }
 
     // Bind GBuffer textures to sequential texture units
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, gb->positionTex);
+    glBindTextureUnit(0, gb->positionTex);
     glUniform1i(s_locGPos, 0);
 
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, gb->normalTex);
+    glBindTextureUnit(1, gb->normalTex);
     glUniform1i(s_locGNorm, 1);
 
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, gb->albedoSpecTex);
+    glBindTextureUnit(2, gb->albedoSpecTex);
     glUniform1i(s_locGAlbedo, 2);
 
-    // Bind environment cubemap for IBL reflections (unit 3)
-    glActiveTexture(GL_TEXTURE3);
-    if (r->envMapTex != 0)
-        glBindTexture(GL_TEXTURE_CUBE_MAP, r->envMapTex);
-    else
-        glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+    // Bind environment cubemap for IBL reflections (unit 3). 0 leaves the unit empty
+    // (all targets; this shader samples only the cube map there), which samples black.
+    glBindTextureUnit(3, r->envMapTex);
     glUniform1i(s_locEnvMap, 3);
     for (u32 t = 0; t < 4; t++) profileCountTextureBind();   // the four binds above
 
@@ -564,9 +558,8 @@ DAPI void rendererLightingPass(Renderer *r, u32 lightingShader)
     b8 readStencil = (r->debugView == DEBUG_VIEW_OVERDRAW);
     if (readStencil)
     {
-        glActiveTexture(GL_TEXTURE4);
-        glBindTexture(GL_TEXTURE_2D, gb->depthTex);
-        glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+        glTextureParameteri(gb->depthTex, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+        glBindTextureUnit(4, gb->depthTex);
         profileCountTextureBind();
     }
 
@@ -590,18 +583,19 @@ DAPI void rendererLightingPass(Renderer *r, u32 lightingShader)
              1.0f, -1.0f,  1.0f, 0.0f,
              1.0f,  1.0f,  1.0f, 1.0f,
         };
-        glGenVertexArrays(1, &quadVAO);
-        glGenBuffers(1, &quadVBO);
-        glBindVertexArray(quadVAO);
-        glBindBuffer(GL_ARRAY_BUFFER, quadVBO);
-        glBufferData(GL_ARRAY_BUFFER, sizeof(quadVertices), quadVertices, GL_STATIC_DRAW);
+        glCreateBuffers(1, &quadVBO);
+        glNamedBufferData(quadVBO, sizeof(quadVertices), quadVertices, GL_STATIC_DRAW);
+        const GLuint QUAD_BINDING = 0;
+        glCreateVertexArrays(1, &quadVAO);
+        glVertexArrayVertexBuffer(quadVAO, QUAD_BINDING, quadVBO, 0, 4 * sizeof(f32));
+        glEnableVertexArrayAttrib(quadVAO, 0);
+        glVertexArrayAttribFormat(quadVAO, 0, 2, GL_FLOAT, GL_FALSE, 0);
+        glVertexArrayAttribBinding(quadVAO, 0, QUAD_BINDING);
+        glEnableVertexArrayAttrib(quadVAO, 1);
+        glVertexArrayAttribFormat(quadVAO, 1, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(f32));
+        glVertexArrayAttribBinding(quadVAO, 1, QUAD_BINDING);
         gpuLabel(GL_VERTEX_ARRAY, quadVAO, "Full-screen quad VAO");
         gpuLabel(GL_BUFFER, quadVBO, "Full-screen quad VBO");
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(f32), (void *)0);
-        glEnableVertexAttribArray(1);
-        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(f32), (void *)(2 * sizeof(f32)));
-        glBindVertexArray(0);
     }
 
     glBindVertexArray(quadVAO);
@@ -615,9 +609,8 @@ DAPI void rendererLightingPass(Renderer *r, u32 lightingShader)
     // lit view: the editor's preview renderer uses the same program and does not set u_debugView.
     if (readStencil)
     {
-        glActiveTexture(GL_TEXTURE4);
-        glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_DEPTH_COMPONENT);
-        glBindTexture(GL_TEXTURE_2D, 0);
+        glTextureParameteri(gb->depthTex, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_DEPTH_COMPONENT);
+        glBindTextureUnit(4, 0);
     }
     if (r->debugView != DEBUG_VIEW_LIT && s_locDebugView != -1)
         glUniform1i(s_locDebugView, DEBUG_VIEW_LIT);
@@ -625,22 +618,20 @@ DAPI void rendererLightingPass(Renderer *r, u32 lightingShader)
     glEnable(GL_DEPTH_TEST);
 
     // Blit GBuffer depth into the current framebuffer so subsequent forward
-    // passes (skybox, gizmos) have correct depth information.
+    // passes (skybox, gizmos) have correct depth information. By name: no binding changes.
+    // Callers bind their target with GL_FRAMEBUFFER first (read and draw), so the read
+    // binding is left as the old code left it.
     {
         GLint drawFBO = 0;
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFBO);
-
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, gb->fbo);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)drawFBO);
-        glBlitFramebuffer(0, 0, (GLint)gb->width, (GLint)gb->height,
-                          0, 0, (GLint)gb->width, (GLint)gb->height,
-                          GL_DEPTH_BUFFER_BIT, GL_NEAREST);
-
-        // Restore both READ and DRAW to the viewport FBO
-        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)drawFBO);
+        glBlitNamedFramebuffer(gb->fbo, (GLuint)drawFBO,
+                               0, 0, (GLint)gb->width, (GLint)gb->height,
+                               0, 0, (GLint)gb->width, (GLint)gb->height,
+                               GL_DEPTH_BUFFER_BIT, GL_NEAREST);
     }
 
-    glActiveTexture(GL_TEXTURE0);
+    // GL_ACTIVE_TEXTURE is no longer reset to unit 0 here: nothing in the engine changes it
+    // now (glBindTextureUnit), and draws that sample unit 0 bind it themselves.
     profileGpuPassEnd();
 }
 
@@ -1223,11 +1214,9 @@ void rendererUploadLights(Renderer *r, const GPULight *lights, u32 count)
 
     if (r->lightSSBO == 0)
     {
-        glGenBuffers(1, &r->lightSSBO);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, r->lightSSBO);
-        glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(LightSSBOData), NULL, GL_DYNAMIC_DRAW);
+        glCreateBuffers(1, &r->lightSSBO);
+        glNamedBufferData(r->lightSSBO, sizeof(LightSSBOData), NULL, GL_DYNAMIC_DRAW);
         gpuLabel(GL_BUFFER, r->lightSSBO, "Light SSBO");
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     }
 
     LightSSBOData *data = (LightSSBOData *)frameAlloc(sizeof(LightSSBOData));
@@ -1237,10 +1226,8 @@ void rendererUploadLights(Renderer *r, const GPULight *lights, u32 count)
     if (count > 0)
         memcpy(data->lights, lights, sizeof(GPULight) * count);
 
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, r->lightSSBO);
-    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(u32) * 4 + sizeof(GPULight) * count, data);
+    glNamedBufferSubData(r->lightSSBO, 0, sizeof(u32) * 4 + sizeof(GPULight) * count, data);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, r->lightSSBO);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 
     r->lightCount = count;
 }

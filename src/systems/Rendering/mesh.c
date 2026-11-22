@@ -332,29 +332,31 @@ void initMeshFromModel(Mesh *mesh, const IndexedModel model)
         DEBUG("initMeshFromModel: GeometryBuffer upload failed (non-indexed or full), using standalone VAO");
     }
 
-    glGenVertexArrays(1, &mesh->vao);
-    glGenBuffers(1, &mesh->vbo);
-    glGenBuffers(1, &mesh->ebo);
+    // The index buffer name is made even for a mesh without indices (as glGenBuffers did
+    // before): drawMesh tests mesh->ebo != 0, so this keeps its choice of draw call the same.
+    glCreateBuffers(1, &mesh->vbo);
+    glCreateBuffers(1, &mesh->ebo);
+    glNamedBufferData(mesh->vbo, model.positionsCount * stride, interleavedData, GL_STATIC_DRAW);
 
-    glBindVertexArray(mesh->vao);
-
-    glBindBuffer(GL_ARRAY_BUFFER, mesh->vbo);
-    glBufferData(GL_ARRAY_BUFFER, model.positionsCount * stride, interleavedData, GL_STATIC_DRAW);
+    const GLuint VERTEX_BINDING = 0;
+    glCreateVertexArrays(1, &mesh->vao);
+    glVertexArrayVertexBuffer(mesh->vao, VERTEX_BINDING, mesh->vbo, 0, (GLsizei)stride);
 
     if (model.indicesCount > 0 && model.indices)
     {
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh->ebo);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER,
-                     model.indicesCount * sizeof(u32), model.indices, GL_STATIC_DRAW);
+        glNamedBufferData(mesh->ebo, model.indicesCount * sizeof(u32), model.indices, GL_STATIC_DRAW);
+        glVertexArrayElementBuffer(mesh->vao, mesh->ebo);
     }
 
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (void *)0);
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride, (void *)(sizeof(Vec3)));
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride,
-                          (void *)(sizeof(Vec3) + sizeof(Vec2)));
+    glEnableVertexArrayAttrib(mesh->vao, 0);
+    glVertexArrayAttribFormat(mesh->vao, 0, 3, GL_FLOAT, GL_FALSE, 0);
+    glVertexArrayAttribBinding(mesh->vao, 0, VERTEX_BINDING);
+    glEnableVertexArrayAttrib(mesh->vao, 1);
+    glVertexArrayAttribFormat(mesh->vao, 1, 2, GL_FLOAT, GL_FALSE, sizeof(Vec3));
+    glVertexArrayAttribBinding(mesh->vao, 1, VERTEX_BINDING);
+    glEnableVertexArrayAttrib(mesh->vao, 2);
+    glVertexArrayAttribFormat(mesh->vao, 2, 3, GL_FLOAT, GL_FALSE, sizeof(Vec3) + sizeof(Vec2));
+    glVertexArrayAttribBinding(mesh->vao, 2, VERTEX_BINDING);
 
     dfree(interleavedData, model.positionsCount * stride, MEM_TAG_MESH);
 }
@@ -370,11 +372,9 @@ HeightMap generateHeightMap(i32 sizeX, i32 sizeZ, f32 heightScale,
     }
     // Create height buffer
     u32 heightBuffer;
-    glGenBuffers(1, &heightBuffer);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, heightBuffer);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeX * sizeZ * sizeof(f32), NULL,
-                 GL_DYNAMIC_DRAW);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, heightBuffer);
+    glCreateBuffers(1, &heightBuffer);
+    glNamedBufferData(heightBuffer, sizeX * sizeZ * sizeof(f32), NULL, GL_DYNAMIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, heightBuffer);   // the compute shader's binding 0
 
     srand(time(0));
     u32 seed = rand();
@@ -392,8 +392,7 @@ HeightMap generateHeightMap(i32 sizeX, i32 sizeZ, f32 heightScale,
 
     // Read back height data
     f32 *heights = (f32 *)dalloc(sizeof(f32) * (sizeX * sizeZ), MEM_TAG_MESH);
-    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeX * sizeZ * sizeof(f32),
-                       heights);
+    glGetNamedBufferSubData(heightBuffer, 0, sizeX * sizeZ * sizeof(f32), heights);
 
     // Clean up
     glDeleteBuffers(1, &heightBuffer);

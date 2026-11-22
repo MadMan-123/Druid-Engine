@@ -19,34 +19,28 @@ void instanceBufferCreate(InstanceBuffer* buf, u32 capacity)
 
     for (u32 i = 0; i < INST_BUF_COUNT; i++)
     {
-        glGenBuffers(1, &buf->buffer[i]);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf->buffer[i]);
-        glBufferStorage(GL_SHADER_STORAGE_BUFFER, size, NULL, storageFlags);
-        buf->maps[i] = (Mat4 *)glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, size, mapFlags);
+        glCreateBuffers(1, &buf->buffer[i]);
+        glNamedBufferStorage(buf->buffer[i], size, NULL, storageFlags);
+        buf->maps[i] = (Mat4 *)glMapNamedBufferRange(buf->buffer[i], 0, size, mapFlags);
         buf->fences[i] = NULL;
         gpuLabelf(GL_BUFFER, buf->buffer[i], "Instance buffer %u (frame %u)", buf->buffer[i], i);
 
         if (!buf->maps[i])
         {
-            ERROR("instanceBufferCreate: glMapBufferRange failed for buffer %u", i);
+            ERROR("instanceBufferCreate: glMapNamedBufferRange failed for buffer %u", i);
             // clean up already-created buffers
             for (u32 j = 0; j <= i; j++)
             {
                 if (buf->maps[j])
-                {
-                    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf->buffer[j]);
-                    glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
-                }
+                    glUnmapNamedBuffer(buf->buffer[j]);
                 glDeleteBuffers(1, &buf->buffer[j]);
                 buf->maps[j] = NULL;
                 buf->buffer[j] = 0;
             }
-            glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
             return;
         }
     }
 
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     buf->data  = buf->maps[0];
     buf->ready = true;
 }
@@ -84,11 +78,9 @@ void instanceBufferFlushRange(InstanceBuffer* buf, u32 offset, u32 count)
     if (!buf || !buf->ready || count == 0) return;
     if (offset + count > buf->capacity) return;
 
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf->buffer[buf->writeIdx]);
-    glFlushMappedBufferRange(GL_SHADER_STORAGE_BUFFER,
+    glFlushMappedNamedBufferRange(buf->buffer[buf->writeIdx],
         (GLintptr)(offset * sizeof(Mat4)),
         (GLsizeiptr)(count * sizeof(Mat4)));
-    // Do NOT unbind — caller may still need the binding active
 }
 
 void instanceBufferDestroy(InstanceBuffer* buf)
@@ -102,9 +94,7 @@ void instanceBufferDestroy(InstanceBuffer* buf)
         }
         if (buf->buffer[i])
         {
-            glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf->buffer[i]);
-            glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
-            glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+            glUnmapNamedBuffer(buf->buffer[i]);
             glDeleteBuffers(1, &buf->buffer[i]);
         }
         buf->buffer[i] = 0;

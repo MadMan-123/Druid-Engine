@@ -1,58 +1,54 @@
 
 #include "../../../include/druid.h"
 
+// One G-buffer image: immutable storage of one level, nearest filtering (it is read one texel
+// per pixel). Colour targets also clamp at the edges; the depth texture keeps the default wrap.
+static u32 createGBufferTexture(GLenum internalFormat, u32 width, u32 height, b8 clampToEdge)
+{
+    u32 tex = 0;
+    glCreateTextures(GL_TEXTURE_2D, 1, &tex);
+    glTextureStorage2D(tex, 1, internalFormat, (GLsizei)width, (GLsizei)height);
+    glTextureParameteri(tex, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTextureParameteri(tex, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    if (clampToEdge)
+    {
+        glTextureParameteri(tex, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTextureParameteri(tex, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    return tex;
+}
+
+// There is no resize: a new size is a new G-buffer (rendererEnableDeferred and the editor's
+// Game panel release the old one and create another), which immutable storage needs anyway.
 GBuffer createGBuffer(u32 width, u32 height)
 {
     GBuffer gb;
-    glGenFramebuffers(1, &gb.fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, gb.fbo);
+    glCreateFramebuffers(1, &gb.fbo);
 
     // RT0: Position (RGB) + Metallic (A)
-    glGenTextures(1, &gb.positionTex);
-    glBindTexture(GL_TEXTURE_2D, gb.positionTex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, width, height, 0, GL_RGBA, GL_FLOAT, NULL);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gb.positionTex, 0);
+    gb.positionTex = createGBufferTexture(GL_RGBA16F, width, height, true);
+    glNamedFramebufferTexture(gb.fbo, GL_COLOR_ATTACHMENT0, gb.positionTex, 0);
 
     // RT1: Normal (RGB) + Roughness (A)
-    glGenTextures(1, &gb.normalTex);
-    glBindTexture(GL_TEXTURE_2D, gb.normalTex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, width, height, 0, GL_RGBA, GL_FLOAT, NULL);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, gb.normalTex, 0);
+    gb.normalTex = createGBufferTexture(GL_RGBA16F, width, height, true);
+    glNamedFramebufferTexture(gb.fbo, GL_COLOR_ATTACHMENT1, gb.normalTex, 0);
 
     // RT2: Albedo (RGB) + Transparency (A)
-    glGenTextures(1, &gb.albedoSpecTex);
-    glBindTexture(GL_TEXTURE_2D, gb.albedoSpecTex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, gb.albedoSpecTex, 0);
+    gb.albedoSpecTex = createGBufferTexture(GL_RGBA8, width, height, true);
+    glNamedFramebufferTexture(gb.fbo, GL_COLOR_ATTACHMENT2, gb.albedoSpecTex, 0);
 
     // Depth + stencil texture. The stencil byte is the overdraw counter of the Overdraw debug
     // view (see rendererBeginDeferredPass). It costs no extra memory: D24 is stored in 32 bits
     // anyway, and D24S8 uses the spare byte. It also matches the viewport framebuffers' depth
     // format, which the depth blit in rendererLightingPass needs.
-    glGenTextures(1, &gb.depthTex);
-    glBindTexture(GL_TEXTURE_2D, gb.depthTex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, width, height, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, gb.depthTex, 0);
+    gb.depthTex = createGBufferTexture(GL_DEPTH24_STENCIL8, width, height, false);
+    glNamedFramebufferTexture(gb.fbo, GL_DEPTH_STENCIL_ATTACHMENT, gb.depthTex, 0);
 
     // Tell OpenGL which color attachments we'll use
     GLenum attachments[3] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2 };
-    glDrawBuffers(3, attachments);
+    glNamedFramebufferDrawBuffers(gb.fbo, 3, attachments);
 
-    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+    if (glCheckNamedFramebufferStatus(gb.fbo, GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
         ERROR("GBuffer framebuffer not complete!");
     }
 
@@ -76,7 +72,6 @@ GBuffer createGBuffer(u32 width, u32 height)
     snprintf(name, sizeof(name), "GBuffer %u depth+stencil", gb.fbo);
     profileRenderTargetSet(GPU_TARGET_TEXTURE, gb.depthTex, name, width, height, GL_DEPTH24_STENCIL8);
 
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
     return gb;
 }
 

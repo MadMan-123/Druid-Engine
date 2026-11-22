@@ -571,7 +571,9 @@ DAPI void runtimeEndScenePass(GameRuntime *rt)
         glDepthMask(GL_FALSE);
         glUseProgram(rt->skyboxShader);
         glBindVertexArray(rt->skyboxMesh->vao);
-        glBindTexture(GL_TEXTURE_CUBE_MAP, rt->skyboxTex);
+        // Unit 0: the skybox sampler's default. The old bind used whichever unit was active,
+        // which was 0 only because the deferred rendererLightingPass happened to leave it there.
+        glBindTextureUnit(0, rt->skyboxTex);
         glDrawArrays(GL_TRIANGLES, 0, 36);
         glBindVertexArray(0);
         glDepthMask(GL_TRUE);

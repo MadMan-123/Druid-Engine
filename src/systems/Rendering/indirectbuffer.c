@@ -24,11 +24,9 @@ IndirectBuffer *indirectBufferCreate(u32 maxCommands)
 
     // GPU-side indirect command buffer
     u32 bufferSize = maxCommands * sizeof(IndirectCommand);
-    glGenBuffers(1, &buf->buffer);
-    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, buf->buffer);
-    glBufferData(GL_DRAW_INDIRECT_BUFFER, bufferSize, NULL, GL_DYNAMIC_DRAW);
+    glCreateBuffers(1, &buf->buffer);
+    glNamedBufferData(buf->buffer, bufferSize, NULL, GL_DYNAMIC_DRAW);
     gpuLabel(GL_BUFFER, buf->buffer, "Indirect draw commands");
-    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
 
     DEBUG("IndirectBuffer created (maxCommands=%u, bufferSize=%u bytes)", maxCommands, bufferSize);
 
@@ -77,9 +75,7 @@ void indirectBufferUpload(IndirectBuffer *buf)
     if (!buf || buf->commandCount == 0) return;
 
     u32 uploadSize = buf->commandCount * sizeof(IndirectCommand);
-    glBindBuffer(GL_COPY_WRITE_BUFFER, buf->buffer);
-    glBufferSubData(GL_COPY_WRITE_BUFFER, 0, uploadSize, buf->commands);
-    glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+    glNamedBufferSubData(buf->buffer, 0, uploadSize, buf->commands);
 
     TRACE("IndirectBuffer uploaded (%u commands)", buf->commandCount);
 }
@@ -90,6 +86,7 @@ void indirectBufferDispatch(IndirectBuffer *buf, u32 shaderProgram)
 
     glUseProgram(shaderProgram);
     profileCountShaderBind();
+    // Draw-time bind: indirect draws read their commands from this binding (no DSA form exists).
     glBindBuffer(GL_DRAW_INDIRECT_BUFFER, buf->buffer);
 
     // Single multi-draw call: replaces N individual draws with 1 GPU submission

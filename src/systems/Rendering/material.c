@@ -153,11 +153,11 @@ static u32 whiteTexture(void)
     if (handle != 0) return handle;
 
     const u8 whitePixel[4] = {255, 255, 255, 255};
-    glGenTextures(1, &handle);
-    glBindTexture(GL_TEXTURE_2D, handle);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, whitePixel);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glCreateTextures(GL_TEXTURE_2D, 1, &handle);
+    glTextureStorage2D(handle, 1, GL_RGBA8, 1, 1);
+    glTextureSubImage2D(handle, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, whitePixel);
+    glTextureParameteri(handle, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTextureParameteri(handle, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     gpuLabel(GL_TEXTURE, handle, "Default white texture");
     return handle;
 }
@@ -198,20 +198,17 @@ void updateMaterial(Material *material, const MaterialUniforms *uniforms)
     u32 albedoTex = material->albedoTex;
     if (albedoTex == 0) albedoTex = whiteTexture();
 
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, albedoTex);
+    // A handle of 0 unbinds the unit (every target on it), which samples black as before.
+    glBindTextureUnit(0, albedoTex);
     glUniform1i(uniforms->albedoTex, 0);
 
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, material->normalTex);
+    glBindTextureUnit(1, material->normalTex);
     glUniform1i(uniforms->normalTex, 1);
 
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, material->metallicTex);
+    glBindTextureUnit(2, material->metallicTex);
     glUniform1i(uniforms->metallicTex, 2);
 
-    glActiveTexture(GL_TEXTURE3);
-    glBindTexture(GL_TEXTURE_2D, material->roughnessTex);
+    glBindTextureUnit(3, material->roughnessTex);
     glUniform1i(uniforms->roughnessTex, 3);
     for (u32 t = 0; t < 4; t++) profileCountTextureBind();   // the four binds above
 

@@ -30,30 +30,30 @@ GeometryBuffer *geometryBufferCreate(u32 maxVertices, u32 maxIndices)
     GLsizeiptr vboSize = (GLsizeiptr)maxVertices * GEO_VERTEX_STRIDE;
     GLsizeiptr eboSize = (GLsizeiptr)maxIndices  * sizeof(u32);
 
-    glGenVertexArrays(1, &gb->vao);
-    glGenBuffers(1, &gb->vbo);
-    glGenBuffers(1, &gb->ebo);
-    glBindVertexArray(gb->vao);
+    glCreateBuffers(1, &gb->vbo);
+    glCreateBuffers(1, &gb->ebo);
+    glNamedBufferData(gb->vbo, vboSize, NULL, GL_DYNAMIC_DRAW);
+    glNamedBufferData(gb->ebo, eboSize, NULL, GL_DYNAMIC_DRAW);
 
-    glBindBuffer(GL_ARRAY_BUFFER, gb->vbo);
-    glBufferData(GL_ARRAY_BUFFER, vboSize, NULL, GL_DYNAMIC_DRAW);
+    // All three attributes read the one interleaved vertex buffer at binding 0.
+    const GLuint VERTEX_BINDING = 0;
+    glCreateVertexArrays(1, &gb->vao);
+    glVertexArrayVertexBuffer(gb->vao, VERTEX_BINDING, gb->vbo, 0, (GLsizei)GEO_VERTEX_STRIDE);
+    glVertexArrayElementBuffer(gb->vao, gb->ebo);
 
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gb->ebo);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, eboSize, NULL, GL_DYNAMIC_DRAW);
-
-    const GLsizei stride = (GLsizei)GEO_VERTEX_STRIDE;
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (void *)0);
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride, (void *)(sizeof(Vec3)));
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, (void *)(sizeof(Vec3) + sizeof(Vec2)));
+    glEnableVertexArrayAttrib(gb->vao, 0);
+    glVertexArrayAttribFormat(gb->vao, 0, 3, GL_FLOAT, GL_FALSE, 0);
+    glVertexArrayAttribBinding(gb->vao, 0, VERTEX_BINDING);
+    glEnableVertexArrayAttrib(gb->vao, 1);
+    glVertexArrayAttribFormat(gb->vao, 1, 2, GL_FLOAT, GL_FALSE, sizeof(Vec3));
+    glVertexArrayAttribBinding(gb->vao, 1, VERTEX_BINDING);
+    glEnableVertexArrayAttrib(gb->vao, 2);
+    glVertexArrayAttribFormat(gb->vao, 2, 3, GL_FLOAT, GL_FALSE, sizeof(Vec3) + sizeof(Vec2));
+    glVertexArrayAttribBinding(gb->vao, 2, VERTEX_BINDING);
 
     gpuLabel(GL_VERTEX_ARRAY, gb->vao, "Geometry buffer VAO");
     gpuLabel(GL_BUFFER, gb->vbo, "Geometry buffer vertices");
     gpuLabel(GL_BUFFER, gb->ebo, "Geometry buffer indices");
-
-    glBindVertexArray(0);
 
     INFO("GeometryBuffer created (verts=%u [%.1f MB], indices=%u [%.1f MB])",
          maxVertices, (f32)vboSize / (1024.0f * 1024.0f),
@@ -101,21 +101,16 @@ b8 geometryBufferUpload(GeometryBuffer *buf, Mesh *mesh,
     GLintptr   vOffset = (GLintptr)  ((u64)buf->vertexCount * GEO_VERTEX_STRIDE);
     GLsizeiptr vSize   = (GLsizeiptr)((u64)vertexCount      * GEO_VERTEX_STRIDE);
 
-    glBindBuffer(GL_ARRAY_BUFFER, buf->vbo);
-    glBufferSubData(GL_ARRAY_BUFFER, vOffset, vSize, interleavedVertices);
+    glNamedBufferSubData(buf->vbo, vOffset, vSize, interleavedVertices);
     profileCountBufferUpload((u64)vSize);
 
     if (indexCount > 0 && indices)
     {
         GLintptr   iOffset = (GLintptr)  ((u64)buf->indexCount * sizeof(u32));
         GLsizeiptr iSize   = (GLsizeiptr)((u64)indexCount      * sizeof(u32));
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buf->ebo);
-        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, iOffset, iSize, indices);
+        glNamedBufferSubData(buf->ebo, iOffset, iSize, indices);
         profileCountBufferUpload((u64)iSize);
     }
-
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 
     mesh->baseVertex = buf->vertexCount;
     mesh->firstIndex = buf->indexCount;

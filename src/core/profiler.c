@@ -179,9 +179,10 @@ static void gpuRingBegin(void)
     {
         for (u32 i = 0; i < GPU_RING_SLOTS; i++)
         {
-            glGenQueries(1, &g_ring[i].frameQuery);
-            glGenQueries(1, &g_ring[i].primQuery);
-            glGenQueries(GPU_EVENTS_PER_FRAME, g_ring[i].events.queries);
+            // glCreateQueries fixes each query's target at creation; these match their use below.
+            glCreateQueries(GL_TIME_ELAPSED, 1, &g_ring[i].frameQuery);
+            glCreateQueries(GL_PRIMITIVES_GENERATED, 1, &g_ring[i].primQuery);
+            glCreateQueries(GL_TIMESTAMP, GPU_EVENTS_PER_FRAME, g_ring[i].events.queries);
         }
         g_ringReady = true;
     }

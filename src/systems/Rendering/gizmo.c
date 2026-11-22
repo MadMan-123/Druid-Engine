@@ -74,22 +74,20 @@ void gizmoInit(void)
     gizmo.vertices = (GizmoVertex *)dalloc(sizeof(GizmoVertex) * GIZMO_MAX_VERTICES, MEM_TAG_RENDERER);
     gizmo.count = 0;
 
-    glGenVertexArrays(1, &gizmo.vao);
-    glGenBuffers(1, &gizmo.vbo);
+    glCreateBuffers(1, &gizmo.vbo);
+    glNamedBufferData(gizmo.vbo, sizeof(GizmoVertex) * GIZMO_MAX_VERTICES, NULL, GL_DYNAMIC_DRAW);
 
-    glBindVertexArray(gizmo.vao);
-    glBindBuffer(GL_ARRAY_BUFFER, gizmo.vbo);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(GizmoVertex) * GIZMO_MAX_VERTICES, NULL, GL_DYNAMIC_DRAW);
-
+    const GLuint VERTEX_BINDING = 0;
+    glCreateVertexArrays(1, &gizmo.vao);
+    glVertexArrayVertexBuffer(gizmo.vao, VERTEX_BINDING, gizmo.vbo, 0, sizeof(GizmoVertex));
     // pos
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GizmoVertex), (void *)0);
+    glEnableVertexArrayAttrib(gizmo.vao, 0);
+    glVertexArrayAttribFormat(gizmo.vao, 0, 3, GL_FLOAT, GL_FALSE, 0);
+    glVertexArrayAttribBinding(gizmo.vao, 0, VERTEX_BINDING);
     // color
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(GizmoVertex),
-                          (void *)(3 * sizeof(f32)));
-
-    glBindVertexArray(0);
+    glEnableVertexArrayAttrib(gizmo.vao, 1);
+    glVertexArrayAttribFormat(gizmo.vao, 1, 4, GL_FLOAT, GL_FALSE, 3 * sizeof(f32));
+    glVertexArrayAttribBinding(gizmo.vao, 1, VERTEX_BINDING);
 
     gizmo.shader = compileGizmoShader();
     gpuLabel(GL_PROGRAM, gizmo.shader, "gizmo lines (built-in)");
@@ -118,8 +116,7 @@ void gizmoEndFrame(Mat4 viewProj)
     if (!gizmo.initialized || gizmo.count == 0) return;
 
     profileGpuPassBegin(GPU_PASS_GIZMOS);
-    glBindBuffer(GL_ARRAY_BUFFER, gizmo.vbo);
-    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(GizmoVertex) * gizmo.count, gizmo.vertices);
+    glNamedBufferSubData(gizmo.vbo, 0, sizeof(GizmoVertex) * gizmo.count, gizmo.vertices);
 
     glUseProgram(gizmo.shader);
     profileCountShaderBind();
