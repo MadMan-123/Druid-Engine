@@ -212,7 +212,9 @@ void editorProcessInput(void *appData)
     if (canMoveViewPort)
         capture = false;
 
-    // In play mode the game/plugin should always receive raw input.
+    // In play mode the engine's input reads stay open: the editor camera uses them
+    // over the Viewport and the game over the Game panel. Which of the two actually
+    // gets them is decided per frame by g_gameHasInput (editor.cpp).
     if (g_gameRunning)
         capture = false;
 
@@ -792,10 +794,14 @@ void update(f32 dt)
         }
     }
 
-    if (canMoveViewPort && !g_gameRunning)
-    {
+    // The editor camera flies while the Viewport is hovered, in play mode too,
+    // unless the game has the input (updateGameInputOwner in editor.cpp).
+    if (canMoveViewPort && !g_gameHasInput)
         moveViewPortCamera(dt);
 
+    // Picking and the transform tools are for editing only.
+    if (canMoveViewPort && !g_gameRunning)
+    {
         if (isKeyDown(KEY_E))      manipulateState = MANIPULATE_POSITION;
         else if (isKeyDown(KEY_R)) manipulateState = MANIPULATE_ROTATION;
         else if (isKeyDown(KEY_T)) manipulateState = MANIPULATE_SCALE;

@@ -994,6 +994,26 @@ u32 rendererGetActiveCamera(Renderer *r)
     return r->activeCamera;
 }
 
+// Points every shader at this camera: uploads its view, projection and position to
+// the core UBO and re-extracts the culling frustum. For a frame that draws the scene
+// from more than one camera (the editor's Viewport and Game panels): call it after
+// rendererBeginFrame, once before each picture. rendererBeginFrame itself does the
+// same for the active camera only.
+void rendererUseCamera(Renderer *r, const Camera *cam)
+{
+    if (!r || !cam)
+    {
+        ERROR("rendererUseCamera: NULL renderer or camera");
+        return;
+    }
+    Mat4 view = getView(cam, false);
+    updateCoreShaderUBO(r->time, &cam->pos, &view, &cam->projection);
+
+    Mat4 vp = getViewProjection(cam);
+    frustumExtract(&vp, &r->frustum);
+    r->hasFrustum = true;
+}
+
 // ---- Lights SSBO (binding point 3) ----
 
 typedef struct

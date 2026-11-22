@@ -19,6 +19,8 @@ extern StructLayout SceneEntity;
 // Shared rendering globals for the viewport - Multi-FBO system
 #define MAX_FBOS 5
 #define ID_FBO_INDEX 4  // Last FBO slot for ID picking
+#define GAME_FBO_INDEX 1          // Game panel: the scene picture (sized to the Game panel)
+#define GAME_DISPLAY_FBO_INDEX 2  // Game panel: that picture after post-processing
 extern Framebuffer viewportFBs[MAX_FBOS];
 extern Framebuffer finalDisplayFB;
 extern u32 viewportWidth;
@@ -96,6 +98,7 @@ extern f32 camMoveSpeed;
 void cameraSpeedFromWheel(f32 wheelNotches);
 
 extern b8 canMoveViewPort;
+extern b8 g_gameHasInput;   // play mode: the game gets keyboard + mouse this frame (Game panel)
 extern b8 g_runtimeFreeView;
 extern b8 manipulateTransform;
 extern u32 shader;

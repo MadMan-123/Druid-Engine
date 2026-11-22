@@ -13,6 +13,11 @@ f32 yLookAxis = 0.0f;
 // Global flag set by editor when ImGui captures input
 static b8 imguiCapturingInput = false;
 
+// Set by the editor around game code during play (see setGameInputBlocked). While
+// set, the reads game code uses (keys, mouse buttons, mouse movement, axes) report
+// nothing, so input meant for the editor's own camera does not also move the game.
+static b8 gameInputBlocked = false;
+
 #define INPUT_AXIS_DEADZONE 0.2f
 #define LOOK_AXIS_GAMEPAD_SCALE 18.0f
 
@@ -214,6 +219,8 @@ Vec2 getKeyboardAxis()
 Vec2 getJoystickAxis(u32 controllerID, JoystickCode axis1, JoystickCode axis2)
 {
 	Vec2 axis = { 0 };
+	if (gameInputBlocked)
+		return axis;
 
 	SDL_Gamepad* pad = gamepads[controllerID];
 	if(pad == NULL)
@@ -264,31 +271,37 @@ void updateInputAxes(void)
 
 Vec2 getInputAxis(void)
 {
+	if (gameInputBlocked) return (Vec2){ 0.0f, 0.0f };
 	return (Vec2){ xInputAxis, yInputAxis };
 }
 
 Vec2 getLookAxis(void)
 {
+	if (gameInputBlocked) return (Vec2){ 0.0f, 0.0f };
 	return (Vec2){ xLookAxis, yLookAxis };
 }
 
 f32 getInputAxisX(void)
 {
+	if (gameInputBlocked) return 0.0f;
 	return xInputAxis;
 }
 
 f32 getInputAxisY(void)
 {
+	if (gameInputBlocked) return 0.0f;
 	return yInputAxis;
 }
 
 f32 getLookAxisX(void)
 {
+	if (gameInputBlocked) return 0.0f;
 	return xLookAxis;
 }
 
 f32 getLookAxisY(void)
 {
+	if (gameInputBlocked) return 0.0f;
 	return yLookAxis;
 }
 
@@ -296,19 +309,23 @@ f32 getLookAxisY(void)
 
 b8 isKeyDown(KeyCode key)
 {
+	if (gameInputBlocked)
+		return false;
 	state = SDL_GetKeyboardState(NULL);
 	return state[key]; 
 }
 
 b8 isKeyUp(KeyCode key)
 {
+	if (gameInputBlocked)
+		return true;
 	state = SDL_GetKeyboardState(NULL);
 	return !state[key]; 
 }
 
 b8 isButtonDown(u32 controllerID, ControllerCode button)
 {
-	if (imguiCapturingInput)
+	if (imguiCapturingInput || gameInputBlocked)
 		return false;
 
 	SDL_Gamepad* pad = gamepads[controllerID];
@@ -322,7 +339,7 @@ b8 isButtonDown(u32 controllerID, ControllerCode button)
 
 b8 isButtonUp(u32 controllerID, ControllerCode button)
 {
-	if (imguiCapturingInput)
+	if (imguiCapturingInput || gameInputBlocked)
 		return false;
 
 	SDL_Gamepad* pad = gamepads[controllerID];
@@ -338,13 +355,19 @@ b8 isButtonUp(u32 controllerID, ControllerCode button)
 
 b8 isMouseDown(u32 button)
 {
-	if (imguiCapturingInput)
+	if (imguiCapturingInput || gameInputBlocked)
 		return false;
 	return (SDL_GetMouseState(NULL,NULL) & SDL_BUTTON_MASK(button)) != 0;
 }
 void getMouseDelta(f32*x,f32*y)
 {
 	// The copy taken in updateInputAxes: the same for every caller this frame.
+	if (gameInputBlocked)
+	{
+		if (x) *x = 0.0f;
+		if (y) *y = 0.0f;
+		return;
+	}
 	if (x) *x = s_mouseDeltaX;
 	if (y) *y = s_mouseDeltaY;
 }
@@ -359,6 +382,11 @@ Vec2 getMousePosition(void)
 void setInputCaptureState(b8 captured)
 {
 	imguiCapturingInput = captured;
+}
+
+void setGameInputBlocked(b8 blocked)
+{
+	gameInputBlocked = blocked;
 }
 
 static b8 mouseCaptured = false;

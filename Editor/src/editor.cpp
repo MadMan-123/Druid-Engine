@@ -1537,9 +1537,11 @@ static void resizeViewportFramebuffers(u32 width, u32 height)
     viewportWidth = width;
     viewportHeight = height;
 
-    // Resize all FBOs
+    // Resize all FBOs, except the Game panel's: those follow the Game panel's size
+    // (resizeGameTargets).
     for (u32 i = 0; i < MAX_FBOS; i++)
     {
+        if (i == GAME_FBO_INDEX || i == GAME_DISPLAY_FBO_INDEX) continue;
         if (viewportFBs[i].fbo == 0)
         {
             viewportFBs[i] = createFramebuffer(viewportWidth, viewportHeight, GL_RGBA8, true);
@@ -1616,185 +1618,280 @@ void resetEditorCamera()
     sceneCam.orientation = quatNormalize(quatMul(yawQuat, pitchQuat));
 }
 
-static void renderGameScene()
+//=====================================================================================================================
+// Drawing the scene
+//
+// The Viewport (editor camera) and the Game panel (the player's camera) are two
+// pictures of the same scene. Each fills in a SceneView and hands it to
+// drawSceneView, so both go through the same draw code. rendererBeginFrame runs
+// once per frame before either picture (drawViewportWindow); each picture then
+// uploads its own camera.
+
+typedef struct
 {
-    // Ensure framebuffer exists before rendering
-    if (viewportFBs[activeFBO].fbo == 0 || viewportWidth == 0 || viewportHeight == 0)
+    const Camera *camera;         // whose eyes: sceneCam, or the game's camera
+    Framebuffer  *target;         // colour + depth the picture ends up in
+    u32           gBuffer;        // renderer GBuffer slot for the deferred path, (u32)-1 for none
+    b8            editorOverlays; // gizmos, collider and light outlines, transform handles, camera markers
+} SceneView;
+
+// The skybox, behind everything already drawn (depth test LEQUAL, no depth writes).
+static void drawSkybox()
+{
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_FALSE);
+    glUseProgram(skyboxShader);
+    glBindVertexArray(skyboxMesh->vao);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, cubeMapTexture);
+    glDrawArrays(GL_TRIANGLES, 0, 36);
+    glBindVertexArray(0);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
+}
+
+// Every active scene entity that has a model. Camera entities have none; they get a
+// small marker when cameraMarkers is set (editor overlays only, so the Game view
+// never shows the camera it is looking through).
+static void drawSceneEntities(b8 cameraMarkers)
+{
+    PROFILE_SCOPE("Scene Render");
+    Transform newTransform = {0};
+    u32 lastBoundShader = 0;
+    MaterialUniforms cachedUniforms = {0};
+    for (u32 id = 0; id < entityCount; id++)
     {
-        // Framebuffer not initialized yet, skip rendering
-        return;
-    }
+        if (!isActive[id]) continue;
 
-    f32 dt = (f32)(1.0 / (editor->fps > 0.0 ? editor->fps : 60.0));
-
-    // Start a new gizmo draw batch for this frame
-    gizmoBeginFrame();
-
-    // ── Sync camera into the renderer's active camera slot ──
-    // Edit mode: always sync the editor free-cam (sceneCam).
-    // Play mode: the game DLL / ECS systems own the camera — do NOT
-    //            overwrite it here.  The initial position is set from the
-    //            scene camera entity in doBuildAndRun().
-    if (!g_gameRunning && renderer && g_editorCamSlot != (u32)-1)
-    {
-        Camera *rCam = rendererGetCamera(renderer, g_editorCamSlot);
-        if (rCam) *rCam = sceneCam;
-    }
-
-    // Push the renderer's active camera + timing into the core UBO
-    // In play mode, the game plugin may have updated the camera pointer,
-    // so call rendererBeginFrame AFTER game plugin gets a chance to move
-    // the camera.
-    if (renderer)
-        rendererBeginFrame(renderer, dt);
-
-    bindFramebuffer(&viewportFBs[activeFBO]);
-    glEnable(GL_DEPTH_TEST);
-    glClearColor(0.2f, 0.4f, 0.8f, 1.0f); // Blue clear color to test scene rendering
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-    // ── Play mode: render scene, then hand off to game plugin + ECS ──
-    if (g_gameRunning && g_gameDLL.loaded)
-    {
-        b8 deferred = renderer && renderer->useDeferredRendering
-                      && renderer->activeGBuffer != (u32)-1;
-
-        // If deferred, bind GBuffer for all geometry (scene + ECS)
-        if (deferred)
-            rendererBeginDeferredPass(renderer);
-
-        // Draw skybox (always forward — doesn't write to GBuffer)
-        if (!deferred)
+        // In play mode, entities assigned to a running archetype are drawn by
+        // rendererDrawRenderables (drawGameRenderCallbacks). Skip them here to
+        // prevent double-rendering (ghost/duplicate models with mismatched materials).
+        if (archetypeIDs)
         {
-            glDepthFunc(GL_LEQUAL);
-            glDepthMask(GL_FALSE);
-            glUseProgram(skyboxShader);
-            glBindVertexArray(skyboxMesh->vao);
-            glBindTexture(GL_TEXTURE_CUBE_MAP, cubeMapTexture);
-            glDrawArrays(GL_TRIANGLES, 0, 36);
-            glBindVertexArray(0);
-            glDepthMask(GL_TRUE);
-            glDepthFunc(GL_LESS);
-        }
-
-        // Draw scene entities
-        {
-        PROFILE_SCOPE("Scene Render");
-        Transform newTransform = {0};
-        u32 lastBoundShader = 0;
-        MaterialUniforms cachedUniforms = {0};
-        for (u32 id = 0; id < entityCount; id++)
-        {
-            if (!isActive[id]) continue;
-
-            // In play mode, entities assigned to ECS archetypes are rendered
-            // in the ECS render pass below. Skip them here to prevent
-            // double-rendering (ghost/duplicate models with mismatched materials).
-            if (archetypeIDs)
-            {
-                u32 aid = archetypeIDs[id];
-                if (aid != (u32)-1
-                    && aid < MAX_ARCHETYPE_SYSTEMS
-                    && g_ecsSystemLoaded[aid]
-                    && g_ecsArchetypes[aid].arena)
-                    continue;
-            }
-
-            newTransform = {positions[id], rotations[id], scales[id]};
-
-            u32 modelID = modelIDs[id];
-            if (modelID == (u32)-1 || modelID >= resources->modelUsed)
-            {
-                if (sceneCameraFlags && sceneCameraFlags[id])
-                {
-                    Transform marker = {positions[id], rotations[id], {0.2f, 0.2f, 0.35f}};
-                    drawSceneCameraMarker(marker);
-                }
+            u32 aid = archetypeIDs[id];
+            if (aid != (u32)-1
+                && aid < MAX_ARCHETYPE_SYSTEMS
+                && g_ecsSystemLoaded[aid]
+                && g_ecsArchetypes[aid].arena)
                 continue;
-            }
+        }
 
-            Model *model = &resources->modelBuffer[modelID];
-            if (!model) continue;
+        newTransform = {positions[id], rotations[id], scales[id]};
 
-            u32 entityShader = shaderHandles[id];
-            u32 shaderToUse = (entityShader != 0) ? entityShader : shader;
-
-            // Only re-bind shader + re-query uniform locations when shader changes
-            if (shaderToUse != lastBoundShader)
+        u32 modelID = modelIDs[id];
+        if (modelID == (u32)-1 || modelID >= resources->modelUsed)
+        {
+            if (cameraMarkers && sceneCameraFlags && sceneCameraFlags[id])
             {
-                glUseProgram(shaderToUse);
-                cachedUniforms = getMaterialUniforms(shaderToUse);
-                lastBoundShader = shaderToUse;
+                Transform marker = {positions[id], rotations[id], {0.2f, 0.2f, 0.35f}};
+                drawSceneCameraMarker(marker);
+                lastBoundShader = 0;   // the marker bound its own shader
             }
-            updateShaderModel(shaderToUse, newTransform);
+            continue;
+        }
 
-            for (u32 i = 0; i < model->meshCount; i++)
+        Model *model = &resources->modelBuffer[modelID];
+
+        u32 entityShader = shaderHandles[id];
+        u32 shaderToUse = (entityShader != 0) ? entityShader : shader;
+
+        // Only re-bind shader + re-query uniform locations when shader changes
+        if (shaderToUse != lastBoundShader)
+        {
+            glUseProgram(shaderToUse);
+            cachedUniforms = getMaterialUniforms(shaderToUse);
+            lastBoundShader = shaderToUse;
+        }
+        updateShaderModel(shaderToUse, newTransform);
+
+        for (u32 i = 0; i < model->meshCount; i++)
+        {
+            u32 meshIndex = model->meshIndices[i];
+            if (meshIndex >= resources->meshUsed) continue;
+
+            Mesh *mesh = &resources->meshBuffer[meshIndex];
+            if (!mesh || mesh->vao == 0) continue;
+
+            u32 materialIndex = model->materialIndices[i];
+            if (entityMaterialIDs && entityMaterialIDs[id] != (u32)-1)
+                materialIndex = entityMaterialIDs[id];
+            if (materialIndex < resources->materialUsed)
             {
-                u32 meshIndex = model->meshIndices[i];
-                if (meshIndex >= resources->meshUsed) continue;
-
-                Mesh *mesh = &resources->meshBuffer[meshIndex];
-                if (!mesh || mesh->vao == 0) continue;
-
-                u32 materialIndex = model->materialIndices[i];
-                if (entityMaterialIDs && entityMaterialIDs[id] != (u32)-1)
-                    materialIndex = entityMaterialIDs[id];
-                if (materialIndex < resources->materialUsed)
-                {
-                    Material *material = &resources->materialBuffer[materialIndex];
-                    updateMaterial(material, &cachedUniforms);
-                }
-                drawMesh(mesh);
+                Material *material = &resources->materialBuffer[materialIndex];
+                updateMaterial(material, &cachedUniforms);
             }
+            drawMesh(mesh);
         }
-        } // PROFILE_SCOPE("Scene Render")
+    }
+}
 
-        // Run ECS system render callbacks (custom rendering per archetype). Renderables
-        // draw below in one pass. All geometry goes to the same render target (GBuffer
-        // if deferred, viewport FBO if forward).
+// Play mode: the archetype render callbacks, every renderable (store-based
+// archetypes) in one pass, then the game plugin's render. All of it goes to the
+// bound target (GBuffer if deferred, the view's framebuffer if forward).
+// Runs once per picture, so twice a frame when the Viewport and the Game panel
+// both show. The engine's own callbacks only draw (runtimeBeginScenePass and
+// runtimeEndScenePass do nothing in editor play); game code that changes state
+// in a render callback would see it called twice.
+static void drawGameRenderCallbacks(f32 dt)
+{
+    PROFILE_SCOPE("ECS Render");
+    // Game code reads input through the engine; it only gets it while the Game
+    // panel has the input (see updateGameInputOwner).
+    setGameInputBlocked(!g_gameHasInput);
+    for (u32 a = 0; a < g_archRegistry.count && a < MAX_ARCHETYPE_SYSTEMS; a++)
+    {
+        if (g_ecsArchEntityCount[a] == 0 && !FLAG_CHECK(g_ecsArchetypes[a].flags, ARCH_BUFFERED)) continue;
+        if (g_ecsSystemLoaded[a] && g_ecsSystems[a].render)
+            g_ecsSystems[a].render(&g_ecsArchetypes[a], renderer);
+    }
+    if (renderer)
+        rendererDrawRenderables(renderer);
+    g_gameDLL.plugin.render(dt);
+    setGameInputBlocked(false);
+}
+
+// Edit mode: an outline for every scene entity with a configured collider.
+static void drawSceneColliderOutlines()
+{
+    if (!showColliders || !colliderShapes) return;
+
+    for (u32 id = 0; id < entityCount; id++)
+    {
+        if (!isActive[id] || colliderShapes[id] == 0) continue;
+
+        Vec3 pos = positions[id];
+        if (colliderOffsetXs || colliderOffsetYs || colliderOffsetZs)
         {
-        PROFILE_SCOPE("ECS Render");
-        for (u32 a = 0; a < g_archRegistry.count && a < MAX_ARCHETYPE_SYSTEMS; a++)
-        {
-            if (g_ecsArchEntityCount[a] == 0 && !FLAG_CHECK(g_ecsArchetypes[a].flags, ARCH_BUFFERED)) continue;
-            if (g_ecsSystemLoaded[a] && g_ecsSystems[a].render)
-                g_ecsSystems[a].render(&g_ecsArchetypes[a], renderer);
+            Vec3 off = { colliderOffsetXs ? colliderOffsetXs[id] : 0.0f,
+                         colliderOffsetYs ? colliderOffsetYs[id] : 0.0f,
+                         colliderOffsetZs ? colliderOffsetZs[id] : 0.0f };
+            pos = v3Add(pos, off);
         }
-        // Every renderable (store-based archetypes) in one pass.
-        if (renderer)
-            rendererDrawRenderables(renderer);
-        // Game plugin render — called here so it writes into the correct FBO / GBuffer,
-        // not before the FBO bind where its output would be cleared immediately.
-        if (g_gameDLL.loaded)
-            g_gameDLL.plugin.render(dt);
-        } // PROFILE_SCOPE("ECS Render")
+        GizmoColor col = (manipulateTransform && id == (u32)inspectorEntityID)
+                         ? makeGizmoColor(1.0f, 1.0f, 0.0f, 1.0f)
+                         : makeGizmoColor(0.0f, 1.0f, 0.0f, 1.0f);
 
-        // End deferred geometry pass, run lighting, then draw skybox on top
-        if (deferred)
+        if (colliderShapes[id] == 1 && sphereRadii) // Sphere
         {
-            rendererEndDeferredPass(renderer);
-
-            // Upload scene lights before lighting pass
-            uploadSceneLights();
-
-            // Lighting pass renders to the viewport FBO
-            bindFramebuffer(&viewportFBs[activeFBO]);
-            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-            rendererLightingPass(renderer, deferredLightingShader);
-
-            // Draw skybox after lighting (writes directly to viewport FBO)
-            glDepthFunc(GL_LEQUAL);
-            glDepthMask(GL_FALSE);
-            glUseProgram(skyboxShader);
-            glBindVertexArray(skyboxMesh->vao);
-            glBindTexture(GL_TEXTURE_CUBE_MAP, cubeMapTexture);
-            glDrawArrays(GL_TRIANGLES, 0, 36);
-            glBindVertexArray(0);
-            glDepthMask(GL_TRUE);
-            glDepthFunc(GL_LESS);
+            // Size 0 means "from the scale", the same rule bodyCreate uses.
+            f32 r = sphereRadii[id];
+            if (r <= 0.0f)
+            {
+                Vec3 sc = scales[id];
+                r = fabsf(sc.x);
+                if (fabsf(sc.y) > r) r = fabsf(sc.y);
+                if (fabsf(sc.z) > r) r = fabsf(sc.z);
+            }
+            gizmoDrawSphere(pos, r, col);
         }
+        else if (colliderShapes[id] == 2 && colliderHalfXs) // Box
+        {
+            // All three 0 means "from the scale", the same rule bodyCreate uses.
+            // The built-in meshes span -1..1, so the half size is the scale itself.
+            Vec3 half = {colliderHalfXs[id], colliderHalfYs[id], colliderHalfZs[id]};
+            if (half.x <= 0.0f && half.y <= 0.0f && half.z <= 0.0f)
+                half = {fabsf(scales[id].x), fabsf(scales[id].y), fabsf(scales[id].z)};
+            gizmoDrawBox(pos, half, col);
+        }
+    }
+}
 
-        // Collider gizmos in play mode: every live body, read from the body store.
+// Edit mode: a marker for every scene entity marked as a light.
+static void drawLightGizmos()
+{
+    if (!showLightGizmos || !isLight) return;
+
+    for (u32 id = 0; id < entityCount; id++)
+    {
+        if (!isActive[id] || !isLight[id]) continue;
+
+        Vec3 pos = positions[id];
+        f32 cr = lightColorRs ? lightColorRs[id] : 1.0f;
+        f32 cg = lightColorGs ? lightColorGs[id] : 1.0f;
+        f32 cb = lightColorBs ? lightColorBs[id] : 1.0f;
+        GizmoColor col = makeGizmoColor(cr, cg, cb, 1.0f);
+        u32 lt = lightTypes ? lightTypes[id] : 0;
+
+        if (lt == LIGHT_TYPE_POINT)
+        {
+            f32 r = lightRanges ? lightRanges[id] * 0.1f : 0.3f;
+            if (r < 0.1f) r = 0.1f;
+            if (r > 2.0f) r = 2.0f;
+            gizmoDrawSphere(pos, r, col);
+        }
+        else if (lt == LIGHT_TYPE_DIRECTIONAL)
+        {
+            Vec3 dir = {
+                lightDirXs ? lightDirXs[id] : 0.0f,
+                lightDirYs ? lightDirYs[id] : -1.0f,
+                lightDirZs ? lightDirZs[id] : 0.0f
+            };
+            Vec3 end = v3Add(pos, v3Scale(dir, 2.0f));
+            gizmoDrawArrow(pos, end, 0.15f, col);
+        }
+        else if (lt == LIGHT_TYPE_SPOT)
+        {
+            Vec3 dir = {
+                lightDirXs ? lightDirXs[id] : 0.0f,
+                lightDirYs ? lightDirYs[id] : -1.0f,
+                lightDirZs ? lightDirZs[id] : 0.0f
+            };
+            Vec3 end = v3Add(pos, v3Scale(dir, 2.0f));
+            gizmoDrawArrow(pos, end, 0.15f, col);
+            f32 outerCos = lightOuterCones ? lightOuterCones[id] : 0.8192f;
+            f32 coneRadius = sqrtf(1.0f - outerCos * outerCos) / (outerCos > 0.01f ? outerCos : 0.01f);
+            gizmoDrawCircle(end, dir, coneRadius, col);
+        }
+    }
+}
+
+// Edit mode: the X/Y/Z move handles on the selected entity, drawn on top. They
+// keep the same size on screen, so they scale with the distance to the camera.
+static void drawTransformHandles(Vec3 cameraPos)
+{
+    if (!manipulateTransform) return;
+
+    Vec3 pos = positions[inspectorEntityID];
+
+    f32 dist = v3Mag(v3Sub(pos, cameraPos));
+    if (dist < 1.0f) dist = 1.0f;
+    f32 gizmoScale = dist * 0.12f;
+
+    const f32 scaleSize   = 0.06f * gizmoScale;
+    const f32 scaleLength = 1.0f  * gizmoScale;
+    const f32 offset      = 0.5f  * gizmoScale;
+
+    Vec3 offX = {offset, 0.0f,    0.0f};
+    Vec3 offY = {0.0f,   offset,  0.0f};
+    Vec3 offZ = {0.0f,   0.0f,   -offset};
+    Transform X = {v3Add(pos, offX), quatIdentity(), {scaleLength, scaleSize, scaleSize}};
+    Transform Y = {v3Add(pos, offY), quatIdentity(), {scaleSize, scaleLength, scaleSize}};
+    Transform Z = {v3Add(pos, offZ), quatIdentity(), {scaleSize, scaleSize, scaleLength}};
+
+    glDisable(GL_DEPTH_TEST);
+    glUseProgram(arrowShader);
+
+    updateShaderModel(arrowShader, X);
+    glUniform3f(colourLocation, 1.0f, 0.2f, 0.2f);
+    drawMesh(cubeMesh);
+
+    updateShaderModel(arrowShader, Y);
+    glUniform3f(colourLocation, 0.2f, 1.0f, 0.2f);
+    drawMesh(cubeMesh);
+
+    updateShaderModel(arrowShader, Z);
+    glUniform3f(colourLocation, 0.2f, 0.4f, 1.0f);
+    drawMesh(cubeMesh);
+
+    glEnable(GL_DEPTH_TEST);
+}
+
+// Editor-only drawing on top of the scene. Edit mode: collider and light outlines
+// from the scene, and the transform handles. Play mode: every live physics body,
+// when View > Colliders In Play Mode is on.
+static void drawEditorOverlays(const Camera *cam)
+{
+    if (g_gameRunning)
+    {
         if (showColliders && showGizmosInPlayMode)
         {
             bodyDebugDraw([](Vec3 center, Vec3 half, f32 radius, u32 shape, void *)
@@ -1805,279 +1902,85 @@ static void renderGameScene()
                     gizmoDrawSphere(center, radius, makeGizmoColor(0.0f, 1.0f, 0.0f, 1.0f));
             }, nullptr);
         }
-
-        // Flush gizmo overlay (draws on top with depth test disabled)
-        {
-            Camera *activeCam = renderer ? rendererGetCamera(renderer, renderer->activeCamera) : nullptr;
-            Camera *cam = activeCam ? activeCam : &sceneCam;
-            Mat4 view = getView(cam, false);
-            Mat4 vp = mat4Mul(cam->projection, view);
-            gizmoEndFrame(vp);
-        }
-
-        unbindFramebuffer();
-        glDisable(GL_DEPTH_TEST);
-        glDepthFunc(GL_LESS);
-        glDepthMask(GL_TRUE);
-        return;
-    }
-
-    // ── Edit mode: render editor scene + gizmos (deferred pipeline) ──
-
-    b8 editDeferred = renderer && renderer->useDeferredRendering
-                      && renderer->activeGBuffer != (u32)-1
-                      && deferredLightingShader != 0;
-
-    // Begin deferred geometry pass — all scene geometry writes into the GBuffer
-    if (editDeferred)
-        rendererBeginDeferredPass(renderer);
-
-    {
-    Transform newTransform = {0};
-    u32 lastBoundShader = 0;
-    MaterialUniforms cachedUniforms = {0};
-    for (u32 id = 0; id < entityCount; id++)
-    {
-        if (!isActive[id])
-            continue;
-
-        newTransform = {positions[id], rotations[id], scales[id]};
-
-        u32 modelID = modelIDs[id];
-        if (modelID == (u32)-1)
-        {
-            if (sceneCameraFlags && sceneCameraFlags[id])
-            {
-                Transform marker = {positions[id], rotations[id], {0.2f, 0.2f, 0.35f}};
-                drawSceneCameraMarker(marker);
-            }
-            continue;
-        }
-        if (modelID < resources->modelUsed)
-        {
-            Model* model = &resources->modelBuffer[modelID];
-            if (!model)
-            {
-                ERROR("Model pointer is NULL for entity %d, modelID %d", id, modelID);
-                continue;
-            }
-
-            u32 entityShader = shaderHandles[id];
-            u32 shaderToUse = (entityShader != 0) ? entityShader : shader;
-
-            if (shaderToUse != lastBoundShader)
-            {
-                glUseProgram(shaderToUse);
-                cachedUniforms = getMaterialUniforms(shaderToUse);
-                lastBoundShader = shaderToUse;
-            }
-            updateShaderModel(shaderToUse, newTransform);
-
-            for (u32 i = 0; i < model->meshCount; i++)
-            {
-                u32 meshIndex = model->meshIndices[i];
-                if (meshIndex >= resources->meshUsed) continue;
-
-                Mesh* mesh = &resources->meshBuffer[meshIndex];
-                if (!mesh || mesh->vao == 0) continue;
-
-                u32 materialIndex = model->materialIndices[i];
-                if (entityMaterialIDs && entityMaterialIDs[id] != (u32)-1)
-                    materialIndex = entityMaterialIDs[id];
-                if (materialIndex < resources->materialUsed)
-                {
-                    Material* material = &resources->materialBuffer[materialIndex];
-                    updateMaterial(material, &cachedUniforms);
-                }
-                drawMesh(mesh);
-            }
-        }
-    }
-    }
-
-    if (editDeferred)
-    {
-        // End geometry pass, run lighting into the viewport FBO
-        rendererEndDeferredPass(renderer);
-
-        uploadSceneLights();
-
-        bindFramebuffer(&viewportFBs[activeFBO]);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        rendererLightingPass(renderer, deferredLightingShader);
-
-        // Skybox after lighting — GBuffer depth was blitted by rendererLightingPass
-        glDepthFunc(GL_LEQUAL);
-        glDepthMask(GL_FALSE);
-        glUseProgram(skyboxShader);
-        glBindVertexArray(skyboxMesh->vao);
-        glBindTexture(GL_TEXTURE_CUBE_MAP, cubeMapTexture);
-        glDrawArrays(GL_TRIANGLES, 0, 36);
-        glBindVertexArray(0);
-        glDepthMask(GL_TRUE);
-        glDepthFunc(GL_LESS);
     }
     else
     {
-        // Forward fallback: draw skybox first
-        glDepthFunc(GL_LEQUAL);
-        glDepthMask(GL_FALSE);
-        glUseProgram(skyboxShader);
-        glBindVertexArray(skyboxMesh->vao);
-        glBindTexture(GL_TEXTURE_CUBE_MAP, cubeMapTexture);
-        glDrawArrays(GL_TRIANGLES, 0, 36);
-        glBindVertexArray(0);
-        glDepthMask(GL_TRUE);
-        glDepthFunc(GL_LESS);
+        drawSceneColliderOutlines();
+        drawLightGizmos();
+        drawTransformHandles(cam->pos);
     }
 
-    // Draw collider gizmos for all scene entities with a configured collider (edit mode)
-    if (showColliders && colliderShapes)
+    // Flush the gizmo batch (drawn on top, depth test off)
+    Mat4 view = getView(cam, false);
+    Mat4 vp = mat4Mul(cam->projection, view);
+    gizmoEndFrame(vp);
+}
+
+// Draws one picture of the scene from view->camera into view->target.
+// rendererBeginFrame must already have run this frame.
+static void drawSceneView(const SceneView *view, f32 dt)
+{
+    // Framebuffer not created yet (the first frames): nothing to draw into.
+    if (!view->target || view->target->fbo == 0) return;
+
+    if (renderer)
+        rendererUseCamera(renderer, view->camera);
+
+    // The renderer's deferred calls work on its active GBuffer. Point it at this
+    // view's GBuffer, which has this view's size, and put it back at the end.
+    u32 savedGBuffer = (u32)-1;
+    if (renderer)
     {
-        for (u32 id = 0; id < entityCount; id++)
-        {
-            if (!isActive[id] || colliderShapes[id] == 0) continue;
-
-            Vec3 pos = positions[id];
-            if (colliderOffsetXs || colliderOffsetYs || colliderOffsetZs)
-            {
-                Vec3 off = { colliderOffsetXs ? colliderOffsetXs[id] : 0.0f,
-                             colliderOffsetYs ? colliderOffsetYs[id] : 0.0f,
-                             colliderOffsetZs ? colliderOffsetZs[id] : 0.0f };
-                pos = v3Add(pos, off);
-            }
-            GizmoColor col = (manipulateTransform && id == (u32)inspectorEntityID)
-                             ? makeGizmoColor(1.0f, 1.0f, 0.0f, 1.0f)
-                             : makeGizmoColor(0.0f, 1.0f, 0.0f, 1.0f);
-
-            if (colliderShapes[id] == 1 && sphereRadii) // Sphere
-            {
-                // Size 0 means "from the scale", the same rule bodyCreate uses.
-                f32 r = sphereRadii[id];
-                if (r <= 0.0f)
-                {
-                    Vec3 sc = scales[id];
-                    r = fabsf(sc.x);
-                    if (fabsf(sc.y) > r) r = fabsf(sc.y);
-                    if (fabsf(sc.z) > r) r = fabsf(sc.z);
-                }
-                gizmoDrawSphere(pos, r, col);
-            }
-            else if (colliderShapes[id] == 2 && colliderHalfXs) // Box
-            {
-                // All three 0 means "from the scale", the same rule bodyCreate uses.
-                // The built-in meshes span -1..1, so the half size is the scale itself.
-                Vec3 half = {colliderHalfXs[id], colliderHalfYs[id], colliderHalfZs[id]};
-                if (half.x <= 0.0f && half.y <= 0.0f && half.z <= 0.0f)
-                    half = {fabsf(scales[id].x), fabsf(scales[id].y), fabsf(scales[id].z)};
-                gizmoDrawBox(pos, half, col);
-            }
-        }
+        savedGBuffer = renderer->activeGBuffer;
+        renderer->activeGBuffer = view->gBuffer;
     }
+    b8 deferred = renderer && renderer->useDeferredRendering
+                  && view->gBuffer != (u32)-1
+                  && deferredLightingShader != 0;
+    b8 gameRunning = g_gameRunning && g_gameDLL.loaded;
 
-    // Draw light gizmos for all scene entities marked as lights (edit mode)
-    if (showLightGizmos && isLight)
+    if (view->editorOverlays)
+        gizmoBeginFrame();
+
+    bindFramebuffer(view->target);
+    glEnable(GL_DEPTH_TEST);
+    glClearColor(0.2f, 0.4f, 0.8f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    // Deferred: all geometry goes into the GBuffer, the skybox comes after lighting.
+    // Forward: the skybox goes first, straight into the target.
+    if (deferred)
+        rendererBeginDeferredPass(renderer);
+    else
+        drawSkybox();
+
+    drawSceneEntities(view->editorOverlays);
+    if (gameRunning)
+        drawGameRenderCallbacks(dt);
+
+    if (deferred)
     {
-        for (u32 id = 0; id < entityCount; id++)
-        {
-            if (!isActive[id] || !isLight[id]) continue;
+        rendererEndDeferredPass(renderer);
+        uploadSceneLights();
 
-            Vec3 pos = positions[id];
-            f32 cr = lightColorRs ? lightColorRs[id] : 1.0f;
-            f32 cg = lightColorGs ? lightColorGs[id] : 1.0f;
-            f32 cb = lightColorBs ? lightColorBs[id] : 1.0f;
-            GizmoColor col = makeGizmoColor(cr, cg, cb, 1.0f);
-            u32 lt = lightTypes ? lightTypes[id] : 0;
-
-            if (lt == LIGHT_TYPE_POINT)
-            {
-                f32 r = lightRanges ? lightRanges[id] * 0.1f : 0.3f;
-                if (r < 0.1f) r = 0.1f;
-                if (r > 2.0f) r = 2.0f;
-                gizmoDrawSphere(pos, r, col);
-            }
-            else if (lt == LIGHT_TYPE_DIRECTIONAL)
-            {
-                Vec3 dir = {
-                    lightDirXs ? lightDirXs[id] : 0.0f,
-                    lightDirYs ? lightDirYs[id] : -1.0f,
-                    lightDirZs ? lightDirZs[id] : 0.0f
-                };
-                Vec3 end = v3Add(pos, v3Scale(dir, 2.0f));
-                gizmoDrawArrow(pos, end, 0.15f, col);
-            }
-            else if (lt == LIGHT_TYPE_SPOT)
-            {
-                Vec3 dir = {
-                    lightDirXs ? lightDirXs[id] : 0.0f,
-                    lightDirYs ? lightDirYs[id] : -1.0f,
-                    lightDirZs ? lightDirZs[id] : 0.0f
-                };
-                Vec3 end = v3Add(pos, v3Scale(dir, 2.0f));
-                gizmoDrawArrow(pos, end, 0.15f, col);
-                f32 outerCos = lightOuterCones ? lightOuterCones[id] : 0.8192f;
-                f32 coneRadius = sqrtf(1.0f - outerCos * outerCos) / (outerCos > 0.01f ? outerCos : 0.01f);
-                gizmoDrawCircle(end, dir, coneRadius, col);
-            }
-        }
+        // Lighting writes the target; it also copies the GBuffer depth into it,
+        // so the skybox and the overlays after it are depth-correct.
+        bindFramebuffer(view->target);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        rendererLightingPass(renderer, deferredLightingShader);
+        drawSkybox();
     }
 
-    // Gizmo handles (always forward, drawn on top)
-    if (manipulateTransform)
-    {
-        Vec3 pos = positions[inspectorEntityID];
-
-        f32 dist = v3Mag(v3Sub(pos, sceneCam.pos));
-        if (dist < 1.0f) dist = 1.0f;
-        f32 gizmoScale = dist * 0.12f;
-
-        const f32 scaleSize   = 0.06f * gizmoScale;
-        const f32 scaleLength = 1.0f  * gizmoScale;
-        const f32 offset      = 0.5f  * gizmoScale;
-
-        Vec3 offX = {offset, 0.0f,    0.0f};
-        Vec3 offY = {0.0f,   offset,  0.0f};
-        Vec3 offZ = {0.0f,   0.0f,   -offset};
-        Transform X = {v3Add(pos, offX), quatIdentity(), {scaleLength, scaleSize, scaleSize}};
-        Transform Y = {v3Add(pos, offY), quatIdentity(), {scaleSize, scaleLength, scaleSize}};
-        Transform Z = {v3Add(pos, offZ), quatIdentity(), {scaleSize, scaleSize, scaleLength}};
-
-        glDisable(GL_DEPTH_TEST);
-        glUseProgram(arrowShader);
-
-        updateShaderModel(arrowShader, X);
-        glUniform3f(colourLocation, 1.0f, 0.2f, 0.2f);
-        drawMesh(cubeMesh);
-
-        updateShaderModel(arrowShader, Y);
-        glUniform3f(colourLocation, 0.2f, 1.0f, 0.2f);
-        drawMesh(cubeMesh);
-
-        updateShaderModel(arrowShader, Z);
-        glUniform3f(colourLocation, 0.2f, 0.4f, 1.0f);
-        drawMesh(cubeMesh);
-
-        glEnable(GL_DEPTH_TEST);
-    }
-
-    // Flush gizmo overlay (draws on top with depth test disabled)
-    {
-        Camera *gizmoCam = &sceneCam;
-        if (g_gameRunning && renderer)
-        {
-            Camera *activeCam = rendererGetCamera(renderer, renderer->activeCamera);
-            if (activeCam) gizmoCam = activeCam;
-        }
-
-        Mat4 view = getView(gizmoCam, false);
-        Mat4 vp = mat4Mul(gizmoCam->projection, view);
-        gizmoEndFrame(vp);
-    }
+    if (view->editorOverlays)
+        drawEditorOverlays(view->camera);
 
     unbindFramebuffer();
     glDisable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
     glDepthMask(GL_TRUE);
+
+    if (renderer)
+        renderer->activeGBuffer = savedGBuffer;
 }
 
 ImVec2 g_viewportScreenPos = ImVec2(0, 0);
@@ -2142,8 +2045,9 @@ static void drawViewportWindow()
     // The mouse wheel over the Viewport sets the camera speed. It is read here,
     // inside the frame: ImGui clears the wheel when the frame ends, so update()
     // in main.cpp would never see it. The window does not scroll (see the flags
-    // above), so no other panel reacts. In play mode the wheel belongs to the game.
-    if (canMoveViewPort && !g_gameRunning && ImGui::GetIO().MouseWheel != 0.0f)
+    // above), so no other panel reacts. The Viewport is the editor camera in play
+    // mode too, so the wheel works there as well.
+    if (canMoveViewPort && ImGui::GetIO().MouseWheel != 0.0f)
         cameraSpeedFromWheel(ImGui::GetIO().MouseWheel);
 
     // The picture fills the panel, and the camera's aspect follows the panel's
@@ -2182,22 +2086,33 @@ static void drawViewportWindow()
     sceneCam.projection =
         mat4Perspective(radians(g_editorFov), targetAspect, g_editorNear, g_editorFar);
 
-    // Sync camera into renderer and push UBO BEFORE the ID pass so that
-    // entity/gizmo picking uses the current frame's view/projection matrices.
-    // (rendererBeginFrame inside renderGameScene would be too late.)
+    // Edit mode: the renderer's camera slot follows the editor camera, so Play
+    // starts the game camera here when the scene has no camera entity. In play
+    // mode the game owns that slot; the editor camera is drawn without it.
     if (renderer && !g_gameRunning && g_editorCamSlot != (u32)-1)
     {
-        Camera *rCam = (Camera *)bufferGet(&renderer->cameras, g_editorCamSlot);
-        if (rCam)
-        {
-            *rCam = sceneCam;
-            Mat4 view = getView(rCam, false);
-            updateCoreShaderUBO(renderer->time, &rCam->pos, &view, &rCam->projection);
-        }
+        Camera *rCam = rendererGetCamera(renderer, g_editorCamSlot);
+        if (rCam) *rCam = sceneCam;
     }
 
+    // Push the editor camera BEFORE the ID pass so that entity/gizmo picking
+    // uses the current frame's view/projection matrices.
+    if (renderer)
+        rendererUseCamera(renderer, &sceneCam);
     renderIDPass();
-    renderGameScene();
+
+    // Once per frame, before any picture: time, instance buffers, frame cursors.
+    // Each picture (this one, then the Game panel's) uploads its own camera.
+    f32 dt = (f32)(1.0 / (editor->fps > 0.0 ? editor->fps : 60.0));
+    if (renderer)
+        rendererBeginFrame(renderer, dt);
+
+    SceneView view = {0};
+    view.camera         = &sceneCam;
+    view.target         = &viewportFBs[activeFBO];
+    view.gBuffer        = renderer ? renderer->activeGBuffer : (u32)-1;
+    view.editorOverlays = true;
+    drawSceneView(&view, dt);
 
     // Debug: Show what's happening with the conditions
         b8 shaderReady = (fboShader != 0);
@@ -2231,6 +2146,201 @@ static void drawViewportWindow()
 
     ImGui::End();
 
+}
+
+//=====================================================================================================================
+// Game panel
+//
+// What the player sees. In play mode: the game's active camera. In edit mode: the
+// scene's camera entity, so a shot can be framed before pressing Play. No editor
+// overlays. Drawn only while the panel is visible (not closed, collapsed or a
+// tab behind another one).
+
+static b8  showGameWindow   = true;     // View > Game
+static b8  g_focusGameTab   = false;    // set by Play: bring the Game tab forward (focusGameTabIfAsked)
+static u32 g_gameGBuffer    = (u32)-1;  // renderer GBuffer slot sized to the Game panel
+static i32 g_gameDrawnFrame = -1;       // ImGui frame the Game picture was last drawn (self-test check)
+b8 g_gameHasInput = false;              // see updateGameInputOwner
+
+// The Game panel's own targets: its scene picture, that picture after
+// post-processing, and a GBuffer of the same size for the deferred path.
+static void resizeGameTargets(u32 width, u32 height)
+{
+    Framebuffer *scene   = &viewportFBs[GAME_FBO_INDEX];
+    Framebuffer *display = &viewportFBs[GAME_DISPLAY_FBO_INDEX];
+    if (scene->fbo != 0 && scene->width == width && scene->height == height) return;
+
+    if (scene->fbo == 0) *scene = createFramebuffer(width, height, GL_RGBA8, true);
+    else                 resizeFramebuffer(scene, width, height);
+    if (display->fbo == 0) *display = createFramebuffer(width, height, GL_RGBA8, false);
+    else                   resizeFramebuffer(display, width, height);
+
+    if (!renderer || !renderer->useDeferredRendering) return;
+    if (g_gameGBuffer != (u32)-1)
+        rendererReleaseGBuffer(renderer, g_gameGBuffer);
+    g_gameGBuffer = rendererAcquireGBuffer(renderer, width, height);
+    if (g_gameGBuffer == (u32)-1)
+        ERROR("Game panel: no free GBuffer slot, so the Game view is drawn without deferred lighting");
+}
+
+// The camera the Game panel draws with, or NULL when there is none. Its aspect
+// is set to the panel's. Play mode: the game's own camera (the renderer's active
+// slot). Edit mode: the scene camera entity, filled into 'scratch', with the
+// editor's lens, which is the lens the game camera starts with on Play.
+// ponytail: always a perspective projection; a game that sets its own (e.g.
+// orthographic) projection gets it overwritten here.
+static Camera *gameViewCamera(Camera *scratch, f32 aspect)
+{
+    Camera *cam = NULL;
+    if (g_gameRunning)
+    {
+        cam = renderer ? rendererGetCamera(renderer, renderer->activeCamera) : NULL;
+    }
+    else
+    {
+        i32 camEntity = findSceneCameraEntity();
+        if (camEntity < 0) return NULL;
+        *scratch = sceneCam;
+        scratch->pos         = positions[camEntity];
+        scratch->orientation = rotations[camEntity];
+        cam = scratch;
+    }
+    if (!cam) return NULL;
+
+    cam->aspect     = aspect;
+    cam->projection = mat4Perspective(radians(cam->fovDeg), aspect, cam->nearClip, cam->farClip);
+    return cam;
+}
+
+// Who gets the keyboard and mouse during play, decided once per frame here:
+//   - a text field anywhere in the editor is being typed into  -> not the game
+//   - the Game panel is hovered                                 -> the game
+//   - the Game panel is focused and the Viewport is not hovered -> the game
+//   - a mouse button is still held from when the game had input -> the game
+//     (a right-drag to look around may leave the panel)
+//   - anything else                                             -> not the game
+// The editor camera moves only while the Viewport is hovered and the game does
+// not have input (update() in main.cpp). Game code reads input through the
+// engine, which reports nothing while setGameInputBlocked is on; the editor turns
+// it on around the game's update and render calls when g_gameHasInput is false.
+static void updateGameInputOwner(b8 panelHovered, b8 panelFocused)
+{
+    if (!g_gameRunning || ImGui::GetIO().WantTextInput)
+    {
+        g_gameHasInput = false;
+        return;
+    }
+    if (panelHovered)
+    {
+        g_gameHasInput = true;
+        return;
+    }
+    if (panelFocused && !canMoveViewPort)
+    {
+        g_gameHasInput = true;
+        return;
+    }
+    b8 buttonHeld = ImGui::IsMouseDown(ImGuiMouseButton_Left)
+                 || ImGui::IsMouseDown(ImGuiMouseButton_Right)
+                 || ImGui::IsMouseDown(ImGuiMouseButton_Middle);
+    if (g_gameHasInput && buttonHeld) return;   // keep it until the button is let go
+    g_gameHasInput = false;
+}
+
+// Text in the middle of the panel, for when there is no picture.
+static void drawGamePanelMessage(const c8 *message, const c8 *hint)
+{
+    ImVec2 avail    = ImGui::GetContentRegionAvail();
+    ImVec2 cursor   = ImGui::GetCursorPos();
+    ImVec2 textSize = ImGui::CalcTextSize(message);
+    f32 lineHeight  = ImGui::GetTextLineHeightWithSpacing();
+    ImGui::SetCursorPos(ImVec2(cursor.x + (avail.x - textSize.x) * 0.5f,
+                               cursor.y + avail.y * 0.5f - lineHeight));
+    ImGui::TextUnformatted(message);
+
+    ImVec2 hintSize = ImGui::CalcTextSize(hint);
+    ImGui::SetCursorPosX(cursor.x + (avail.x - hintSize.x) * 0.5f);
+    ImGui::TextDisabled("%s", hint);
+}
+
+// Must run after drawViewportWindow: that one starts the renderer's frame and
+// decides whether the Viewport is hovered.
+static void drawGameWindow()
+{
+    if (!showGameWindow)
+    {
+        g_gameHasInput = false;
+        return;
+    }
+
+    // No scrolling, as in the Viewport: the mouse wheel over the picture is the game's.
+    b8 visible = ImGui::Begin("Game", &showGameWindow,
+                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    if (!visible)
+    {
+        // Collapsed, or a tab behind another one: nobody sees it, so it costs nothing.
+        g_gameHasInput = false;
+        ImGui::End();
+        return;
+    }
+    updateGameInputOwner(ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem),
+                         ImGui::IsWindowFocused());
+
+    // The picture fills the panel and the camera's aspect follows the panel's shape.
+    const f32 MIN_GAME_SIDE = 16.0f;    // a collapsed panel must not give a 0-sized target
+    ImVec2 avail = ImGui::GetContentRegionAvail();
+    f32 targetW = (avail.x > MIN_GAME_SIDE) ? avail.x : MIN_GAME_SIDE;
+    f32 targetH = (avail.y > MIN_GAME_SIDE) ? avail.y : MIN_GAME_SIDE;
+
+    Camera scratch;
+    Camera *cam = gameViewCamera(&scratch, targetW / targetH);
+    if (!cam)
+    {
+        if (g_gameRunning)
+            drawGamePanelMessage("The game has no active camera", "The renderer's active camera slot is empty");
+        else
+            drawGamePanelMessage("No camera in the scene", "Add one with Create > Camera");
+        ImGui::End();
+        return;
+    }
+
+    resizeGameTargets((u32)targetW, (u32)targetH);
+
+    SceneView view = {0};
+    view.camera         = cam;
+    view.target         = &viewportFBs[GAME_FBO_INDEX];
+    view.gBuffer        = g_gameGBuffer;
+    view.editorOverlays = false;
+    f32 dt = (f32)(1.0 / (editor->fps > 0.0 ? editor->fps : 60.0));
+    drawSceneView(&view, dt);
+
+    // Same post-processing as the Viewport, into the Game panel's display target.
+    Framebuffer *display = &viewportFBs[GAME_DISPLAY_FBO_INDEX];
+    u32 shownTexture = viewportFBs[GAME_FBO_INDEX].texture;
+    if (fboShader != 0 && display->fbo != 0)
+    {
+        bindFramebuffer(display);
+        glClear(GL_COLOR_BUFFER_BIT);
+        renderFBOToScreen(GAME_FBO_INDEX, fboShader);
+        unbindFramebuffer();
+        shownTexture = display->texture;
+    }
+    ImGui::Image((void *)(intptr_t)shownTexture, ImVec2(targetW, targetH), ImVec2(0, 1), ImVec2(1, 0));
+    g_gameDrawnFrame = ImGui::GetFrameCount();
+
+    ImGui::End();
+}
+
+// Play asks for the Game tab to come forward. Done after every panel has been
+// drawn: a panel that appears this frame (the Build Log, on the first Play) takes
+// the focus when it begins, and the last focus request of the frame wins.
+// A closed Game panel is left closed.
+static void focusGameTabIfAsked()
+{
+    if (!g_focusGameTab) return;
+    g_focusGameTab = false;
+    if (showGameWindow)
+        ImGui::SetWindowFocus("Game");
 }
 
 static void drawDebugWindow()
@@ -7986,6 +8096,25 @@ static void restoreSnapshot()
     g_hasPlaySnapshot = false;
 }
 
+// Play starts the game camera (the renderer's active camera slot) at the scene's
+// camera entity, if there is one. Otherwise it starts where the editor camera is,
+// because edit mode keeps that slot in step with the editor camera. The editor
+// camera itself does not move: the Viewport keeps its view during play.
+static void startGameCameraAtSceneCamera()
+{
+    i32 camEntity = findSceneCameraEntity();
+    if (camEntity < 0) return;
+
+    Camera *gameCam = renderer ? rendererGetCamera(renderer, renderer->activeCamera) : NULL;
+    if (!gameCam)
+    {
+        ERROR("Play: the renderer has no active camera, so the scene camera cannot be applied");
+        return;
+    }
+    gameCam->pos         = positions[camEntity];
+    gameCam->orientation = rotations[camEntity];
+}
+
 void doBuildAndRun()
 {
     if (g_gameRunning && g_gameDLL.loaded)
@@ -8039,7 +8168,7 @@ void doBuildAndRun()
     // snapshot the current scene so we can restore it when play stops
     snapshotScene();
 
-    applySceneCameraEntityToSceneCam();
+    startGameCameraAtSceneCamera();
 
     g_gameDLL.plugin.init(hubProjectDir);
 
@@ -8084,6 +8213,7 @@ void doBuildAndRun()
 
     g_gameRunning = true;
     g_entitiesTabRequest = ENTITIES_TAB_RUNTIME;
+    g_focusGameTab = true;
     INFO("Game started (%u ECS systems discovered)", g_ecsSystemCount);
 }
 
@@ -8115,8 +8245,12 @@ void doStopGame()
     unloadGameDLL(&g_gameDLL);
     g_gameRunning = false;
 
-    // restore the scene to its pre-play state
+    // restore the scene to its pre-play state. The editor camera stays where it
+    // is: restoreSnapshot would move it to the scene camera entity, and the
+    // Viewport is the free editor camera before, during and after play.
+    Camera editorCam = sceneCam;
     restoreSnapshot();
+    sceneCam = editorCam;
     g_entitiesTabRequest = ENTITIES_TAB_SCENE;   // the runtime list is empty now
     INFO("Game stopped");
 }
@@ -8178,6 +8312,29 @@ static void dockProfilerIfUnplaced(void)
     INFO("Layout: docked the Profiler beside the Inspector");
 }
 
+// A saved layout from before the Game panel existed never placed it. Dock it as
+// a tab beside the Viewport, once per start, if it has no dock node.
+// ponytail: same limit as dockProfilerIfUnplaced: a Game panel dragged out into
+// a floating window is docked again on the next start.
+static void dockGameIfUnplaced(void)
+{
+    static b8 done = false;
+    if (done) return;
+    done = true;
+
+    ImGuiWindowSettings *game = ImGui::FindWindowSettingsByID(ImHashStr("Game"));
+    if (game && game->DockId != 0) return;
+
+    ImGuiWindowSettings *viewport = ImGui::FindWindowSettingsByID(ImHashStr("Viewport"));
+    if (!viewport || viewport->DockId == 0)
+    {
+        WARN("Layout: the Viewport has no dock node, so the Game panel is left floating");
+        return;
+    }
+    ImGui::DockBuilderDockWindow("Game", viewport->DockId);
+    INFO("Layout: docked the Game panel beside the Viewport");
+}
+
 // Set by View > Reset Layout. Acted on at the start of the next frame, because
 // the dock layout must be rebuilt before the dockspace is drawn.
 static b8 g_resetLayout = false;
@@ -8188,7 +8345,7 @@ static b8 g_resetLayout = false;
 //   |                            | Entities     | Inspector   |
 //   |                            | (Scene,      | Profiler    |
 //   |                            |  Runtime)    |             |
-//   |          Viewport          +--------------+-------------+
+//   |    Viewport (Game tab)     +--------------+-------------+
 //   |                            | Archetypes   | Output      |
 //   |                            | Scene Files  | Build Log   |
 //   |                            | Prefabs      |             |
@@ -8214,7 +8371,9 @@ static void buildDefaultLayout(ImGuiID dockspaceID, ImVec2 size)
     ImGuiID middleBottom = 0;
     ImGuiID middleTop    = ImGui::DockBuilderSplitNode(middle, ImGuiDir_Up, TOP_HEIGHT, nullptr, &middleBottom);
 
+    // Viewport first, so it is the tab shown on start; Game is the tab beside it.
     ImGui::DockBuilderDockWindow("Viewport", centre);
+    ImGui::DockBuilderDockWindow("Game", centre);
 
     ImGui::DockBuilderDockWindow("Entities", middleTop);
 
@@ -8285,30 +8444,60 @@ static void selfTestWriteBmp(const c8 *outDir, const c8 *fileName, const u8 *pix
     INFO("selftest: saved %ux%u picture to %s", w, h, path);
 }
 
-// Saves the viewport picture the Viewport panel shows as a .bmp file.
-static void selfTestSaveViewport(const c8 *outDir, const c8 *fileName)
+// Saves one framebuffer's colour as a .bmp file. 'what' names it in errors.
+static void selfTestSaveFramebuffer(const Framebuffer *fb, const c8 *what, const c8 *outDir, const c8 *fileName)
 {
-    u32 w = finalDisplayFB.width;
-    u32 h = finalDisplayFB.height;
-    if (finalDisplayFB.fbo == 0 || w == 0 || h == 0)
+    u32 w = fb->width;
+    u32 h = fb->height;
+    if (fb->fbo == 0 || w == 0 || h == 0)
     {
-        ERROR("selftest: viewport framebuffer is not ready");
+        ERROR("selftest: %s framebuffer is not ready", what);
         return;
     }
 
     u8 *pixels = (u8 *)malloc((size_t)w * h * 3);
     if (!pixels)
     {
-        ERROR("selftest: out of memory for the viewport picture");
+        ERROR("selftest: out of memory for the %s picture", what);
         return;
     }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, finalDisplayFB.fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fb->fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_BGR, GL_UNSIGNED_BYTE, pixels);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
 
     selfTestWriteBmp(outDir, fileName, pixels, w, h);
     free(pixels);
+}
+
+// Saves the picture the Viewport panel shows.
+static void selfTestSaveViewport(const c8 *outDir, const c8 *fileName)
+{
+    selfTestSaveFramebuffer(&finalDisplayFB, "viewport", outDir, fileName);
+}
+
+// Saves the picture the Game panel shows. It must have been drawn this frame,
+// or the file would hold an old picture and prove nothing.
+static void selfTestSaveGameView(const c8 *outDir, const c8 *fileName)
+{
+    if (g_gameDrawnFrame != ImGui::GetFrameCount())
+    {
+        ERROR("selftest: the Game panel was not drawn this frame, so %s was not saved", fileName);
+        return;
+    }
+    selfTestSaveFramebuffer(&viewportFBs[GAME_DISPLAY_FBO_INDEX], "Game panel", outDir, fileName);
+}
+
+// Puts the editor camera at 'pos', turned by yaw and pitch in degrees, and keeps
+// the yaw/pitch globals (which the mouse look builds on) in step.
+static void selfTestAimEditorCamera(Vec3 pos, f32 yawDeg, f32 pitchDeg)
+{
+    yaw          = radians(yawDeg);
+    currentPitch = radians(pitchDeg);
+    Vec4 yawQuat   = quatFromAxisAngle(v3Up, yaw);
+    Vec4 pitchQuat = quatFromAxisAngle(v3Right, currentPitch);
+    sceneCam.pos         = pos;
+    sceneCam.orientation = quatNormalize(quatMul(yawQuat, pitchQuat));
 }
 
 // A whole-window picture can only be taken after ImGui has drawn, which happens
@@ -8444,6 +8633,53 @@ static void editorSelfTestTick(void)
     // The Inspector shares a tab strip with other panels. Bring it forward for the pictures.
     if (frame == FRAME_BUILD_SCENE + 1) ImGui::SetWindowFocus("Inspector");
 
+    // Game panel in edit mode: first with no camera in the scene (a message), then
+    // from a camera entity placed off to the side. The camera goes again
+    // afterwards, so play starts exactly as before.
+    const u32 FRAME_GAME_TAB       = 32;
+    const u32 FRAME_GAME_NO_CAMERA = 34;
+    const u32 FRAME_GAME_ADD_CAM   = 35;
+    const u32 FRAME_GAME_EDIT_SHOT = 37;
+    const u32 FRAME_GAME_DONE      = 38;
+    static u32 selfTestCamEntity = NO_ENTITY;
+    if (frame == FRAME_GAME_TAB)       ImGui::SetWindowFocus("Game");
+    if (frame == FRAME_GAME_NO_CAMERA) g_selfTestWindowShotName = "selftest_window_game_nocam.bmp";
+    if (frame == FRAME_GAME_ADD_CAM)
+    {
+        // A camera at (6, 4, 6) looking back at the origin: yaw 45, pitch -25 degrees.
+        const Vec3 CAMERA_POS = {6.0f, 4.0f, 6.0f};
+        selfTestCamEntity = addSceneEntity("Camera", NULL, SCENE_COLLIDER_NONE);
+        if (selfTestCamEntity != NO_ENTITY && sceneCameraFlags)
+        {
+            Vec4 yawQuat   = quatFromAxisAngle(v3Up, radians(45.0f));
+            Vec4 pitchQuat = quatFromAxisAngle(v3Right, radians(-25.0f));
+            positions[selfTestCamEntity] = CAMERA_POS;
+            rotations[selfTestCamEntity] = quatNormalize(quatMul(yawQuat, pitchQuat));
+            setSceneCameraEntity(selfTestCamEntity);
+        }
+        else
+        {
+            ERROR("selftest: could not add a scene camera entity");
+        }
+        currentInspectorState = ENTITY_VIEW;
+        inspectorEntityID     = playerEntity;
+    }
+    if (frame == FRAME_GAME_EDIT_SHOT)
+    {
+        selfTestSaveGameView(outDir, "selftest_game_edit.bmp");
+        g_selfTestWindowShotName = "selftest_window_game_edit.bmp";
+    }
+    if (frame == FRAME_GAME_DONE)
+    {
+        if (selfTestCamEntity != NO_ENTITY && selfTestCamEntity == entityCount - 1)
+            deleteSceneEntity(selfTestCamEntity);
+        else if (selfTestCamEntity != NO_ENTITY)
+            ERROR("selftest: the camera entity is no longer the last one, it was not removed");
+        currentInspectorState = ENTITY_VIEW;
+        inspectorEntityID     = playerEntity;
+        ImGui::SetWindowFocus("Viewport");
+    }
+
     // Drive the mouse-wheel path of the camera: act as if the pointer is over the
     // Viewport, then scroll. The speed is logged a few frames later (the wheel
     // event is applied on the next frame).
@@ -8506,13 +8742,39 @@ static void editorSelfTestTick(void)
              cam ? cam->pos.x : 0.0f, cam ? cam->pos.y : 0.0f, cam ? cam->pos.z : 0.0f,
              renderables ? renderables->liveCount : 0u, bodies ? bodies->liveCount : 0u);
     }
+    // Play starts with the Game tab in front, so this window picture shows it.
     if (frame == FRAME_PLAY_SHOT)
     {
         selfTestSaveViewport(outDir, "selftest_play.bmp");
+        selfTestSaveGameView(outDir, "selftest_game_play.bmp");
         g_selfTestWindowShotName = "selftest_window_play.bmp";
+
+        Camera *gameCam = renderer ? rendererGetCamera(renderer, renderer->activeCamera) : NULL;
+        Framebuffer *gameFB = &viewportFBs[GAME_FBO_INDEX];
+        f32 panelAspect = gameFB->height ? (f32)gameFB->width / (f32)gameFB->height : 0.0f;
+        INFO("selftest: Game panel %ux%u (aspect %.3f), game camera aspect %.3f; "
+             "Viewport %ux%u (aspect %.3f), editor camera aspect %.3f",
+             gameFB->width, gameFB->height, panelAspect, gameCam ? gameCam->aspect : 0.0f,
+             viewportWidth, viewportHeight, viewportHeight ? (f32)viewportWidth / (f32)viewportHeight : 0.0f,
+             sceneCam.aspect);
     }
-    if (frame == FRAME_PLAY_SHOT + 1) selfTestScrollInspector(1.0f);
+    if (frame == FRAME_PLAY_SHOT + 1)
+    {
+        selfTestScrollInspector(1.0f);
+        // Fly the editor camera somewhere else during play: the Viewport must
+        // follow it, the Game panel must not.
+        selfTestAimEditorCamera({-7.0f, 5.0f, 7.0f}, -45.0f, -27.0f);
+    }
     if (frame == FRAME_PLAY_END)      g_selfTestWindowShotName = "selftest_window_play_end.bmp";
+    if (frame == FRAME_PLAY_END + 2)
+    {
+        selfTestSaveViewport(outDir, "selftest_play_cam2.bmp");
+        selfTestSaveGameView(outDir, "selftest_game_play_cam2.bmp");
+        Camera *gameCam = renderer ? rendererGetCamera(renderer, renderer->activeCamera) : NULL;
+        INFO("selftest: editor camera now (%.2f, %.2f, %.2f), game camera (%.2f, %.2f, %.2f)",
+             sceneCam.pos.x, sceneCam.pos.y, sceneCam.pos.z,
+             gameCam ? gameCam->pos.x : 0.0f, gameCam ? gameCam->pos.y : 0.0f, gameCam ? gameCam->pos.z : 0.0f);
+    }
     if (frame == FRAME_EXIT)
     {
         selfTestSaveLog(outDir);
@@ -8555,6 +8817,7 @@ void drawDockspaceAndPanels()
     }
 
     dockProfilerIfUnplaced();   // after the layout exists, before any panel is drawn
+    dockGameIfUnplaced();
     ImGui::DockSpace(dockspace_id, ImVec2(0.0f, 0.0f), dockspace_flags);
 
     // Main menu bar
@@ -8602,6 +8865,8 @@ void drawDockspaceAndPanels()
             if (ImGui::MenuItem("Reset Layout"))
                 g_resetLayout = true;
             ImGui::Separator();
+            if (ImGui::MenuItem("Game", NULL, showGameWindow))
+                showGameWindow = !showGameWindow;
             if (ImGui::MenuItem("Profiler", NULL, showProfiler))
             {
                 showProfiler = !showProfiler;
@@ -8737,6 +9002,7 @@ void drawDockspaceAndPanels()
 
     //--actual docked windows--
     drawViewportWindow();
+    drawGameWindow();     // after the Viewport: see drawGameWindow
     drawDebugWindow();
     drawArchetypesWindow();
     drawPrefabsWindow();
@@ -8750,6 +9016,7 @@ void drawDockspaceAndPanels()
     drawConsoleWindow();
     drawResourceManagerWindow();
     checkForResourceChanges();
+    focusGameTabIfAsked();    // after every panel: see focusGameTabIfAsked
 
     // Calculate timestep for physics and game updates
     f32 dt = (f32)(1.0 / (editor->fps > 0.0 ? editor->fps : 60.0));
@@ -8760,6 +9027,9 @@ void drawDockspaceAndPanels()
     // tick game plugin + ECS systems
     if (g_gameRunning && g_gameDLL.loaded)
     {
+        // Game code reads input through the engine; it only gets it while the
+        // Game panel has the input (see updateGameInputOwner). Off again below.
+        setGameInputBlocked(!g_gameHasInput);
         g_gameDLL.plugin.update(dt);
 
         // Run ECS system update callbacks on per-system archetypes
@@ -8777,6 +9047,7 @@ void drawDockspaceAndPanels()
                 g_ecsSystems[a].update(&g_ecsArchetypes[a], dt);
         }
         } // PROFILE_SCOPE("ECS Update")
+        setGameInputBlocked(false);
 
         // Sync ECS-updated data (position, rotation, …) back to the scene
         // archetype so the editor renderer draws entities correctly.

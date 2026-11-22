@@ -1823,6 +1823,9 @@ extern "C"
 
     DAPI Camera *rendererGetCamera(Renderer *r, u32 index);
     DAPI u32     rendererGetActiveCamera(Renderer *r);
+    // Upload this camera to the core UBO and cull with it. For drawing one frame from
+    // several cameras: call after rendererBeginFrame, once before each picture.
+    DAPI void    rendererUseCamera(Renderer *r, const Camera *cam);
 
     // ---- Lights ----
 
@@ -2836,6 +2839,10 @@ extern "C"
         DAPI f32  getLookAxisX(void);
         DAPI f32  getLookAxisY(void);
         DAPI void setInputCaptureState(b8 captured);
+        // Editor play mode: while true, the game-facing reads (isKeyDown, isKeyUp,
+        // isMouseDown, getMouseDelta, gamepad buttons and the axis getters) report
+        // nothing. The editor sets it around game code when its Game panel lacks input.
+        DAPI void setGameInputBlocked(b8 blocked);
         DAPI void setMouseCaptured(b8 captured);
         DAPI b8   isMouseCaptured(void);
 
