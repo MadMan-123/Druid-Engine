@@ -825,9 +825,27 @@ extern "C"
         u32        poolIdx;
     } EntityRef;
 
+    // Ids into the three engine stores (TransformID, RenderID, BodyID) are each their own
+    // one-member struct, so passing a BodyID where a TransformID is expected is a compile
+    // error (in C and C++), at no cost: sizeof is still 4 and the layout is a plain u32.
+    // The value packs a slot (low 24 bits) and a generation (high 8 bits). Only the store
+    // code reads `.value`; everyone else compares with the *IDEqual / *IDIsInvalid helpers
+    // next to each type (C has no == for structs; C++ gets operator== from druid.hpp).
+    #define STORE_ID_INVALID_VALUE 0xFFFFFFFFu   // all ones: what an unowned row's id field holds
+
+    // TRANSFORM_INVALID, RENDER_INVALID and BODY_INVALID are expressions in both languages:
+    // a compound literal in C11, a braced temporary in C++. A compound literal is not a
+    // constant, so a static-storage initialiser in C writes { STORE_ID_INVALID_VALUE } instead
+    // (GCC and clang accept the literal there as an extension; MSVC's C mode may not).
+    #ifdef __cplusplus
+        #define STORE_ID_LITERAL(Type, v) (Type{v})
+    #else
+        #define STORE_ID_LITERAL(Type, v) ((Type){v})
+    #endif
+
     // Id of a physics body in the body store (see "Body store" in the physics section).
     // Declared here because ContactInfo carries two.
-    typedef u32 BodyID;
+    typedef struct BodyID { u32 value; } BodyID;
 
     // ContactInfo — passed to every collision/trigger callback
     // 'self' is the archetype that owns this callback; 'other' is the counterpart.
@@ -1488,12 +1506,17 @@ extern "C"
     //   transforms->posY[transformIndex(id)] += 1.0f;      // hot loops: index straight in
     //   Vec3 p = transformGetPosition(id);                 // elsewhere: checked access
 
-    typedef u32 TransformID;    // low 24 bits: slot index, high 8 bits: generation
+    typedef struct TransformID { u32 value; } TransformID;   // value: low 24 bits slot index, high 8 bits generation
 
     #define TRANSFORM_INDEX_BITS       24
     #define TRANSFORM_INDEX_MASK       0x00FFFFFFu
     #define TRANSFORM_MAX_CAPACITY     TRANSFORM_INDEX_MASK    // the all-ones index is kept for TRANSFORM_INVALID
-    #define TRANSFORM_INVALID          ((TransformID)0xFFFFFFFFu)
+    #define TRANSFORM_INVALID          STORE_ID_LITERAL(TransformID, STORE_ID_INVALID_VALUE)
+
+    // Plain comparisons. transformIDIsInvalid only checks for the TRANSFORM_INVALID value
+    // ("no transform"); transformIsValid below also asks the store whether the id is live.
+    static inline b8 transformIDEqual(TransformID a, TransformID b) { return a.value == b.value; }
+    static inline b8 transformIDIsInvalid(TransformID id)           { return id.value == STORE_ID_INVALID_VALUE; }
     #define TRANSFORM_DEFAULT_CAPACITY 65536u                  // about 3 MB
 
     typedef struct
@@ -1525,7 +1548,7 @@ extern "C"
 
     // Slot index for direct SoA access. Does not check the id: use it in loops
     // over ids you own, and transformIsValid or the getters everywhere else.
-    static inline u32 transformIndex(TransformID id) { return id & TRANSFORM_INDEX_MASK; }
+    static inline u32 transformIndex(TransformID id) { return id.value & TRANSFORM_INDEX_MASK; }
 
     // Checked access. A stale id logs an ERROR and reads as zero / identity.
     DAPI Vec3      transformGetPosition(TransformID id);
@@ -1793,11 +1816,15 @@ extern "C"
     //   RenderID r = renderableCreate(transformID, modelID);
     //   renderableSetVisible(r, false);
 
-    typedef u32 RenderID;
+    typedef struct RenderID { u32 value; } RenderID;
 
     #define RENDER_INDEX_MASK          TRANSFORM_INDEX_MASK
     #define RENDER_MAX_CAPACITY        TRANSFORM_MAX_CAPACITY
-    #define RENDER_INVALID             ((RenderID)0xFFFFFFFFu)
+    #define RENDER_INVALID             STORE_ID_LITERAL(RenderID, STORE_ID_INVALID_VALUE)
+
+    // Plain comparisons, like transformIDEqual / transformIDIsInvalid.
+    static inline b8 renderableIDEqual(RenderID a, RenderID b) { return a.value == b.value; }
+    static inline b8 renderableIDIsInvalid(RenderID id)        { return id.value == STORE_ID_INVALID_VALUE; }
     #define RENDER_DEFAULT_CAPACITY    65536u          // about 1 MB
     #define RENDER_MATERIAL_FROM_MODEL ((u32)0xFFFFFFFFu) // materialID meaning "use the model's own materials"
 
@@ -1833,7 +1860,7 @@ extern "C"
     DAPI u32         renderableGetModel(RenderID id);
     DAPI TransformID renderableGetTransform(RenderID id);
 
-    static inline u32 renderableIndex(RenderID id) { return id & RENDER_INDEX_MASK; }
+    static inline u32 renderableIndex(RenderID id) { return id.value & RENDER_INDEX_MASK; }
 
     // Give archetype row `row` a renderable using the row's transform, stored in the
     // row's Render field. ERROR and RENDER_INVALID if the archetype has no Render
@@ -3122,7 +3149,7 @@ extern "C"
     //   bodyApplyImpulse(b, (Vec3){0.0f, 5.0f, 0.0f});
 
     #define BODY_INDEX_MASK       TRANSFORM_INDEX_MASK
-    #define BODY_INVALID          ((BodyID)0xFFFFFFFFu)
+    #define BODY_INVALID          STORE_ID_LITERAL(BodyID, STORE_ID_INVALID_VALUE)
     #define BODY_DEFAULT_CAPACITY 65536u     // about 6 MB
     // The step keeps per-body scratch arrays of this size, so it is a compile-time limit.
     #define BODY_MAX_CAPACITY     1048576u
@@ -3181,11 +3208,16 @@ extern "C"
     DAPI void   bodyDestroy(BodyID id);
     DAPI b8     bodyIsValid(BodyID id);
 
-    static inline u32 bodyIndex(BodyID id) { return id & BODY_INDEX_MASK; }
+    static inline u32 bodyIndex(BodyID id) { return id.value & BODY_INDEX_MASK; }
+    // Plain comparisons, like transformIDEqual / transformIDIsInvalid.
+    static inline b8 bodyIDEqual(BodyID a, BodyID b) { return a.value == b.value; }
+    static inline b8 bodyIDIsInvalid(BodyID id)      { return id.value == STORE_ID_INVALID_VALUE; }
     // The current id of a live slot, for loops over the store's arrays.
     static inline BodyID bodyIDFromSlot(u32 slot)
     {
-        return ((u32)bodies->generation[slot] << TRANSFORM_INDEX_BITS) | slot;
+        BodyID id;
+        id.value = ((u32)bodies->generation[slot] << TRANSFORM_INDEX_BITS) | slot;
+        return id;
     }
 
     // Checked access. A stale id logs an ERROR and does nothing (or reads as zero).

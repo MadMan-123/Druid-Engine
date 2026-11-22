@@ -64,7 +64,8 @@ static b8  g_csInitialised;
 
 static inline u64 csPairKey(BodyID a, BodyID b)
 {
-    return (a < b) ? (((u64)a << 32) | b) : (((u64)b << 32) | a);
+    if (a.value < b.value) return ((u64)a.value << 32) | b.value;
+    return ((u64)b.value << 32) | a.value;
 }
 
 static inline b8 csInsert(u64 *table, u64 key)
@@ -1082,8 +1083,10 @@ static void fireContactEvents(PhysicsWorld *world)
         if (pairKey == CS_SENTINEL) continue;
         if (csContains(g_csCurr, pairKey)) continue;  // still active
 
-        BodyID idA = (BodyID)(pairKey >> 32);
-        BodyID idB = (BodyID)(pairKey & 0xFFFFFFFFu);
+        BodyID idA;
+        BodyID idB;
+        idA.value = (u32)(pairKey >> 32);
+        idB.value = (u32)(pairKey & 0xFFFFFFFFu);
         // A destroyed body (despawned entity) gets no exit event.
         if (!bodyIsValid(idA) || !bodyIsValid(idB)) continue;
 

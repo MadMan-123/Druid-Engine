@@ -1127,13 +1127,13 @@ static void drawSceneCameraMarker(const Transform &t)
 static void attachStoreIdsFromScene(Archetype *arch, u32 row, u32 sceneID)
 {
     if (arch->transformField < 0) return;
-    if (archetypeAttachTransform(arch, row, positions[sceneID], rotations[sceneID], scales[sceneID]) == TRANSFORM_INVALID)
+    if (transformIDIsInvalid(archetypeAttachTransform(arch, row, positions[sceneID], rotations[sceneID], scales[sceneID])))
         return;
 
     if (arch->renderField >= 0)
     {
         RenderID render = archetypeAttachRenderable(arch, row, modelIDs[sceneID]);
-        if (render != RENDER_INVALID && entityMaterialIDs && entityMaterialIDs[sceneID] != (u32)-1)
+        if (!renderableIDIsInvalid(render) && entityMaterialIDs && entityMaterialIDs[sceneID] != (u32)-1)
             renderableSetMaterial(render, entityMaterialIDs[sceneID]);
     }
 
@@ -6091,10 +6091,33 @@ static b8 inspectorSection(const c8 *title, b8 *removeClicked)
 //=====================================================================================================================
 // Raw SoA fields
 
+// The Transform, Render and Body columns hold store ids. Shown read-only as slot and
+// generation: a float or integer widget would let a click point the row at someone else's
+// slot. Returns false if this is not a store id field.
+static bool drawStoreIdField(const c8 *fieldName, u32 fieldSize, const void *ptr)
+{
+    if (fieldSize != sizeof(u32)) return false;
+    bool isStoreId = strcmp(fieldName, "Transform") == 0 || strcmp(fieldName, "Render") == 0
+                  || strcmp(fieldName, "Body") == 0;
+    if (!isStoreId) return false;
+
+    // All three id types pack the same way (slot in the low bits, generation above), so one
+    // raw read serves them; it is the one place the editor treats an id as a number on purpose.
+    u32 value = *(const u32 *)ptr;
+    inspectorLabel(fieldName);
+    if (value == STORE_ID_INVALID_VALUE)
+        ImGui::TextDisabled("none");
+    else
+        ImGui::Text("slot %u / gen %u", value & TRANSFORM_INDEX_MASK, value >> TRANSFORM_INDEX_BITS);
+    return true;
+}
+
 // Render an editable widget for a single SoA field of the selected entity.
 // Uses field size + name heuristics to pick the right ImGui widget.
 static void drawSoAField(const c8 *fieldName, u32 fieldSize, void *ptr)
 {
+    if (drawStoreIdField(fieldName, fieldSize, ptr)) return;
+
     if (fieldSize == sizeof(b8))
     {
         inspectorLabel(fieldName);

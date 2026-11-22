@@ -22,12 +22,14 @@ static TransformStore s_store;
 
 static TransformID makeTransformID(u32 slot, u8 generation)
 {
-    return ((u32)generation << TRANSFORM_GENERATION_SHIFT) | slot;
+    TransformID id;
+    id.value = ((u32)generation << TRANSFORM_GENERATION_SHIFT) | slot;
+    return id;
 }
 
 static u8 transformGeneration(TransformID id)
 {
-    return (u8)(id >> TRANSFORM_GENERATION_SHIFT);
+    return (u8)(id.value >> TRANSFORM_GENERATION_SHIFT);
 }
 
 b8 transformStoreCreate(u32 capacity)
@@ -129,7 +131,7 @@ TransformID transformCreate(Vec3 position, Vec4 rotation, Vec3 scale)
 
 b8 transformIsValid(TransformID id)
 {
-    if (!transforms || id == TRANSFORM_INVALID) return false;
+    if (!transforms || transformIDIsInvalid(id)) return false;
 
     u32 slot = transformIndex(id);
     if (slot >= s_store.highWater) return false;
@@ -139,10 +141,10 @@ b8 transformIsValid(TransformID id)
 
 void transformDestroy(TransformID id)
 {
-    if (id == TRANSFORM_INVALID) return;    // "no transform" is a normal value to pass
+    if (transformIDIsInvalid(id)) return;    // "no transform" is a normal value to pass
     if (!transformIsValid(id))
     {
-        ERROR("transformDestroy: stale or invalid id 0x%08X", id);
+        ERROR("transformDestroy: stale or invalid id 0x%08X", id.value);
         return;
     }
 
@@ -157,7 +159,7 @@ Vec3 transformGetPosition(TransformID id)
 {
     if (!transformIsValid(id))
     {
-        ERROR("transformGetPosition: stale or invalid id 0x%08X", id);
+        ERROR("transformGetPosition: stale or invalid id 0x%08X", id.value);
         return v3Zero;
     }
     u32 slot = transformIndex(id);
@@ -168,7 +170,7 @@ void transformSetPosition(TransformID id, Vec3 position)
 {
     if (!transformIsValid(id))
     {
-        ERROR("transformSetPosition: stale or invalid id 0x%08X", id);
+        ERROR("transformSetPosition: stale or invalid id 0x%08X", id.value);
         return;
     }
     u32 slot = transformIndex(id);
@@ -182,7 +184,7 @@ Transform transformGet(TransformID id)
     Transform out = {v3Zero, quatIdentity(), v3One};
     if (!transformIsValid(id))
     {
-        ERROR("transformGet: stale or invalid id 0x%08X", id);
+        ERROR("transformGet: stale or invalid id 0x%08X", id.value);
         return out;
     }
     u32 slot = transformIndex(id);
@@ -196,7 +198,7 @@ Vec4 transformGetRotation(TransformID id)
 {
     if (!transformIsValid(id))
     {
-        ERROR("transformGetRotation: stale or invalid id 0x%08X", id);
+        ERROR("transformGetRotation: stale or invalid id 0x%08X", id.value);
         return quatIdentity();
     }
     return s_store.rotation[transformIndex(id)];
@@ -206,7 +208,7 @@ void transformSetRotation(TransformID id, Vec4 rotation)
 {
     if (!transformIsValid(id))
     {
-        ERROR("transformSetRotation: stale or invalid id 0x%08X", id);
+        ERROR("transformSetRotation: stale or invalid id 0x%08X", id.value);
         return;
     }
     s_store.rotation[transformIndex(id)] = rotation;
@@ -216,7 +218,7 @@ Vec3 transformGetScale(TransformID id)
 {
     if (!transformIsValid(id))
     {
-        ERROR("transformGetScale: stale or invalid id 0x%08X", id);
+        ERROR("transformGetScale: stale or invalid id 0x%08X", id.value);
         return v3One;
     }
     return s_store.scale[transformIndex(id)];
@@ -226,7 +228,7 @@ void transformSetScale(TransformID id, Vec3 scale)
 {
     if (!transformIsValid(id))
     {
-        ERROR("transformSetScale: stale or invalid id 0x%08X", id);
+        ERROR("transformSetScale: stale or invalid id 0x%08X", id.value);
         return;
     }
     s_store.scale[transformIndex(id)] = scale;
@@ -236,7 +238,7 @@ void transformSet(TransformID id, Transform transform)
 {
     if (!transformIsValid(id))
     {
-        ERROR("transformSet: stale or invalid id 0x%08X", id);
+        ERROR("transformSet: stale or invalid id 0x%08X", id.value);
         return;
     }
     u32 slot = transformIndex(id);

@@ -21,6 +21,13 @@
     if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); exit(1); } \
 } while (0)
 
+// Equality for any of the three id types, picked by the type of `a` (C has no == for structs).
+// A test-only convenience: the engine and games call transformIDEqual / renderableIDEqual / bodyIDEqual.
+#define ID_EQ(a, b) _Generic((a), \
+    TransformID: transformIDEqual, \
+    RenderID:    renderableIDEqual, \
+    BodyID:      bodyIDEqual)((a), (b))
+
 #define TEST_STORE_CAPACITY 64u
 #define TEST_MODEL_ID       7u
 
@@ -127,8 +134,8 @@ static RenderID rowRender(Archetype *arch, u32 row)
 static void attachBoth(Archetype *arch, u32 row, f32 x)
 {
     Vec3 pos = {x, 0.0f, 0.0f};
-    CHECK(archetypeAttachTransform(arch, row, pos, quatIdentity(), v3One) != TRANSFORM_INVALID);
-    CHECK(archetypeAttachRenderable(arch, row, TEST_MODEL_ID) != RENDER_INVALID);
+    CHECK(!transformIDIsInvalid(archetypeAttachTransform(arch, row, pos, quatIdentity(), v3One)));
+    CHECK(!renderableIDIsInvalid(archetypeAttachRenderable(arch, row, TEST_MODEL_ID)));
 }
 
 static void testBuffered(void)
@@ -146,7 +153,7 @@ static void testBuffered(void)
     {
         rows[i] = archetypePoolSpawn(&arch);
         CHECK(rows[i] != (u32)-1);
-        CHECK(rowTransform(&arch, rows[i]) == TRANSFORM_INVALID);   // spawn starts with no ids
+        CHECK(transformIDIsInvalid(rowTransform(&arch, rows[i])));   // spawn starts with no ids
         attachBoth(&arch, rows[i], (f32)i);
     }
     CHECK(transforms->liveCount == 3);
@@ -155,11 +162,11 @@ static void testBuffered(void)
     TransformID oldT = rowTransform(&arch, rows[1]);
     RenderID    oldR = rowRender(&arch, rows[1]);
     CHECK(transformGetPosition(oldT).x == 1.0f);
-    CHECK(renderables->transform[renderableIndex(oldR)] == oldT);
+    CHECK(ID_EQ(renderables->transform[renderableIndex(oldR)], oldT));
     CHECK(renderables->modelID[renderableIndex(oldR)] == TEST_MODEL_ID);
 
     // Failure paths: second attach, renderable before transform.
-    CHECK(archetypeAttachTransform(&arch, rows[1], v3Zero, quatIdentity(), v3One) == TRANSFORM_INVALID);
+    CHECK(transformIDIsInvalid(archetypeAttachTransform(&arch, rows[1], v3Zero, quatIdentity(), v3One)));
     printf("(expected ERROR above: row already has a transform)\n");
 
     archetypePoolDespawn(&arch, rows[1]);
@@ -167,8 +174,8 @@ static void testBuffered(void)
     CHECK(renderables->liveCount == 2);
     CHECK(!transformIsValid(oldT));
     CHECK(!renderableIsValid(oldR));
-    CHECK(rowTransform(&arch, rows[1]) == TRANSFORM_INVALID);
-    CHECK(rowRender(&arch, rows[1]) == RENDER_INVALID);
+    CHECK(transformIDIsInvalid(rowTransform(&arch, rows[1])));
+    CHECK(renderableIDIsInvalid(rowRender(&arch, rows[1])));
 
     // Despawn twice must not double free (the row is dead, so it is a no-op).
     archetypePoolDespawn(&arch, rows[1]);
@@ -177,15 +184,15 @@ static void testBuffered(void)
     // Re-spawn reuses the pool row and the store slots, with a new generation.
     u32 again = archetypePoolSpawn(&arch);
     CHECK(again == rows[1]);
-    CHECK(archetypeAttachRenderable(&arch, again, TEST_MODEL_ID) == RENDER_INVALID);
+    CHECK(renderableIDIsInvalid(archetypeAttachRenderable(&arch, again, TEST_MODEL_ID)));
     printf("(expected ERROR above: no transform yet)\n");
     attachBoth(&arch, again, 5.0f);
     TransformID newT = rowTransform(&arch, again);
     RenderID    newR = rowRender(&arch, again);
     CHECK(transformIndex(newT) == transformIndex(oldT));
-    CHECK(newT != oldT);
+    CHECK(!ID_EQ(newT, oldT));
     CHECK(renderableIndex(newR) == renderableIndex(oldR));
-    CHECK(newR != oldR);
+    CHECK(!ID_EQ(newR, oldR));
     CHECK(!transformIsValid(oldT));         // the old id stays stale
     CHECK(transformIsValid(newT));
     CHECK(transformGetPosition(newT).x == 5.0f);
@@ -221,8 +228,8 @@ static void testDense(void)
     for (u32 i = 0; i < 5; i++)
     {
         rows[i] = spawnDense(&arch);
-        CHECK(rowTransform(&arch, rows[i]) == TRANSFORM_INVALID);   // includes the grown chunk
-        CHECK(rowRender(&arch, rows[i]) == RENDER_INVALID);
+        CHECK(transformIDIsInvalid(rowTransform(&arch, rows[i])));   // includes the grown chunk
+        CHECK(renderableIDIsInvalid(rowRender(&arch, rows[i])));
         attachBoth(&arch, rows[i], 10.0f + (f32)i);
     }
     CHECK(rows[4] == 4);                    // chunk 1, local 0
@@ -239,10 +246,10 @@ static void testDense(void)
     CHECK(renderables->liveCount == 4);
     CHECK(!transformIsValid(t0));
     CHECK(!renderableIsValid(r0));
-    CHECK(rowTransform(&arch, 0) == t3);
+    CHECK(ID_EQ(rowTransform(&arch, 0), t3));
     CHECK(transformGetPosition(rowTransform(&arch, 0)).x == 13.0f);
-    CHECK(rowTransform(&arch, 3) == TRANSFORM_INVALID);   // old last slot no longer owns it
-    CHECK(rowRender(&arch, 3) == RENDER_INVALID);
+    CHECK(transformIDIsInvalid(rowTransform(&arch, 3)));   // old last slot no longer owns it
+    CHECK(renderableIDIsInvalid(rowRender(&arch, 3)));
     CHECK(arch.arena[0].count == 3);
 
     // Remove the last row of chunk 0 (no swap).
@@ -259,7 +266,7 @@ static void testDense(void)
     // A new entity in the freed slot starts with no ids.
     u32 fresh = spawnDense(&arch);
     CHECK(fresh == 2);
-    CHECK(rowTransform(&arch, fresh) == TRANSFORM_INVALID);
+    CHECK(transformIDIsInvalid(rowTransform(&arch, fresh)));
     attachBoth(&arch, fresh, 20.0f);
     CHECK(transforms->liveCount == 4);
     CHECK(renderables->liveCount == 4);
@@ -272,7 +279,7 @@ static void testDense(void)
 
 static void testRenderableErrors(void)
 {
-    CHECK(renderableCreate(TRANSFORM_INVALID, TEST_MODEL_ID) == RENDER_INVALID);
+    CHECK(renderableIDIsInvalid(renderableCreate(TRANSFORM_INVALID, TEST_MODEL_ID)));
     printf("(expected ERROR above: invalid transform)\n");
 
     TransformID t = transformCreate(v3Zero, quatIdentity(), v3One);
@@ -328,12 +335,12 @@ static BodyID rowBody(Archetype *arch, u32 row)
 static u32 spawnSolidBox(Archetype *solids, Vec3 center, Vec3 half)
 {
     u32 row = spawnDense(solids);
-    CHECK(archetypeAttachTransform(solids, row, center, quatIdentity(), v3One) != TRANSFORM_INVALID);
+    CHECK(!transformIDIsInvalid(archetypeAttachTransform(solids, row, center, quatIdentity(), v3One)));
     BodyDesc desc = bodyDescDefault();
     desc.type        = PHYS_BODY_STATIC;
     desc.shape       = PSHAPE_BOX;
     desc.halfExtents = half;
-    CHECK(archetypeAttachBody(solids, row, &desc) != BODY_INVALID);
+    CHECK(!bodyIDIsInvalid(archetypeAttachBody(solids, row, &desc)));
     return row;
 }
 
@@ -342,13 +349,13 @@ static u32 spawnBall(Archetype *balls, Vec3 position)
 {
     u32 row = archetypePoolSpawn(balls);
     CHECK(row != (u32)-1);
-    CHECK(archetypeAttachTransform(balls, row, position, quatIdentity(), v3One) != TRANSFORM_INVALID);
-    CHECK(archetypeAttachRenderable(balls, row, TEST_MODEL_ID) != RENDER_INVALID);
+    CHECK(!transformIDIsInvalid(archetypeAttachTransform(balls, row, position, quatIdentity(), v3One)));
+    CHECK(!renderableIDIsInvalid(archetypeAttachRenderable(balls, row, TEST_MODEL_ID)));
     BodyDesc desc = bodyDescDefault();
     desc.shape       = PSHAPE_SPHERE;
     desc.radius      = BALL_RADIUS;
     desc.restitution = 0.0f;    // no bounce, so landing is exactly one collision-enter event
-    CHECK(archetypeAttachBody(balls, row, &desc) != BODY_INVALID);
+    CHECK(!bodyIDIsInvalid(archetypeAttachBody(balls, row, &desc)));
     return row;
 }
 
@@ -360,11 +367,11 @@ static void stepWorld(PhysicsWorld *world, u32 steps)
 static void testBodyErrors(void)
 {
     TransformID t = transformCreate(v3Zero, quatIdentity(), (Vec3){2.0f, 4.0f, 6.0f});
-    CHECK(bodyCreate(TRANSFORM_INVALID, NULL) == BODY_INVALID);
+    CHECK(bodyIDIsInvalid(bodyCreate(TRANSFORM_INVALID, NULL)));
     printf("(expected ERROR above: NULL description)\n");
     BodyDesc bad = bodyDescDefault();
     bad.shape = 7;
-    CHECK(bodyCreate(t, &bad) == BODY_INVALID);
+    CHECK(bodyIDIsInvalid(bodyCreate(t, &bad)));
     printf("(expected ERROR above: bad shape)\n");
 
     // Size 0 means "from the scale": the scale for a box, the largest axis for a sphere
@@ -464,30 +471,30 @@ static void testPhysicsWorld(void)
     CHECK(s_ballCollide.count == 1);
     CHECK(s_ballCollide.last.self.arch == &balls && s_ballCollide.last.self.poolIdx == ballRow);
     CHECK(s_ballCollide.last.other.arch == &solids && s_ballCollide.last.other.poolIdx == floorRow);
-    CHECK(s_ballCollide.last.selfBody == ballBody && s_ballCollide.last.otherBody == floorBody);
+    CHECK(ID_EQ(s_ballCollide.last.selfBody, ballBody) && ID_EQ(s_ballCollide.last.otherBody, floorBody));
     CHECK(s_solidCollide.count == 1);
-    CHECK(s_solidCollide.last.self.arch == &solids && s_solidCollide.last.selfBody == floorBody);
-    CHECK(s_solidCollide.last.otherBody == ballBody);
+    CHECK(s_solidCollide.last.self.arch == &solids && ID_EQ(s_solidCollide.last.selfBody, floorBody));
+    CHECK(ID_EQ(s_solidCollide.last.otherBody, ballBody));
 
     // The diver went through the trigger zone without being stopped, and the trigger
     // callbacks (not the collision ones) fired on both sides, enter then exit.
     f32 diverY = transformGetPosition(diverT).y;
     printf("diver y = %.2f (fell through the trigger)\n", diverY);
     CHECK(diverY < -1.0f);
-    CHECK(s_ballTrigger.count == 1 && s_ballTrigger.last.selfBody == diverBody);
-    CHECK(s_ballTrigger.last.otherBody == zoneBody && s_ballTrigger.last.other.arch == &zones);
-    CHECK(s_zoneTrigger.count == 1 && s_zoneTrigger.last.selfBody == zoneBody);
-    CHECK(s_ballTriggerExit.count == 1 && s_ballTriggerExit.last.otherBody == zoneBody);
+    CHECK(s_ballTrigger.count == 1 && ID_EQ(s_ballTrigger.last.selfBody, diverBody));
+    CHECK(ID_EQ(s_ballTrigger.last.otherBody, zoneBody) && s_ballTrigger.last.other.arch == &zones);
+    CHECK(s_zoneTrigger.count == 1 && ID_EQ(s_zoneTrigger.last.selfBody, zoneBody));
+    CHECK(s_ballTriggerExit.count == 1 && ID_EQ(s_ballTriggerExit.last.otherBody, zoneBody));
     CHECK(s_ballCollide.count == 1);                     // the zone never counted as a collision
 
     // Raycasts: beside the ball hits the floor top, straight down hits the ball first.
     PhysRay down = {{0.0f, 10.0f, 2.0f}, {0.0f, -1.0f, 0.0f}, 100.0f};
     PhysRayHit hit = physRaycast(down);
-    CHECK(hit.hit && hit.body == floorBody && hit.owner.arch == &solids);
+    CHECK(hit.hit && ID_EQ(hit.body, floorBody) && hit.owner.arch == &solids);
     CHECK(fabsf(hit.distance - (10.0f - FLOOR_TOP_Y)) < 1e-3f && hit.normal.y == 1.0f);
     down.origin.z = 0.0f;
     hit = physRaycast(down);
-    CHECK(hit.hit && hit.body == ballBody && hit.owner.poolIdx == ballRow);
+    CHECK(hit.hit && ID_EQ(hit.body, ballBody) && hit.owner.poolIdx == ballRow);
     PhysRayHit hits[4];
     CHECK(physRaycastAll(down, hits, 4) == 2);
     printf("raycast: floor at %.3f, ball at %.3f\n", 10.0f - FLOOR_TOP_Y, hit.distance);
@@ -510,7 +517,7 @@ static void testPhysicsWorld(void)
     BodyID movedBody = rowBody(&solids, rowC);
     CHECK(removeEntityFromArchetype(&solids, 0, floorRow));
     CHECK(!bodyIsValid(floorBody));
-    CHECK(rowBody(&solids, floorRow) == movedBody);
+    CHECK(ID_EQ(rowBody(&solids, floorRow), movedBody));
     CHECK(bodies->owner[bodyIndex(movedBody)].poolIdx == floorRow);
 
     CHECK(destroyArchetype(&balls));
@@ -674,7 +681,7 @@ static void testArchetypeSpawn(void)
     // No body description: no body, the rest is made.
     u32 noBodyRow = archetypeSpawn(&ball, v3Zero, TEST_MODEL_ID, NULL);
     CHECK(noBodyRow != ARCHETYPE_NO_ROW);
-    CHECK(((BodyID *)getArchetypeFields(&ball, 0)[ball.bodyField])[noBodyRow] == BODY_INVALID);
+    CHECK(bodyIDIsInvalid(((BodyID *)getArchetypeFields(&ball, 0)[ball.bodyField])[noBodyRow]));
     CHECK(transformIsValid(rowTransform(&ball, noBodyRow)));
 
     // A bad body description fails at the last step: everything made so far is undone.
@@ -700,7 +707,7 @@ static void testArchetypeSpawn(void)
     b8 *alive = ARCH_COLUMN(&ball, 0, BL_ALIVE, b8);
     CHECK(alive != NULL && alive[row]);
     TransformID *tcol = ARCH_COLUMN(&ball, 0, BL_TRANSFORM, TransformID);
-    CHECK(tcol != NULL && tcol[row] == t);
+    CHECK(tcol != NULL && ID_EQ(tcol[row], t));
     CHECK(ARCH_COLUMN(&ball, columnCountOf(&ball) + 5, BL_TRANSFORM, TransformID) == NULL);
     printf("(expected ERROR above: no such chunk)\n");
     CHECK(ARCH_COLUMN(&ball, 0, 99, u32) == NULL);
@@ -904,7 +911,7 @@ static void testBodyAccessors(void)
     desc.mass = 4.0f;
     BodyID b = bodyCreate(t, &desc);
     CHECK(bodyGetMass(b) == 4.0f);
-    CHECK(bodyGetTransform(b) == t);
+    CHECK(ID_EQ(bodyGetTransform(b), t));
     Vec3 half = bodyGetHalfExtents(b);
     CHECK(half.x == 1.0f && half.y == 2.0f && half.z == 3.0f);
 
@@ -943,7 +950,7 @@ static void testBodyAccessors(void)
     printf("(expected ERROR above: stale body id)\n");
     bodySetMass(b, 1.0f);
     printf("(expected ERROR above: stale body id)\n");
-    CHECK(bodyGetTransform(b) == TRANSFORM_INVALID);
+    CHECK(transformIDIsInvalid(bodyGetTransform(b)));
     printf("(expected ERROR above: stale body id)\n");
     CHECK(bodyGetHalfExtents(b).x == 0.0f);
     printf("(expected ERROR above: stale body id)\n");
@@ -963,11 +970,11 @@ static void testRenderableAccessors(void)
     TransformID t = transformCreate(v3Zero, quatIdentity(), v3One);
     RenderID r = renderableCreate(t, TEST_MODEL_ID);
     CHECK(renderableGetModel(r) == TEST_MODEL_ID);
-    CHECK(renderableGetTransform(r) == t);
+    CHECK(ID_EQ(renderableGetTransform(r), t));
     renderableDestroy(r);
     CHECK(renderableGetModel(r) == 0);
     printf("(expected ERROR above: stale renderable id)\n");
-    CHECK(renderableGetTransform(r) == TRANSFORM_INVALID);
+    CHECK(transformIDIsInvalid(renderableGetTransform(r)));
     printf("(expected ERROR above: stale renderable id)\n");
     transformDestroy(t);
     printf("renderable accessors: ok\n");
@@ -1058,6 +1065,65 @@ static void testGatherScatter(void)
     printf("gather / scatter: ok\n");
 }
 
+// The id types are one-member structs: same size as a u32, INVALID is all ones, and the
+// *IDEqual / *IDIsInvalid helpers behave. (Mixing the types is a compile error, which
+// id_type_mismatch.c / .cpp check separately.)
+static void testIdTypes(void)
+{
+    CHECK(sizeof(TransformID) == sizeof(u32));
+    CHECK(sizeof(RenderID)    == sizeof(u32));
+    CHECK(sizeof(BodyID)      == sizeof(u32));
+
+    // The archetype code and the C++ chunk columns treat an unowned id field as all-ones bytes.
+    TransformID allOnesT[3];
+    RenderID    allOnesR[3];
+    BodyID      allOnesB[3];
+    memset(allOnesT, 0xFF, sizeof(allOnesT));
+    memset(allOnesR, 0xFF, sizeof(allOnesR));
+    memset(allOnesB, 0xFF, sizeof(allOnesB));
+    for (u32 i = 0; i < 3; i++)
+    {
+        CHECK(transformIDEqual(allOnesT[i], TRANSFORM_INVALID) && transformIDIsInvalid(allOnesT[i]));
+        CHECK(renderableIDEqual(allOnesR[i], RENDER_INVALID)   && renderableIDIsInvalid(allOnesR[i]));
+        CHECK(bodyIDEqual(allOnesB[i], BODY_INVALID)           && bodyIDIsInvalid(allOnesB[i]));
+    }
+    CHECK(TRANSFORM_INVALID.value == 0xFFFFFFFFu);
+    CHECK(RENDER_INVALID.value    == 0xFFFFFFFFu);
+    CHECK(BODY_INVALID.value      == 0xFFFFFFFFu);
+
+    // The constant works as an initialiser and as an expression.
+    TransformID initT = TRANSFORM_INVALID;
+    static const BodyID staticB = { STORE_ID_INVALID_VALUE };   // static storage: braces, not the compound literal
+    CHECK(transformIDIsInvalid(initT) && bodyIDIsInvalid(staticB));
+    CHECK(transformIDIsInvalid(renderableGetTransform(RENDER_INVALID)));   // INVALID is a stale id: ERROR, then INVALID back
+    printf("(expected ERROR above: invalid renderable id)\n");
+
+    // Two live ids differ; a reused slot has the same index but a new generation.
+    TransformID a = transformCreate(v3Zero, quatIdentity(), v3One);
+    TransformID b = transformCreate(v3Zero, quatIdentity(), v3One);
+    CHECK(transformIDEqual(a, a) && !transformIDEqual(a, b));
+    CHECK(!transformIDIsInvalid(a) && !transformIDIsInvalid(b));
+    transformDestroy(a);
+    TransformID reused = transformCreate(v3Zero, quatIdentity(), v3One);
+    CHECK(transformIndex(reused) == transformIndex(a));
+    CHECK(!transformIDEqual(reused, a));
+    CHECK(!transformIsValid(a) && transformIsValid(reused));
+
+    // A body and a renderable on b, and their ids are not INVALID.
+    RenderID r = renderableCreate(b, TEST_MODEL_ID);
+    BodyDesc desc = bodyDescDefault();
+    BodyID body = bodyCreate(b, &desc);
+    CHECK(!renderableIDIsInvalid(r) && !bodyIDIsInvalid(body));
+    CHECK(renderableIDEqual(r, r) && bodyIDEqual(body, body));
+    CHECK(transformIDEqual(bodyGetTransform(body), b));
+
+    bodyDestroy(body);
+    renderableDestroy(r);
+    transformDestroy(reused);
+    transformDestroy(b);
+    printf("id types: ok\n");
+}
+
 // The tests above run without a memory system, where frameAlloc falls back to calloc.
 // This one runs gather inside a real frame arena, and checks that it runs out loudly.
 static void testGatherInFrame(void)
@@ -1111,6 +1177,7 @@ int main(void)
     testBodyAccessors();
     testRenderableAccessors();
     testGatherScatter();
+    testIdTypes();
 
     bodyStoreDestroy();
     renderableStoreDestroy();

@@ -312,13 +312,13 @@ static void runtimeAttachStoreIds_(Archetype *arch, u32 row, SceneRuntime *scn, 
     Vec3 pos = scn->positions ? scn->positions[id] : v3Zero;
     Vec4 rot = scn->rotations ? scn->rotations[id] : quatIdentity();
     Vec3 scl = scn->scales    ? scn->scales[id]    : v3One;
-    if (archetypeAttachTransform(arch, row, pos, rot, scl) == TRANSFORM_INVALID) return;
+    if (transformIDIsInvalid(archetypeAttachTransform(arch, row, pos, rot, scl))) return;
 
     if (arch->renderField >= 0)
     {
         u32 modelID = scn->modelIDs ? scn->modelIDs[id] : (u32)-1;
         RenderID render = archetypeAttachRenderable(arch, row, modelID);
-        if (render != RENDER_INVALID && scn->materialIDs && scn->materialIDs[id] != (u32)-1)
+        if (!renderableIDIsInvalid(render) && scn->materialIDs && scn->materialIDs[id] != (u32)-1)
             renderableSetMaterial(render, scn->materialIDs[id]);
     }
 
