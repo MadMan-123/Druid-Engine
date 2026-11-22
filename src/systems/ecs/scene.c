@@ -743,7 +743,16 @@ b8 saveScene(const c8 *filePath, SceneData *data)
         fwrite(&arch->flags, sizeof(u8), 1, f);
 
         // total live entity count across all chunks
-        u32 liveCount = archetypeEntityCount(arch);
+        // Count the rows that are about to be written below, chunk by chunk.
+        // The archetype's cached count is NOT used: the editor changes chunk
+        // counts directly, so the cache can be stale, and a header that says 2
+        // while 3 rows follow makes the loader read every column shifted.
+        u32 liveCount = 0;
+        for (u32 ch = 0; ch < arch->activeChunkCount; ch++)
+            liveCount += arch->arena[ch].count;
+        if (liveCount != archetypeEntityCount(arch))
+            WARN("saveScene: '%s' cached entity count was %u but its chunks hold %u rows; saving %u",
+                 lay->name, archetypeEntityCount(arch), liveCount, liveCount);
         fwrite(&liveCount, sizeof(u32), 1, f);
 
         // raw SOA data — linearize all chunks into a flat stream per field
