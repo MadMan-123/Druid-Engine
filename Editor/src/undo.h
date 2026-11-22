@@ -98,6 +98,12 @@ b8 undoJump(UndoHistory *h, UndoScene *scene, i32 steps);
 // every field, and the same entity count). Used by tests.
 b8 undoSceneEquals(const UndoSnapshot *snap, const UndoScene *scene);
 
+// True if the live scene differs from the snapshot in any field the history
+// tracks (the same test undoRecordIfChanged uses; ecsSlotID and archetypeHash
+// are ignored, names and tags compare as C strings). Also true when the
+// snapshot does not fit the scene. Used for the "unsaved changes" check.
+b8 undoSceneDiffers(const UndoSnapshot *snap, const UndoScene *scene);
+
 // Makes a snapshot of the scene. Caller frees it with undoSnapshotFree.
 b8 undoSnapshotTake(UndoSnapshot *out, const UndoScene *scene);
 void undoSnapshotFree(UndoSnapshot *snap);

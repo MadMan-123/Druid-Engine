@@ -32,6 +32,21 @@ void changesProjectOpened(void);
 // After New Scene or Load Scene replaced the scene: clears the history.
 void changesSceneReplaced(void);
 
+// Unsaved changes. The scene "as saved" is remembered separately from the undo
+// history: a snapshot of the scene entities and of the material list (both are
+// written into the scene file). It is taken when a scene is loaded or created
+// (changesSceneReplaced) and after every successful save (changesMarkSaved).
+// Not covered: editor settings, skybox settings, material presets (.drmt files),
+// resources on disk.
+void changesMarkSaved(void);
+
+// Does the scene differ from the last saved or loaded state? Looks at the live
+// scene, so an edit still in progress (a held widget) counts, and undoing back
+// to the saved state gives false. While the game runs the live scene is the play
+// state, so the answer from before Play is returned. Fails towards "yes" if the
+// saved state could not be remembered.
+b8 changesHasUnsavedChanges(void);
+
 // Once per frame, after all panels and modals: records changes, handles
 // Ctrl+Z / Ctrl+Y, saves changed editor settings.
 void changesFrameEnd(void);

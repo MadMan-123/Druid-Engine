@@ -205,6 +205,20 @@ void editorLendSceneTexRefs(SceneData *sd);
 // Load a scene file into the editor, replacing the current scene (Load Scene).
 void editorLoadSceneFile(const c8 *filePath);
 
+// Save the open scene to the file it came from (Ctrl+S, "Save & Exit"). Returns false
+// and fills `why` (one plain sentence) when it did not save: no file yet, the game is
+// running, or the write failed. On success the scene counts as saved (changesMarkSaved).
+b8 editorSaveCurrentScene(c8 *why, u32 whySize);
+
+// What the window close button does (main.cpp): exits at once when the scene has no
+// unsaved changes, otherwise opens the "Save before exiting?" dialog. The self-test
+// calls it to drive the same path.
+void editorRequestQuit(void);
+
+// The open scene's file name without folder or extension, or "Untitled" for a new
+// scene that has no file yet. For the menu bar and the quit dialog.
+void editorSceneDisplayName(c8 *out, u32 outSize);
+
 // Refresh the Inspector's rotation boxes from the selected entity's rotation,
 // after something other than the Inspector changed it (undo, redo).
 void editorRefreshInspectorRotation(void);
@@ -219,6 +233,9 @@ void destroyMultiFBOs();
 void renderFBOToScreen(u32 fboIndex, u32 shaderProgram);
 
 void modelThumbsClear();
+
+// Self-test only: called from destroy(), writes the log so a run that ended by quitting keeps it all.
+void editorSelfTestFinish(void);
 
 // Self-test only: saves the whole window after ImGui has drawn it, if the
 // self-test asked for a picture this frame. Call right after RenderDrawData.

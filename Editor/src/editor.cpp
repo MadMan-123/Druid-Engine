@@ -1677,6 +1677,9 @@ typedef struct
 // Self-test only: draws the Viewport without its editor overlays, so it can be
 // compared pixel for pixel with the Game panel from the same camera.
 static b8 g_selfTestHideOverlays = false;
+static i32 g_selfTestAdvancedForce = -1;    // self-test: 1 opens the Inspector's Advanced section, 0 closes it, -1 leaves it alone
+static b8 g_selfTestScrollToMaterial = false;   // self-test: keep the Inspector's Material block at the top of the panel
+static b8 g_selfTestActive       = false;   // the self-test is running (set by the first tick)
 
 // The skybox, behind everything already drawn (depth test LEQUAL, no depth writes).
 static void drawSkybox()
@@ -1795,49 +1798,93 @@ static void drawGameRenderCallbacks(f32 dt)
 // with a flat-colour shader that writes only the first target (position); the lighting
 // pass then shaded it from whatever normal and albedo were left there, which showed as
 // a pale, shapeless quad.
-static void drawSceneCameraMarkers()
-{
-    if (!sceneCameraFlags) return;
+//
+// Edit mode: one marker per scene camera entity, at the entity. Play mode: ONE marker
+// for the game's live camera (the renderer's active slot, the camera the Game panel
+// draws with), so the Viewport shows where the game looks from. The entity's own
+// marker is not drawn then: the game moves its camera, the entity stays where it was.
 
+// Last marker drawn, for the self-test to compare with the camera it should follow.
+static b8   g_markerDrawn       = false;
+static Vec3 g_markerPos         = {0.0f, 0.0f, 0.0f};
+static Vec3 g_markerForward     = {0.0f, 0.0f, -1.0f};
+
+// The yellow body box and the view pyramid of a camera at pos/rot. viewLength is how
+// far the pyramid reaches; halfW and halfH are the far rectangle's half sizes.
+static void drawCameraMarker(Vec3 pos, Vec4 rot, f32 viewLength, f32 halfW, f32 halfH)
+{
     const Vec3 BODY_HALF_SIZE = {0.2f, 0.2f, 0.35f};
-    const f32  VIEW_LENGTH    = 1.0f;   // pyramid depth along the view direction
-    const f32  VIEW_HALF_W    = 0.45f;
-    const f32  VIEW_HALF_H    = 0.3f;
     const f32  UP_MARK_HEIGHT = 0.2f;   // the little triangle above the top edge
     GizmoColor colour = makeGizmoColor(1.0f, 0.85f, 0.2f, 1.0f);
 
+    Transform body = {pos, rot, BODY_HALF_SIZE};
+    drawSceneCameraMarker(body);
+
+    Vec3 forward = quatTransform(rot, v3Forward);
+    Vec3 right   = v3Scale(quatTransform(rot, v3Right), halfW);
+    Vec3 up      = v3Scale(quatTransform(rot, v3Up), halfH);
+    Vec3 centre  = v3Add(pos, v3Scale(forward, viewLength));
+    Vec3 topLeft     = v3Add(v3Sub(centre, right), up);
+    Vec3 topRight    = v3Add(v3Add(centre, right), up);
+    Vec3 bottomRight = v3Sub(v3Add(centre, right), up);
+    Vec3 bottomLeft  = v3Sub(v3Sub(centre, right), up);
+
+    gizmoDrawLine(pos, topLeft, colour);
+    gizmoDrawLine(pos, topRight, colour);
+    gizmoDrawLine(pos, bottomRight, colour);
+    gizmoDrawLine(pos, bottomLeft, colour);
+    gizmoDrawLine(topLeft, topRight, colour);
+    gizmoDrawLine(topRight, bottomRight, colour);
+    gizmoDrawLine(bottomRight, bottomLeft, colour);
+    gizmoDrawLine(bottomLeft, topLeft, colour);
+
+    Vec3 upTip = v3Add(v3Add(centre, up), v3Scale(quatTransform(rot, v3Up), UP_MARK_HEIGHT));
+    Vec3 upLeft  = v3Add(v3Sub(centre, v3Scale(right, 0.5f)), up);
+    Vec3 upRight = v3Add(v3Add(centre, v3Scale(right, 0.5f)), up);
+    gizmoDrawLine(upLeft, upTip, colour);
+    gizmoDrawLine(upTip, upRight, colour);
+
+    g_markerDrawn   = true;
+    g_markerPos     = pos;
+    g_markerForward = forward;
+}
+
+// Play mode: the marker for the game's camera, with the pyramid cut from its real
+// field of view and aspect. The aspect is the Game panel's, as set the last time
+// that panel drew (gameViewCamera); 16:9 until it has.
+static void drawGameCameraMarker()
+{
+    const f32 GAME_VIEW_LENGTH = 1.5f;    // long enough to read the direction at a glance
+    const f32 MIN_FOV_DEG      = 1.0f;
+    const f32 MAX_FOV_DEG      = 170.0f;
+    const f32 DEFAULT_ASPECT   = 16.0f / 9.0f;
+
+    Camera *cam = renderer ? rendererGetCamera(renderer, renderer->activeCamera) : NULL;
+    if (!cam) return;   // the Game panel says "no active camera"; nothing to mark
+
+    f32 fovDeg = clamp(cam->fovDeg, MIN_FOV_DEG, MAX_FOV_DEG);
+    f32 aspect = (cam->aspect > 0.01f) ? cam->aspect : DEFAULT_ASPECT;
+    f32 halfH  = GAME_VIEW_LENGTH * tanf(radians(fovDeg) * 0.5f);
+    drawCameraMarker(cam->pos, cam->orientation, GAME_VIEW_LENGTH, halfH * aspect, halfH);
+}
+
+static void drawSceneCameraMarkers()
+{
+    g_markerDrawn = false;
+    if (g_gameRunning && g_gameDLL.loaded)
+    {
+        drawGameCameraMarker();
+        return;
+    }
+    if (!sceneCameraFlags) return;
+
+    const f32 VIEW_LENGTH = 1.0f;   // pyramid depth along the view direction
+    const f32 VIEW_HALF_W = 0.45f;
+    const f32 VIEW_HALF_H = 0.3f;
     for (u32 id = 0; id < entityCount; id++)
     {
         if (!isActive[id] || !sceneCameraFlags[id]) continue;
-
-        Vec3 pos = positions[id];
-        Vec4 rot = rotations[id];
-        Transform body = {pos, rot, BODY_HALF_SIZE};
-        drawSceneCameraMarker(body);
-
-        Vec3 forward = quatTransform(rot, v3Forward);
-        Vec3 right   = v3Scale(quatTransform(rot, v3Right), VIEW_HALF_W);
-        Vec3 up      = v3Scale(quatTransform(rot, v3Up), VIEW_HALF_H);
-        Vec3 centre  = v3Add(pos, v3Scale(forward, VIEW_LENGTH));
-        Vec3 topLeft     = v3Add(v3Sub(centre, right), up);
-        Vec3 topRight    = v3Add(v3Add(centre, right), up);
-        Vec3 bottomRight = v3Sub(v3Add(centre, right), up);
-        Vec3 bottomLeft  = v3Sub(v3Sub(centre, right), up);
-
-        gizmoDrawLine(pos, topLeft, colour);
-        gizmoDrawLine(pos, topRight, colour);
-        gizmoDrawLine(pos, bottomRight, colour);
-        gizmoDrawLine(pos, bottomLeft, colour);
-        gizmoDrawLine(topLeft, topRight, colour);
-        gizmoDrawLine(topRight, bottomRight, colour);
-        gizmoDrawLine(bottomRight, bottomLeft, colour);
-        gizmoDrawLine(bottomLeft, topLeft, colour);
-
-        Vec3 upTip = v3Add(v3Add(centre, up), v3Scale(quatTransform(rot, v3Up), UP_MARK_HEIGHT));
-        Vec3 upLeft  = v3Add(v3Sub(centre, v3Scale(right, 0.5f)), up);
-        Vec3 upRight = v3Add(v3Add(centre, v3Scale(right, 0.5f)), up);
-        gizmoDrawLine(upLeft, upTip, colour);
-        gizmoDrawLine(upTip, upRight, colour);
+        drawCameraMarker(positions[id], rotations[id], VIEW_LENGTH, VIEW_HALF_W, VIEW_HALF_H);
     }
 }
 
@@ -2273,6 +2320,8 @@ static b8  showGameWindow   = true;     // View > Game
 static b8  g_focusGameTab   = false;    // set by Play: bring the Game tab forward (focusGameTabIfAsked)
 static u32 g_gameGBuffer    = (u32)-1;  // renderer GBuffer slot sized to the Game panel
 static i32 g_gameDrawnFrame = -1;       // ImGui frame the Game picture was last drawn (self-test check)
+static Vec3 g_gamePanelCamPos   = {0.0f, 0.0f, 0.0f};   // position of the camera the Game panel last drew with (self-test check)
+static i32  g_gamePanelCamDrawn = -1;                   // ImGui frame that was
 b8 g_gameHasInput = false;              // see updateGameInputOwner
 
 // The Game panel's own targets: its scene picture, that picture after
@@ -2421,6 +2470,11 @@ static void drawGameWindow()
 
     Camera scratch;
     Camera *cam = gameViewCamera(&scratch, targetW / targetH);
+    if (cam)
+    {
+        g_gamePanelCamPos    = cam->pos;
+        g_gamePanelCamDrawn  = ImGui::GetFrameCount();
+    }
     if (!cam)
     {
         if (g_gameRunning)
@@ -6219,6 +6273,166 @@ static b8 inspectorSection(const c8 *title, b8 *removeClicked)
 }
 
 //=====================================================================================================================
+// Material controls, shared by the Inspector and the Resource Manager
+
+// The Resource Manager's "Save Preset" button shows when the material differs from the
+// remembered clean state. Remember it when a material is first shown, before any edit,
+// so an edit made in either panel can be saved as a preset from the other.
+static void materialRememberCleanState(u32 matIdx)
+{
+    if (g_matCleanIdx == (i32)matIdx) return;
+    g_matCleanState = resources->materialBuffer[matIdx];
+    g_matCleanIdx   = (i32)matIdx;
+}
+
+// The editable controls of one material: the four texture slots, colour, metallic,
+// roughness, emissive and opacity, with the ranges the material editor has always had.
+// One function for both panels, so they cannot drift apart. The material is edited in
+// place in resources->materialBuffer; there is no separate apply step (the scene's
+// material block is written from that buffer on save, and "Save Preset" is in the
+// Resource Manager). compact: the texture slots sit under a collapsed "Textures" node,
+// for the narrow Inspector.
+static void drawMaterialControls(Material *mat, b8 compact)
+{
+    b8 showTextures = true;
+    if (compact)
+        showTextures = ImGui::TreeNode("Textures");
+    if (showTextures)
+    {
+        drawTextureSelector("Albedo",    &mat->albedoTex,    "##RegAlb");
+        drawTextureSelector("Normal",    &mat->normalTex,    "##RegNrm");
+        drawTextureSelector("Metallic",  &mat->metallicTex,  "##RegMet");
+        drawTextureSelector("Roughness", &mat->roughnessTex, "##RegRou");
+        if (compact) ImGui::TreePop();
+    }
+
+    inspectorLabel("Colour");
+    ImGui::ColorEdit3("##matColour", (f32 *)&mat->colour);
+    inspectorLabel("Metallic");
+    ImGui::SliderFloat("##matMetal", &mat->metallic, 0.0f, 1.0f);
+    inspectorLabel("Roughness");
+    ImGui::SliderFloat("##matRough", &mat->roughness, 0.0f, 1.0f);
+    inspectorLabel("Emissive");
+    ImGui::SliderFloat("##matEmit", &mat->emissive, 0.0f, 10.0f);
+    inspectorLabel("Opacity");
+    ImGui::SliderFloat("##matOpacity", &mat->transparency, 0.0f, 1.0f);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Model opacity/transparency (0 = invisible, 1 = opaque).\nAlpha cutoff is controlled per-texture in the Textures tab.");
+}
+
+// How many scene entities are drawn with this material: those assigned it, and those
+// with no assignment whose model uses it for some mesh.
+static u32 countEntitiesUsingMaterial(u32 matIdx)
+{
+    u32 users = 0;
+    for (u32 id = 0; id < entityCount; id++)
+    {
+        u32 assigned = entityMaterialIDs ? entityMaterialIDs[id] : (u32)-1;
+        if (assigned != (u32)-1)
+        {
+            if (assigned == matIdx) users++;
+            continue;
+        }
+        u32 modelID = modelIDs[id];
+        if (modelID >= resources->modelUsed) continue;
+        const Model *model = &resources->modelBuffer[modelID];
+        for (u32 m = 0; m < model->meshCount; m++)
+        {
+            if (model->materialIndices[m] == matIdx)
+            {
+                users++;
+                break;
+            }
+        }
+    }
+    return users;
+}
+
+// The name a material is registered under, or NULL when it has none (a material made
+// by the scene file alone has no name in the name map).
+static const c8 *materialNameOf(u32 matIdx)
+{
+    for (u32 i = 0; i < resources->materialIDs.capacity; i++)
+    {
+        if (!resources->materialIDs.pairs[i].occupied) continue;
+        if (*(u32 *)resources->materialIDs.pairs[i].value == matIdx)
+            return (const c8 *)resources->materialIDs.pairs[i].key;
+    }
+    return NULL;
+}
+
+// Adds a copy of material srcIdx to the resource manager under a name that is not taken
+// yet: wantedName, or wantedName followed by " 2", " 3", ... Same registration as the
+// Resource Manager's other ways to add a material: next free slot of the buffer, an entry
+// in the name map, materialUsed up by one. Returns the new index, or (u32)-1 after an
+// ERROR (bad source, or the buffer is full); nothing is written then.
+static u32 addMaterialCopy(u32 srcIdx, const c8 *wantedName)
+{
+    if (!resources || srcIdx >= resources->materialUsed)
+    {
+        ERROR("Material copy: source material %u does not exist", srcIdx);
+        return (u32)-1;
+    }
+    if (resources->materialUsed >= resources->materialCount)
+    {
+        ERROR("Material copy: the material buffer is full (%u of %u slots). Nothing was copied.",
+              resources->materialUsed, resources->materialCount);
+        return (u32)-1;
+    }
+
+    // The map's keys are fixed-size buffers, so the name goes into a zeroed one.
+    c8 finalName[MAX_NAME_SIZE];
+    memset(finalName, 0, sizeof(finalName));
+    snprintf(finalName, sizeof(finalName), "%s", wantedName);
+    for (u32 attempt = 2; attempt < 10000; attempt++)
+    {
+        u32 taken = 0;
+        if (!findInMap(&resources->materialIDs, finalName, &taken)) break;
+        const u32 SUFFIX_ROOM = 12;   // " " + up to 10 digits + terminator
+        memset(finalName, 0, sizeof(finalName));
+        snprintf(finalName, sizeof(finalName), "%.*s %u", (int)(MAX_NAME_SIZE - SUFFIX_ROOM), wantedName, attempt);
+    }
+
+    u32 newIdx = resources->materialUsed;
+    resources->materialBuffer[newIdx] = resources->materialBuffer[srcIdx];
+    if (!insertMap(&resources->materialIDs, finalName, &newIdx))
+    {
+        ERROR("Material copy: could not register the name '%.80s'. Nothing was copied.", finalName);
+        return (u32)-1;
+    }
+    resources->materialUsed++;
+    INFO("Copied material %u to '%.80s' (slot %u)", srcIdx, finalName, newIdx);
+    return newIdx;
+}
+
+// "Make unique": gives the entity its own copy of the material it shows now, named
+// "<material> (<entity>)", as its per-entity material. Other entities keep the original.
+// The copy edits freely; it stays in the resource list if this is undone.
+static void makeEntityMaterialUnique(u32 eid, u32 currentMatIdx)
+{
+    if (!entityMaterialIDs)
+    {
+        ERROR("Make unique: this scene has no per-entity material field");
+        return;
+    }
+    const c8 *original = materialNameOf(currentMatIdx);
+    c8 originalText[64];
+    if (original) snprintf(originalText, sizeof(originalText), "%s", original);
+    else          snprintf(originalText, sizeof(originalText), "Material_%u", currentMatIdx);
+
+    const c8 *entityName = &names[eid * MAX_NAME_SIZE];
+    c8 entityText[64];
+    if (entityName[0] != '\0') snprintf(entityText, sizeof(entityText), "%s", entityName);
+    else                       snprintf(entityText, sizeof(entityText), "entity %u", eid);
+
+    c8 wanted[160];
+    snprintf(wanted, sizeof(wanted), "%s (%s)", originalText, entityText);
+    u32 copy = addMaterialCopy(currentMatIdx, wanted);
+    if (copy == (u32)-1) return;   // ERROR already logged; the entity keeps its material
+    entityMaterialIDs[eid] = copy;
+}
+
+//=====================================================================================================================
 // Raw SoA fields
 
 // The Transform, Render and Body columns hold store ids. Shown read-only as slot and
@@ -6655,12 +6869,8 @@ static void drawInspectorMaterial(u32 eid)
         comboPreview = "Default";
     if (effectiveIdx < resources->materialUsed)
     {
-        for (u32 i = 0; i < resources->materialIDs.capacity; i++)
-        {
-            if (!resources->materialIDs.pairs[i].occupied) continue;
-            if (*(u32 *)resources->materialIDs.pairs[i].value == effectiveIdx)
-            { comboPreview = (const c8 *)resources->materialIDs.pairs[i].key; break; }
-        }
+        const c8 *registeredName = materialNameOf(effectiveIdx);
+        if (registeredName) comboPreview = registeredName;
     }
 
     // Material assignment dropdown. The Edit button sits under it, so a long
@@ -6697,27 +6907,45 @@ static void drawInspectorMaterial(u32 eid)
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("%s", comboPreview);   // the full name, in case the row cut it short
 
+    if (effectiveIdx >= resources->materialUsed) return;
+
+    // The same controls as the Resource Manager's material editor, on the same buffer.
+    // The Open button stays: it jumps to the preview, "Save Preset" and "Load Preset".
+    materialRememberCleanState(effectiveIdx);
+    Material *mat = &resources->materialBuffer[effectiveIdx];
+    drawMaterialControls(mat, true);
+
     inspectorLabel("");
-    if (ImGui::Button("Edit material##matEdit") && effectiveIdx < resources->materialUsed)
+    if (ImGui::Button("Open material editor##matEdit"))
     {
         g_selectedMaterialIdx = (i32)effectiveIdx;
         showResourceManager   = true;
         g_resourceManagerTab  = 3;
     }
 
-    // Read-only summary of the active material
-    if (effectiveIdx >= resources->materialUsed) return;
+    // A material is shared by everything that uses it.
+    u32 users = countEntitiesUsingMaterial(effectiveIdx);
+    c8 sharedText[160];
+    if (assignedID == (u32)-1 && users > 1)
+        snprintf(sharedText, sizeof(sharedText),
+                 "This is the model's own material, used by %u entities. Editing it changes them all.", users);
+    else if (assignedID == (u32)-1)
+        snprintf(sharedText, sizeof(sharedText), "This is the model's own material. Only this entity uses it.");
+    else if (users > 1)
+        snprintf(sharedText, sizeof(sharedText), "Shared by %u entities. Editing it changes them all.", users);
+    else
+        snprintf(sharedText, sizeof(sharedText), "Unique to this entity. Only it uses this material.");
+    inspectorHelp(sharedText);
 
-    Material *mat = &resources->materialBuffer[effectiveIdx];
-    ImGui::BeginDisabled(true);
-    f32 col[3] = { mat->colour.x, mat->colour.y, mat->colour.z };
-    inspectorLabel("Colour");     ImGui::ColorEdit3("##matColour", col);
-    inspectorLabel("Metallic");   ImGui::SliderFloat("##matMetal",  &mat->metallic,     0.0f, 1.0f);
-    inspectorLabel("Roughness");  ImGui::SliderFloat("##matRough",  &mat->roughness,    0.0f, 1.0f);
-    inspectorLabel("Emissive");   ImGui::SliderFloat("##matEmit",   &mat->emissive,     0.0f, 10.0f);
-    inspectorLabel("Transp.");    ImGui::SliderFloat("##matTransp", &mat->transparency, 0.0f, 1.0f);
-    ImGui::EndDisabled();
-    inspectorHelp("Read only here. Press Edit to change textures and values.");
+    // Shared: offer a private copy. Already unique: nothing to offer, so no button.
+    if (users > 1 && ImGui::Button("Make unique##matUnique", ImVec2(-FLT_MIN, 0.0f)))
+        makeEntityMaterialUnique(eid, effectiveIdx);
+    if (users > 1 && ImGui::IsItemHovered())
+        ImGui::SetTooltip("Give this entity its own copy of the material, so editing it\nchanges only this entity.");
+
+    // The way back to the model's own material (the picker's "Default (model)" does the same).
+    if (assignedID != (u32)-1 && entityMaterialIDs && ImGui::Button("Use model's material##matDefault", ImVec2(-FLT_MIN, 0.0f)))
+        entityMaterialIDs[eid] = (u32)-1;
 }
 
 static void drawInspectorRendering(u32 eid)
@@ -6743,6 +6971,7 @@ static void drawInspectorRendering(u32 eid)
     drawInspectorModelInfo(eid);
 
     ImGui::SeparatorText("Material");
+    if (g_selfTestScrollToMaterial) ImGui::SetScrollHereY(0.0f);
     drawInspectorMaterial(eid);
 }
 
@@ -7139,11 +7368,9 @@ static void drawInspectorArchetypeFields(u32 currentArchID)
     }
 }
 
-static void drawInspectorArchetype(u32 eid)
+// The archetype picker, the prefab row and the field list: the top of the Data section.
+static void drawInspectorArchetypePicker(u32 eid)
 {
-    if (!archetypeIDs) return;
-    if (!inspectorSection("Archetype", NULL)) return;
-
     u32 currentArchID = archetypeIDs[eid];
     const c8 *archPreview = (currentArchID < g_archRegistry.count)
         ? g_archRegistry.entries[currentArchID].name : "None";
@@ -7213,8 +7440,6 @@ static void drawEntityDataRow(u32 eid, const u8 *block, const FieldValueList *sa
 // Edit mode: the entity's saved values for its archetype's own fields.
 static void drawInspectorSavedData(u32 eid, u32 archID)
 {
-    if (!inspectorSection("Data", NULL)) return;
-
     u8 *block = entityDataBlock(eid);
     if (!block)
     {
@@ -7310,8 +7535,6 @@ static void *liveFieldValue(u32 archID, u32 eid, const c8 *fieldName, u32 *outSi
 // at once; they are not saved (Stop restores the scene) unless Keep is pressed.
 static void drawInspectorLiveData(u32 eid, u32 archID)
 {
-    if (!inspectorSection("Data (live)", NULL)) return;
-
     u32 row = liveRowOfEntity(archID, eid);
     if (row == (u32)-1)
     {
@@ -7357,27 +7580,52 @@ static void drawInspectorLiveData(u32 eid, u32 archID)
                   "press Keep to save a value.");
 }
 
-// The "Data" section of an entity with an archetype: saved values in edit mode, the running
-// row in play mode.
-static void drawInspectorEntityData(u32 eid)
+// The "Data" section, directly under Transform: the entity's game data. The archetype
+// picker comes first (it decides what data there is), then the values: the saved ones in
+// edit mode, the running row's in play mode. Shown for every entity, with or without an
+// archetype.
+static void drawInspectorData(u32 eid)
 {
     if (!archetypeIDs) return;
-    u32 archID = archetypeIDs[eid];
-    if (archID >= g_archRegistry.count) return;
+    if (!inspectorSection("Data", NULL)) return;
 
+    drawInspectorArchetypePicker(eid);
+
+    u32 archID = archetypeIDs[eid];
+    if (archID >= g_archRegistry.count)
+    {
+        inspectorHelp("An archetype gives this entity its own data and code.");
+        return;
+    }
+
+    ImGui::SeparatorText(g_gameRunning ? "Values (live)" : "Values");
     if (g_gameRunning)
         drawInspectorLiveData(eid, archID);
     else
         drawInspectorSavedData(eid, archID);
 }
 
-// Collapsed by default: the raw data behind every control above.
+// The raw data behind every control above. Not a component, so it looks different from
+// them: no filled header bar, dimmed text, a thin line and some space above, and closed
+// until asked for. (A tree node has no bar; CollapsingHeader does.)
 static void drawInspectorAdvanced(u32 eid)
 {
-    if (!ImGui::CollapsingHeader("Advanced")) return;
+    const f32 SPACE_ABOVE   = 14.0f;
+    const f32 DIMMED_ALPHA  = 0.65f;   // contents: slightly dimmed, still readable and editable
 
+    ImGui::Dummy(ImVec2(0.0f, SPACE_ABOVE));
+    ImGui::Separator();
+    if (g_selfTestAdvancedForce >= 0) ImGui::SetNextItemOpen(g_selfTestAdvancedForce == 1, ImGuiCond_Always);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    b8 open = ImGui::TreeNodeEx("Advanced", ImGuiTreeNodeFlags_SpanAvailWidth);
+    ImGui::PopStyleColor();
+    if (!open) return;
+
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, DIMMED_ALPHA);
     inspectorHelp("Raw fields of this scene entity. For debugging; most have a proper control above.");
     drawSoARawFields(eid);
+    ImGui::PopStyleVar();
+    ImGui::TreePop();
 }
 
 static void drawInspectorWindow()
@@ -7423,15 +7671,16 @@ static void drawInspectorWindow()
             u32 eid = inspectorEntityID;
             if (drawInspectorHeader(eid)) break;   // deleted: nothing left to draw
 
+            // Order: Transform, Data (archetype and its values), the components, "+ Add"
+            // at the end of the components, Advanced last.
             drawInspectorTransform(eid);
+            drawInspectorData(eid);
             drawInspectorRendering(eid);
             drawInspectorPhysics(eid);
             if (entityColliderShape(eid) != 0)              drawInspectorCollider(eid);
             if (isLight && isLight[eid])                    drawInspectorLight(eid);
             if (sceneCameraFlags && sceneCameraFlags[eid])  drawInspectorSceneCamera(eid);
             drawInspectorAddMenu(eid);
-            drawInspectorArchetype(eid);
-            drawInspectorEntityData(eid);
             drawInspectorAdvanced(eid);
         }
         break;
@@ -8190,6 +8439,22 @@ static void drawResourceTab_Materials()
         else WARN("Material buffer full");
     }
 
+    // A copy of the selected material, under a new name, ready to edit on its own.
+    if (ImGui::Button("Duplicate", ImVec2(-1, 0)) && g_selectedMaterialIdx >= 0)
+    {
+        const c8 *sourceName = materialNameOf((u32)g_selectedMaterialIdx);
+        c8 copyName[160];
+        snprintf(copyName, sizeof(copyName), "%s copy", sourceName ? sourceName : "Material");
+        u32 copy = addMaterialCopy((u32)g_selectedMaterialIdx, copyName);
+        if (copy != (u32)-1)
+        {
+            g_selectedMaterialIdx = (i32)copy;
+            g_matCleanState = resources->materialBuffer[copy];
+            g_matCleanIdx   = (i32)copy;
+        }
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Copy the selected material under a new name");
+
     // Load preset into the material buffer
     if (ImGui::Button("Load Preset...", ImVec2(-1, 0)))
     {
@@ -8259,19 +8524,10 @@ static void drawResourceTab_Materials()
     Material *mat = &resources->materialBuffer[matIdx];
 
     // Snapshot the clean state whenever the selection changes
-    if (g_matCleanIdx != (i32)matIdx)
-    {
-        g_matCleanState = *mat;
-        g_matCleanIdx   = (i32)matIdx;
-    }
+    materialRememberCleanState(matIdx);
 
-    const c8 *matName = "(unnamed)";
-    for (u32 i = 0; i < resources->materialIDs.capacity; i++)
-    {
-        if (!resources->materialIDs.pairs[i].occupied) continue;
-        if (*(u32 *)resources->materialIDs.pairs[i].value == matIdx)
-        { matName = (const c8 *)resources->materialIDs.pairs[i].key; break; }
-    }
+    const c8 *matName = materialNameOf(matIdx);
+    if (!matName) matName = "(unnamed)";
 
     // Preview centred above properties (stacked vertically to keep the panel narrow)
     static const f32 PREV_DISP = 180.0f;
@@ -8293,18 +8549,7 @@ static void drawResourceTab_Materials()
     ImGui::Spacing();
     ImGui::Text("Material: %s  [%u]", matName, matIdx);
     ImGui::Separator();
-    ImGui::SetNextItemWidth(-1); drawTextureSelector("Albedo",    &mat->albedoTex,    "##RegAlb");
-    ImGui::SetNextItemWidth(-1); drawTextureSelector("Normal",    &mat->normalTex,    "##RegNrm");
-    ImGui::SetNextItemWidth(-1); drawTextureSelector("Metallic",  &mat->metallicTex,  "##RegMet");
-    ImGui::SetNextItemWidth(-1); drawTextureSelector("Roughness", &mat->roughnessTex, "##RegRou");
-    ImGui::Spacing();
-    ImGui::SetNextItemWidth(-1); ImGui::ColorEdit3("Colour##reg",        (f32 *)&mat->colour);
-    ImGui::SetNextItemWidth(-1); ImGui::SliderFloat("Metallic##reg",     &mat->metallic,       0.0f, 1.0f);
-    ImGui::SetNextItemWidth(-1); ImGui::SliderFloat("Roughness##reg",    &mat->roughness,      0.0f, 1.0f);
-    ImGui::SetNextItemWidth(-1); ImGui::SliderFloat("Emissive##reg",     &mat->emissive,       0.0f, 10.0f);
-    ImGui::SetNextItemWidth(-1); ImGui::SliderFloat("Opacity##reg", &mat->transparency,   0.0f, 1.0f);
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Model opacity/transparency (0 = invisible, 1 = opaque).\nAlpha cutoff is controlled per-texture in the Textures tab.");
+    drawMaterialControls(mat, false);   // the same controls as the Inspector's Material block
     ImGui::Spacing();
     ImGui::Separator();
 
@@ -8673,6 +8918,59 @@ static b8 saveEditorSceneTo(const c8 *fullPath)
     editorLendSceneTexRefs(&sd);
     syncSceneArchetypeHashesFromIDs();
     return saveScene(fullPath, &sd);
+}
+
+// Every save the user asks for goes through here (Ctrl+S, Save As, Save & Exit), so the
+// "saved" state used by the unsaved-changes check is updated in one place.
+// Refused while the game runs: the scene on screen is then the play state, and saving it
+// would write moved entities over the real scene.
+static b8 saveSceneForUser(const c8 *fullPath, c8 *why, u32 whySize)
+{
+    if (g_gameRunning)
+    {
+        snprintf(why, whySize, "The game is running, so the scene on screen is its play state. Stop the game, then save.");
+        ERROR("Save: %s", why);
+        return false;
+    }
+    if (!saveEditorSceneTo(fullPath))
+    {
+        snprintf(why, whySize, "The file could not be written: %.200s", fullPath);
+        ERROR("Failed to save scene to %s", fullPath);
+        return false;
+    }
+    changesMarkSaved();
+    INFO("Scene saved to %s", fullPath);
+    return true;
+}
+
+b8 editorSaveCurrentScene(c8 *why, u32 whySize)
+{
+    if (scenePathBuffer[0] == '\0')
+    {
+        snprintf(why, whySize, "This scene has no file yet. Use Scene > Save Scene As... first.");
+        ERROR("Save: %s", why);
+        return false;
+    }
+    return saveSceneForUser(scenePathBuffer, why, whySize);
+}
+
+void editorSceneDisplayName(c8 *out, u32 outSize)
+{
+    const c8 *path = scenePathBuffer;
+    if (path[0] == '\0')
+    {
+        snprintf(out, outSize, "Untitled");
+        return;
+    }
+    const c8 *slash = strrchr(path, '/');
+    const c8 *backslash = strrchr(path, '\\');
+    if (backslash && (!slash || backslash > slash)) slash = backslash;
+    const c8 *name = slash ? slash + 1 : path;
+
+    snprintf(out, outSize, "%s", name);
+    size_t length = strlen(out);
+    if (length > 5 && strcmp(out + length - 5, ".drsc") == 0)
+        out[length - 5] = '\0';
 }
 
 static void restoreSnapshot()
@@ -10187,6 +10485,930 @@ static void selfTestSameCameraBlock(u32 frame, u32 blockStart, const c8 *outDir)
     }
 }
 
+//=====================================================================================================================
+// Self-test blocks for the camera marker, the Inspector layout, materials and unsaved changes.
+// Each block builds its own scene, so it does not depend on what ran before. Every check
+// logs INFO when it holds and ERROR when it does not.
+
+static c8 g_selfTestShotBuffer[128];
+static const c8 *g_selfTestSizeTag = "";   // "w1280_" when the window size was chosen: keeps the two runs' pictures apart
+static const c8 *g_selfTestTempSceneName = "selftest_tmp.drsc";
+
+// Names the whole-window picture for this frame (taken after ImGui has drawn).
+static void selfTestWindowShot(const c8 *name)
+{
+    snprintf(g_selfTestShotBuffer, sizeof(g_selfTestShotBuffer), "selftest_%s%s.bmp", g_selfTestSizeTag, name);
+    g_selfTestWindowShotName = g_selfTestShotBuffer;
+}
+
+// The scene's file is a temporary one inside the private project, so the project's own
+// scene is never overwritten by the save checks.
+static void selfTestUseTempScenePath(void)
+{
+    snprintf(scenePathBuffer, sizeof(scenePathBuffer), "%s/scenes/%s", hubProjectDir, g_selfTestTempSceneName);
+}
+
+static void selfTestRemoveTempScene(void)
+{
+    c8 path[MAX_PATH_LENGTH];
+    snprintf(path, sizeof(path), "%s/scenes/%s", hubProjectDir, g_selfTestTempSceneName);
+    remove(path);
+}
+
+static void selfTestCheck(b8 ok, const c8 *text)
+{
+    if (ok) INFO("selftest: PASS: %s", text);
+    else    ERROR("selftest: FAIL: %s", text);
+}
+
+// Puts the editor camera at eye, looking at target. The yaw sign is chosen by trying both,
+// so it does not depend on remembering the quaternion convention.
+static void selfTestAimAt(Vec3 eye, Vec3 target)
+{
+    Vec3 dir = v3Norm(v3Sub(target, eye));
+    f32 pitchDeg = degrees(asinf(dir.y));
+    f32 yawDeg   = degrees(atan2f(dir.x, -dir.z));
+
+    selfTestAimEditorCamera(eye, yawDeg, pitchDeg);
+    f32 dotA = v3Dot(quatTransform(sceneCam.orientation, v3Forward), dir);
+    selfTestAimEditorCamera(eye, -yawDeg, pitchDeg);
+    f32 dotB = v3Dot(quatTransform(sceneCam.orientation, v3Forward), dir);
+    if (dotA > dotB) selfTestAimEditorCamera(eye, yawDeg, pitchDeg);
+}
+
+// Where a world point lands in a picture of w x h (row 0 = bottom, as glReadPixels gives it).
+// False when the point is behind the camera. The editor camera's projection is filled in by
+// the Viewport every frame.
+static b8 selfTestProject(const Camera *cam, Vec3 point, u32 w, u32 h, i32 *outX, i32 *outY)
+{
+    Mat4 view = getView(cam, false);
+    if (mat4TransformPoint(view, point).z >= 0.0f) return false;
+    Vec3 ndc = mat4TransformPoint(mat4Mul(cam->projection, view), point);
+    *outX = (i32)((ndc.x * 0.5f + 0.5f) * (f32)w);
+    *outY = (i32)((ndc.y * 0.5f + 0.5f) * (f32)h);
+    return true;
+}
+
+// Marker-yellow pixels (BGR pixels) in a square of +-radius around (cx, cy).
+static u32 selfTestCountYellow(const u8 *pixels, u32 w, u32 h, i32 cx, i32 cy, i32 radius)
+{
+    u32 count = 0;
+    for (i32 y = cy - radius; y <= cy + radius; y++)
+    {
+        if (y < 0 || y >= (i32)h) continue;
+        for (i32 x = cx - radius; x <= cx + radius; x++)
+        {
+            if (x < 0 || x >= (i32)w) continue;
+            const u8 *p = pixels + ((size_t)y * w + (u32)x) * 3;
+            i32 blue = p[0], green = p[1], red = p[2];
+            if (red >= 170 && green >= 130 && blue <= 110 && red - blue >= 100) count++;
+        }
+    }
+    return count;
+}
+
+// Mean colour (r, g, b) of a square of +-radius around (cx, cy).
+static Vec3 selfTestMeanColour(const u8 *pixels, u32 w, u32 h, i32 cx, i32 cy, i32 radius)
+{
+    f64 sum[3] = {0.0, 0.0, 0.0};
+    u32 count = 0;
+    for (i32 y = cy - radius; y <= cy + radius; y++)
+    {
+        if (y < 0 || y >= (i32)h) continue;
+        for (i32 x = cx - radius; x <= cx + radius; x++)
+        {
+            if (x < 0 || x >= (i32)w) continue;
+            const u8 *p = pixels + ((size_t)y * w + (u32)x) * 3;
+            sum[0] += p[2]; sum[1] += p[1]; sum[2] += p[0];
+            count++;
+        }
+    }
+    if (count == 0) return {0.0f, 0.0f, 0.0f};
+    return {(f32)(sum[0] / count), (f32)(sum[1] / count), (f32)(sum[2] / count)};
+}
+
+// Pixels that differ at all inside a square of +-radius around (cx, cy), between two pictures.
+static u32 selfTestRegionDiff(const u8 *a, const u8 *b, u32 w, u32 h, i32 cx, i32 cy, i32 radius)
+{
+    u32 differing = 0;
+    for (i32 y = cy - radius; y <= cy + radius; y++)
+    {
+        if (y < 0 || y >= (i32)h) continue;
+        for (i32 x = cx - radius; x <= cx + radius; x++)
+        {
+            if (x < 0 || x >= (i32)w) continue;
+            size_t at = ((size_t)y * w + (u32)x) * 3;
+            if (memcmp(a + at, b + at, 3) != 0) differing++;
+        }
+    }
+    return differing;
+}
+
+static u32 selfTestPlayerArchetype(void)
+{
+    for (u32 a = 0; a < g_archRegistry.count; a++)
+    {
+        if (strcmp(g_archRegistry.entries[a].name, "Player") == 0) return a;
+    }
+    ERROR("selftest: the project has no Player archetype");
+    return (u32)-1;
+}
+
+// The running body of a scene entity of an archetype with a Body field, or BODY_INVALID.
+static BodyID selfTestEntityBody(u32 eid)
+{
+    u32 archID = archetypeIDs[eid];
+    u32 slot   = ecsSlotIDs ? ecsSlotIDs[eid] : (u32)-1;
+    if (archID >= MAX_ARCHETYPE_SYSTEMS || !g_ecsSystemLoaded[archID] || !g_ecsArchetypes[archID].arena)
+        return BODY_INVALID;
+    Archetype *arch = &g_ecsArchetypes[archID];
+    if (arch->bodyField < 0 || slot >= arch->arena[0].count) return BODY_INVALID;
+    return ((BodyID *)getArchetypeFields(arch, 0)[arch->bodyField])[slot];
+}
+
+// The material the Inspector shows for an entity: its own, or the model's first.
+static u32 selfTestEffectiveMaterial(u32 eid)
+{
+    if (entityMaterialIDs && entityMaterialIDs[eid] != (u32)-1) return entityMaterialIDs[eid];
+    u32 modelID = modelIDs[eid];
+    if (modelID >= resources->modelUsed) return (u32)-1;
+    const Model *model = &resources->modelBuffer[modelID];
+    return model->meshCount > 0 ? model->materialIndices[0] : (u32)-1;
+}
+
+//---------------------------------------------------------------------------------------------------------------------
+// Block 1: the Viewport's camera marker follows the game's camera during play.
+// Edit mode: the marker sits on the scene camera entity. Play mode: it sits on the game's live
+// camera, whose position and view direction the Player script changes as the player walks.
+
+static const u32 MARKER_STEP_BUILD      = 0;
+static const u32 MARKER_STEP_EDIT_SHOT  = 6;
+static const u32 MARKER_STEP_PLAY       = 8;
+static const u32 MARKER_STEP_A_SHOT     = 80;    // play settled, camera still
+static const u32 MARKER_STEP_GAME_HIDE  = 82;    // overlays off: the Game panel must not change
+static const u32 MARKER_STEP_GAME_CMP   = 85;
+static const u32 MARKER_STEP_WALK_FIRST = 86;    // the player walks +x, and the script drags the camera along
+static const u32 MARKER_STEP_WALK_LAST  = 135;
+static const u32 MARKER_STEP_B_SHOT     = 138;
+static const u32 MARKER_STEP_STOP       = 142;
+static const u32 MARKER_STEP_STOPPED    = 146;
+static const u32 MARKER_BLOCK_FRAMES    = MARKER_STEP_STOPPED + 2;
+
+static void selfTestMarkerLogFrame(u32 step, const c8 *tag)
+{
+    Camera *cam = renderer ? rendererGetCamera(renderer, renderer->activeCamera) : NULL;
+    INFO("selftest: marker [%s] step %u: drawn=%d marker pos (%.3f, %.3f, %.3f) dir (%.3f, %.3f, %.3f); "
+         "Game panel camera pos (%.3f, %.3f, %.3f); game camera now (%.3f, %.3f, %.3f)",
+         tag, step, (int)g_markerDrawn, g_markerPos.x, g_markerPos.y, g_markerPos.z,
+         g_markerForward.x, g_markerForward.y, g_markerForward.z,
+         g_gamePanelCamPos.x, g_gamePanelCamPos.y, g_gamePanelCamPos.z,
+         cam ? cam->pos.x : 0.0f, cam ? cam->pos.y : 0.0f, cam ? cam->pos.z : 0.0f);
+}
+
+static void selfTestCameraMarkerBlock(u32 frame, u32 blockStart, const c8 *outDir)
+{
+    if (frame < blockStart) return;
+    u32 step = frame - blockStart;
+    if (step >= MARKER_BLOCK_FRAMES) return;
+
+    const Vec3 CAMERA_ENTITY_POS = {-6.0f, 3.0f, -6.0f};   // far from where the game camera will be
+    const Vec3 EDITOR_EYE        = {18.0f, 10.0f, 8.0f};
+    const Vec3 EDITOR_TARGET     = {-2.0f, 2.0f, 2.0f};
+    const i32  SEARCH_RADIUS     = 40;                     // pixels around a projected point
+    const f32  WALK_SPEED        = 12.0f;
+
+    static u32 playerEntity = NO_ENTITY;
+    static u32 cameraEntity = NO_ENTITY;
+    static u8 *gameWithMarkerOverlay = NULL;
+    static Vec3 markerA = {0, 0, 0};
+    static u32 comparedFrames = 0;
+    static u32 mismatchFrames = 0;
+
+    if (step == MARKER_STEP_BUILD)
+    {
+        entityCount = 0;
+        sceneArchetype.arena[0].count = 0;
+        addSceneFloor();
+        playerEntity = addSceneEntity("Player", "Box", SCENE_COLLIDER_BOX);
+        if (playerEntity != NO_ENTITY)
+        {
+            positions[playerEntity] = {0.0f, 1.0f, 0.0f};
+            if (physicsBodyTypes) physicsBodyTypes[playerEntity] = PHYS_BODY_DYNAMIC;
+            archetypeIDs[playerEntity] = selfTestPlayerArchetype();
+            syncSceneArchetypeHashesFromIDs();
+        }
+        cameraEntity = addSceneEntity("Camera", NULL, SCENE_COLLIDER_NONE);
+        if (cameraEntity != NO_ENTITY && sceneCameraFlags)
+        {
+            positions[cameraEntity] = CAMERA_ENTITY_POS;
+            rotations[cameraEntity] = selfTestYawPitchRoll(135.0f, -20.0f, 0.0f);
+            setSceneCameraEntity(cameraEntity);
+        }
+        currentInspectorState = EMPTY_VIEW;
+        manipulateTransform   = false;
+        ImGui::SetWindowFocus("Viewport");
+        g_selfTestHideOverlays = false;
+        selfTestAimAt(EDITOR_EYE, EDITOR_TARGET);
+        INFO("selftest: marker: scene built (scene camera entity %u at (%.1f, %.1f, %.1f))", cameraEntity,
+             CAMERA_ENTITY_POS.x, CAMERA_ENTITY_POS.y, CAMERA_ENTITY_POS.z);
+    }
+
+    // Edit mode: the marker is on the camera entity.
+    if (step == MARKER_STEP_EDIT_SHOT)
+    {
+        selfTestSaveViewport(outDir, "selftest_marker_edit.bmp");
+        u8 *pixels = selfTestReadFramebuffer(&finalDisplayFB, "viewport");
+        i32 x = 0, y = 0;
+        if (pixels && selfTestProject(&sceneCam, CAMERA_ENTITY_POS, finalDisplayFB.width, finalDisplayFB.height, &x, &y))
+        {
+            u32 yellow = selfTestCountYellow(pixels, finalDisplayFB.width, finalDisplayFB.height, x, y, SEARCH_RADIUS);
+            selfTestCheck(yellow > 0, "edit mode: the camera marker is drawn at the scene camera entity");
+            INFO("selftest: marker: edit mode, %u yellow pixels around the entity at pixel (%d, %d)", yellow, x, y);
+        }
+        else
+            ERROR("selftest: marker: could not check the edit-mode picture");
+        free(pixels);
+    }
+    if (step == MARKER_STEP_PLAY) doBuildAndRun();
+
+    // Play mode: every frame, the marker must be at the camera the Game panel drew with.
+    // (Not while the self-test has the overlays switched off: no marker is drawn then.)
+    if (step >= MARKER_STEP_A_SHOT - 10 && step < MARKER_STEP_STOP && g_gameRunning && !g_selfTestHideOverlays)
+    {
+        comparedFrames++;
+        b8 drawnNow = g_markerDrawn && g_gamePanelCamDrawn == ImGui::GetFrameCount();
+        b8 samePos  = drawnNow && memcmp(&g_markerPos, &g_gamePanelCamPos, sizeof(Vec3)) == 0;
+        if (!samePos)
+        {
+            mismatchFrames++;
+            if (mismatchFrames <= 3) selfTestMarkerLogFrame(step, "MISMATCH");
+        }
+    }
+
+    // Play mode, camera still: pictures, and the old marker must be gone.
+    if (step == MARKER_STEP_A_SHOT)
+    {
+        selfTestMarkerLogFrame(step, "A");
+        markerA = g_markerPos;
+        selfTestSaveViewport(outDir, "selftest_marker_play_a.bmp");
+        selfTestSaveGameView(outDir, "selftest_marker_game_a.bmp");
+        gameWithMarkerOverlay = selfTestReadFramebuffer(&viewportFBs[GAME_DISPLAY_FBO_INDEX], "Game panel");
+
+        Camera *gameCam = renderer ? rendererGetCamera(renderer, renderer->activeCamera) : NULL;
+        u8 *pixels = selfTestReadFramebuffer(&finalDisplayFB, "viewport");
+        u32 w = finalDisplayFB.width, h = finalDisplayFB.height;
+        i32 x = 0, y = 0, ex = 0, ey = 0;
+        if (pixels && gameCam
+            && selfTestProject(&sceneCam, g_markerPos, w, h, &x, &y)
+            && selfTestProject(&sceneCam, CAMERA_ENTITY_POS, w, h, &ex, &ey))
+        {
+            u32 atGameCamera = selfTestCountYellow(pixels, w, h, x, y, SEARCH_RADIUS);
+            u32 atOldEntity  = selfTestCountYellow(pixels, w, h, ex, ey, SEARCH_RADIUS);
+            INFO("selftest: marker: play mode, yellow pixels %u at the game camera (pixel %d, %d), %u at the scene camera entity (pixel %d, %d)",
+                 atGameCamera, x, y, atOldEntity, ex, ey);
+            selfTestCheck(atGameCamera > 0, "play mode: the marker is drawn at the game's camera");
+            selfTestCheck(atOldEntity == 0, "play mode: no stale marker at the scene camera entity's place");
+        }
+        else
+            ERROR("selftest: marker: could not check the play-mode picture");
+        free(pixels);
+
+        Vec3 gameForward = gameCam ? quatTransform(gameCam->orientation, v3Forward) : v3Zero;
+        selfTestCheck(gameCam && v3Dot(gameForward, g_markerForward) > 0.9999f,
+                      "play mode: the marker points the way the game camera looks");
+    }
+    // Overlays off, same camera: the Game panel picture must be identical (it never has a marker).
+    if (step == MARKER_STEP_GAME_HIDE) g_selfTestHideOverlays = true;
+    if (step == MARKER_STEP_GAME_CMP)
+    {
+        u8 *gameWithout = selfTestReadFramebuffer(&viewportFBs[GAME_DISPLAY_FBO_INDEX], "Game panel");
+        if (gameWithout && gameWithMarkerOverlay)
+        {
+            u32 maxDiff = 0;
+            u32 pixelCount = viewportFBs[GAME_DISPLAY_FBO_INDEX].width * viewportFBs[GAME_DISPLAY_FBO_INDEX].height;
+            u32 differing = selfTestCountDifferingPixels(gameWithMarkerOverlay, gameWithout, pixelCount, &maxDiff);
+            // The sky's water sparkles change from frame to frame, so a couple of pixels can differ,
+            // some strongly. A marker would change hundreds of pixels, so allow 0.01 percent.
+            u32 allowed = pixelCount / 10000;
+            INFO("selftest: marker: Game panel with overlays on vs off: %u of %u pixels differ (allowed %u), largest channel difference %u",
+                 differing, pixelCount, allowed, maxDiff);
+            selfTestCheck(differing <= allowed, "the Game panel shows no camera marker");
+        }
+        else
+            ERROR("selftest: marker: could not compare the Game panel pictures");
+        free(gameWithout);
+        free(gameWithMarkerOverlay);
+        gameWithMarkerOverlay = NULL;
+        g_selfTestHideOverlays = false;
+    }
+
+    // The player walks; the script moves the game camera with it. The tick runs after the
+    // script, so a velocity set here is what the next physics step uses.
+    if (step >= MARKER_STEP_WALK_FIRST && step <= MARKER_STEP_WALK_LAST && g_gameRunning && playerEntity != NO_ENTITY)
+    {
+        BodyID body = selfTestEntityBody(playerEntity);
+        if (bodyIsValid(body))
+        {
+            Vec3 velocity = bodyGetVelocity(body);
+            velocity.x = WALK_SPEED;
+            bodySetVelocity(body, velocity);
+        }
+        else if (step == MARKER_STEP_WALK_FIRST)
+            ERROR("selftest: marker: the Player has no running body to walk");
+    }
+    if (step == MARKER_STEP_B_SHOT)
+    {
+        selfTestMarkerLogFrame(step, "B");
+        selfTestSaveViewport(outDir, "selftest_marker_play_b.bmp");
+        f32 moved = v3Mag(v3Sub(g_markerPos, markerA));
+        INFO("selftest: marker: the marker moved %.3f units between picture A and picture B", moved);
+        selfTestCheck(moved > 1.0f, "play mode: the marker moves when the game moves its camera");
+
+        u8 *pixels = selfTestReadFramebuffer(&finalDisplayFB, "viewport");
+        i32 x = 0, y = 0;
+        if (pixels && selfTestProject(&sceneCam, g_markerPos, finalDisplayFB.width, finalDisplayFB.height, &x, &y))
+            selfTestCheck(selfTestCountYellow(pixels, finalDisplayFB.width, finalDisplayFB.height, x, y, SEARCH_RADIUS) > 0,
+                          "play mode: the marker is drawn at the camera's new place");
+        free(pixels);
+
+        INFO("selftest: marker: %u play frames compared, %u had the marker somewhere other than the Game panel's camera",
+             comparedFrames, mismatchFrames);
+        selfTestCheck(comparedFrames > 0 && mismatchFrames == 0,
+                      "every play frame: the marker is at the camera the Game panel drew with");
+    }
+    if (step == MARKER_STEP_STOP) doStopGame();
+    if (step == MARKER_STEP_STOPPED)
+    {
+        selfTestSaveViewport(outDir, "selftest_marker_stopped.bmp");
+        u8 *pixels = selfTestReadFramebuffer(&finalDisplayFB, "viewport");
+        i32 x = 0, y = 0;
+        if (pixels && selfTestProject(&sceneCam, CAMERA_ENTITY_POS, finalDisplayFB.width, finalDisplayFB.height, &x, &y))
+            selfTestCheck(selfTestCountYellow(pixels, finalDisplayFB.width, finalDisplayFB.height, x, y, SEARCH_RADIUS) > 0,
+                          "after Stop: the marker is back on the scene camera entity");
+        free(pixels);
+    }
+}
+
+//---------------------------------------------------------------------------------------------------------------------
+// Block 2: the Inspector's order and look. Whole-window pictures of the Inspector scrolled to the
+// top, the middle and the end, for an entity with an archetype, a collider and a light (edit
+// mode, then play mode) and for an entity without an archetype.
+
+static const u32 INSPECT_STEP_EDIT_TOP   = 4;
+static const u32 INSPECT_STEP_EDIT_MID   = 7;
+static const u32 INSPECT_STEP_EDIT_END   = 10;
+static const u32 INSPECT_STEP_ADV_OPEN   = 11;
+static const u32 INSPECT_STEP_ADV_SHOT   = 14;
+static const u32 INSPECT_STEP_PLAIN      = 16;
+static const u32 INSPECT_STEP_PLAIN_TOP  = 19;
+static const u32 INSPECT_STEP_PLAIN_END  = 22;
+static const u32 INSPECT_STEP_PLAY       = 24;
+static const u32 INSPECT_STEP_PLAY_TOP   = 90;
+static const u32 INSPECT_STEP_PLAY_MID   = 93;
+static const u32 INSPECT_STEP_PLAY_END   = 96;
+static const u32 INSPECT_STEP_STOP       = 98;
+static const u32 INSPECT_BLOCK_FRAMES    = INSPECT_STEP_STOP + 3;
+
+static void selfTestInspectorBlock(u32 frame, u32 blockStart)
+{
+    if (frame < blockStart) return;
+    u32 step = frame - blockStart;
+    if (step >= INSPECT_BLOCK_FRAMES) return;
+
+    static u32 hero = NO_ENTITY;    // archetype, collider, light
+    static u32 crate = NO_ENTITY;   // none of those
+
+    if (step == 0)
+    {
+        entityCount = 0;
+        sceneArchetype.arena[0].count = 0;
+        addSceneFloor();
+        hero = addSceneEntity("Hero", "Box", SCENE_COLLIDER_BOX);
+        if (hero != NO_ENTITY)
+        {
+            positions[hero] = {0.0f, 1.0f, 0.0f};
+            archetypeIDs[hero] = selfTestPlayerArchetype();
+            syncSceneArchetypeHashesFromIDs();
+            setLightDefaults(hero);
+        }
+        crate = addSceneEntity("Crate", "Box", SCENE_COLLIDER_NONE);
+        if (crate != NO_ENTITY) positions[crate] = {3.0f, 1.0f, 0.0f};
+        g_selfTestAdvancedForce = 0;
+        ImGui::SetWindowFocus("Viewport");
+        ImGui::SetWindowFocus("Inspector");
+    }
+    if (step == 2)
+    {
+        currentInspectorState = ENTITY_VIEW;
+        inspectorEntityID     = hero;
+        selfTestScrollInspector(0.0f);
+    }
+    if (step == INSPECT_STEP_EDIT_TOP) selfTestWindowShot("inspector_edit_top");
+    if (step == INSPECT_STEP_EDIT_TOP + 1) selfTestScrollInspector(0.5f);
+    if (step == INSPECT_STEP_EDIT_MID) selfTestWindowShot("inspector_edit_mid");
+    if (step == INSPECT_STEP_EDIT_MID + 1) selfTestScrollInspector(1.0f);
+    if (step == INSPECT_STEP_EDIT_END) selfTestWindowShot("inspector_edit_end");
+    if (step == INSPECT_STEP_ADV_OPEN) g_selfTestAdvancedForce = 1;
+    if (step == INSPECT_STEP_ADV_OPEN + 1) selfTestScrollInspector(1.0f);
+    if (step == INSPECT_STEP_ADV_SHOT) selfTestWindowShot("inspector_edit_advanced_open");
+    if (step == INSPECT_STEP_ADV_SHOT + 1) g_selfTestAdvancedForce = 0;
+
+    if (step == INSPECT_STEP_PLAIN)
+    {
+        inspectorEntityID = crate;
+        selfTestScrollInspector(0.0f);
+    }
+    if (step == INSPECT_STEP_PLAIN_TOP) selfTestWindowShot("inspector_noarchetype_top");
+    if (step == INSPECT_STEP_PLAIN_TOP + 1) selfTestScrollInspector(1.0f);
+    if (step == INSPECT_STEP_PLAIN_END) selfTestWindowShot("inspector_noarchetype_end");
+
+    if (step == INSPECT_STEP_PLAY)
+    {
+        inspectorEntityID = hero;
+        selfTestScrollInspector(0.0f);
+        doBuildAndRun();
+        ImGui::SetWindowFocus("Inspector");
+    }
+    if (step == INSPECT_STEP_PLAY_TOP) selfTestWindowShot("inspector_play_top");
+    if (step == INSPECT_STEP_PLAY_TOP + 1) selfTestScrollInspector(0.5f);
+    if (step == INSPECT_STEP_PLAY_MID) selfTestWindowShot("inspector_play_mid");
+    if (step == INSPECT_STEP_PLAY_MID + 1) selfTestScrollInspector(1.0f);
+    if (step == INSPECT_STEP_PLAY_END) selfTestWindowShot("inspector_play_end");
+    if (step == INSPECT_STEP_STOP) doStopGame();
+}
+
+//---------------------------------------------------------------------------------------------------------------------
+// Block 3: materials. Two boxes share the model's material. Editing the controls changes both.
+// "Make unique" gives one a copy; editing the copy changes only that box. Undo puts the box
+// back on the shared material. A save and a reload keep both boxes on the right materials.
+
+static const u32 MAT_STEP_SHARED_SHOT = 4;    // Inspector with the Make unique button, and the first picture
+static const u32 MAT_STEP_UNIQUE      = 6;
+static const u32 MAT_STEP_EDIT_COPY   = 8;
+static const u32 MAT_STEP_COPY_SHOT   = 11;
+static const u32 MAT_STEP_UNDO        = 13;
+static const u32 MAT_STEP_UNDO_SHOT   = 16;
+static const u32 MAT_STEP_REDO        = 17;
+static const u32 MAT_STEP_REDO_SHOT   = 20;
+static const u32 MAT_STEP_RM_SHOT     = 24;   // Resource Manager showing the copy
+static const u32 MAT_STEP_SAVE        = 28;
+static const u32 MAT_STEP_EDIT_SHARED = 30;   // a material-only edit: the scene counts as unsaved
+static const u32 MAT_STEP_CHECK_DIRTY = 32;
+static const u32 MAT_STEP_SAVE2       = 33;
+static const u32 MAT_STEP_RELOAD      = 36;
+static const u32 MAT_STEP_RELOADED    = 39;
+static const u32 MAT_STEP_DUPLICATE   = 41;
+static const u32 MAT_STEP_DUP_SHOT    = 45;
+static const u32 MAT_STEP_DELETE      = 47;
+static const u32 MAT_BLOCK_FRAMES     = 52;
+
+static void selfTestMaterialBlock(u32 frame, u32 blockStart, const c8 *outDir)
+{
+    if (frame < blockStart) return;
+    u32 step = frame - blockStart;
+    if (step >= MAT_BLOCK_FRAMES) return;
+
+    const Vec3 BOX_A_POS = {-2.0f, 1.0f, 0.0f};
+    const Vec3 BOX_B_POS = { 2.0f, 1.0f, 0.0f};
+    const i32  BOX_RADIUS_PX = 25;   // inside the box's picture, away from its edges
+
+    static u32 boxA = NO_ENTITY;
+    static u32 boxB = NO_ENTITY;
+    static u32 sharedMaterial = (u32)-1;
+    static u32 copyMaterial   = (u32)-1;
+    static u32 usedBefore     = 0;
+    static u32 historyBefore  = 0;
+    static u8 *pictureShared  = NULL;   // both boxes on the shared material
+    static u8 *pictureCopy    = NULL;   // B on its edited copy
+    static u32 materialsAtSave = 0;
+
+    u32 w = finalDisplayFB.width, h = finalDisplayFB.height;
+    i32 ax = 0, ay = 0, bx = 0, by = 0;
+    selfTestProject(&sceneCam, BOX_A_POS, w, h, &ax, &ay);
+    selfTestProject(&sceneCam, BOX_B_POS, w, h, &bx, &by);
+
+    if (step == 0)
+    {
+        entityCount = 0;
+        sceneArchetype.arena[0].count = 0;
+        boxA = addSceneEntity("BoxA", "Box", SCENE_COLLIDER_NONE);
+        boxB = addSceneEntity("BoxB", "Box", SCENE_COLLIDER_NONE);
+        if (boxA != NO_ENTITY) positions[boxA] = BOX_A_POS;
+        if (boxB != NO_ENTITY) positions[boxB] = BOX_B_POS;
+        selfTestUseTempScenePath();
+        c8 why[256];
+        if (!editorSaveCurrentScene(why, sizeof(why))) ERROR("selftest: materials: could not save the start scene: %s", why);
+        selfTestAimAt({0.0f, 3.0f, 9.0f}, {0.0f, 1.0f, 0.0f});
+        currentInspectorState = ENTITY_VIEW;
+        inspectorEntityID     = boxA;
+        ImGui::SetWindowFocus("Viewport");
+        ImGui::SetWindowFocus("Inspector");
+        sharedMaterial = (boxA != NO_ENTITY) ? selfTestEffectiveMaterial(boxA) : (u32)-1;
+        usedBefore     = resources->materialUsed;
+        selfTestCheck(!changesHasUnsavedChanges(), "materials: the scene is clean after a save");
+    }
+    if (step == 2) g_selfTestScrollToMaterial = true;
+
+    if (step == MAT_STEP_SHARED_SHOT)
+    {
+        selfTestWindowShot("material_inspector_shared");
+        selfTestSaveViewport(outDir, "selftest_material_shared.bmp");
+        free(pictureShared);
+        pictureShared = selfTestReadFramebuffer(&finalDisplayFB, "viewport");
+        u32 usersA = countEntitiesUsingMaterial(selfTestEffectiveMaterial(boxA));
+        u32 usersB = countEntitiesUsingMaterial(selfTestEffectiveMaterial(boxB));
+        INFO("selftest: materials: shared material %u is used by %u entities (A) and %u (B)", sharedMaterial, usersA, usersB);
+        selfTestCheck(usersA == 2 && usersB == 2, "materials: both boxes show 'shared by 2'");
+        historyBefore = changesHistory()->historyCount;
+    }
+
+    // Make unique: the same function the button calls.
+    if (step == MAT_STEP_UNIQUE)
+    {
+        makeEntityMaterialUnique(boxB, selfTestEffectiveMaterial(boxB));
+        copyMaterial = entityMaterialIDs[boxB];
+        const c8 *copyName = (copyMaterial != (u32)-1) ? materialNameOf(copyMaterial) : NULL;
+        INFO("selftest: materials: Make unique gave BoxB material %u named '%s' (was %u, %u materials before, %u now)",
+             copyMaterial, copyName ? copyName : "(none)", sharedMaterial, usedBefore, resources->materialUsed);
+        selfTestCheck(copyMaterial != (u32)-1 && copyMaterial != sharedMaterial && resources->materialUsed == usedBefore + 1,
+                      "materials: a new material was added and assigned to BoxB only");
+        selfTestCheck(entityMaterialIDs[boxA] == (u32)-1, "materials: BoxA keeps the model's own material");
+        selfTestCheck(copyName && strstr(copyName, "BoxB") != NULL, "materials: the copy's name contains the entity's name");
+        selfTestCheck(countEntitiesUsingMaterial(copyMaterial) == 1 && countEntitiesUsingMaterial(sharedMaterial) == 1,
+                      "materials: each box now shows 'unique' (used by 1 entity)");
+        selfTestCheck(changesHasUnsavedChanges(), "materials: Make unique makes the scene unsaved");
+    }
+    // Edit the copy: red, smooth. The same buffer the Inspector's sliders write.
+    if (step == MAT_STEP_EDIT_COPY && copyMaterial != (u32)-1)
+    {
+        Material *copy = &resources->materialBuffer[copyMaterial];
+        copy->colour    = {1.0f, 0.1f, 0.1f};
+        copy->roughness = 0.2f;
+        INFO("selftest: materials: copy %u set to colour (1.0, 0.1, 0.1), roughness 0.2", copyMaterial);
+        selfTestCheck(resources->materialBuffer[sharedMaterial].roughness != 0.2f,
+                      "materials: the original material was not touched by the edit");
+        currentInspectorState = ENTITY_VIEW;
+        inspectorEntityID     = boxB;
+    }
+    if (step == MAT_STEP_COPY_SHOT)
+    {
+        selfTestWindowShot("material_inspector_unique");
+        selfTestSaveViewport(outDir, "selftest_material_copy_edited.bmp");
+        free(pictureCopy);
+        pictureCopy = selfTestReadFramebuffer(&finalDisplayFB, "viewport");
+        if (pictureShared && pictureCopy)
+        {
+            u32 diffA = selfTestRegionDiff(pictureShared, pictureCopy, w, h, ax, ay, BOX_RADIUS_PX);
+            u32 diffB = selfTestRegionDiff(pictureShared, pictureCopy, w, h, bx, by, BOX_RADIUS_PX);
+            Vec3 colourBefore = selfTestMeanColour(pictureShared, w, h, bx, by, BOX_RADIUS_PX);
+            Vec3 colourAfter  = selfTestMeanColour(pictureCopy, w, h, bx, by, BOX_RADIUS_PX);
+            INFO("selftest: materials: box A region %u pixels changed, box B region %u changed; B mean colour (%.0f, %.0f, %.0f) -> (%.0f, %.0f, %.0f)",
+                 diffA, diffB, colourBefore.x, colourBefore.y, colourBefore.z, colourAfter.x, colourAfter.y, colourAfter.z);
+            selfTestCheck(diffA == 0, "materials: BoxA did not change when the copy was edited");
+            selfTestCheck(diffB > 0 && colourAfter.x > colourAfter.y + 50.0f && colourAfter.y < colourBefore.y,
+                          "materials: BoxB turned red when its copy was edited");
+        }
+        else
+            ERROR("selftest: materials: no pictures to compare");
+    }
+
+    // Undo: one entry, and BoxB goes back to the shared material (the copy stays in the list).
+    if (step == MAT_STEP_UNDO)
+    {
+        u32 entries = changesHistory()->historyCount;
+        INFO("selftest: materials: undo history now %u entries (%u before Make unique)", entries, historyBefore);
+        selfTestCheck(entries == historyBefore + 1, "materials: Make unique is one undo entry");
+        changesUndo();
+    }
+    if (step == MAT_STEP_UNDO + 1)
+    {
+        selfTestCheck(entityMaterialIDs[boxB] == (u32)-1, "materials: undo put BoxB back on the model's shared material");
+        selfTestCheck(resources->materialUsed == usedBefore + 1, "materials: the copy stays in the material list after undo");
+        selfTestCheck(countEntitiesUsingMaterial(sharedMaterial) == 2, "materials: after undo the shared material is used by 2 entities again");
+    }
+    if (step == MAT_STEP_UNDO_SHOT)
+    {
+        u8 *pixels = selfTestReadFramebuffer(&finalDisplayFB, "viewport");
+        if (pixels && pictureShared)
+            selfTestCheck(selfTestRegionDiff(pictureShared, pixels, w, h, bx, by, BOX_RADIUS_PX) == 0,
+                          "materials: after undo BoxB looks as it did before Make unique");
+        free(pixels);
+    }
+    if (step == MAT_STEP_REDO) changesRedo();
+    if (step == MAT_STEP_REDO + 1)
+        selfTestCheck(entityMaterialIDs[boxB] == copyMaterial, "materials: redo put BoxB back on its copy");
+    if (step == MAT_STEP_REDO_SHOT)
+    {
+        u8 *pixels = selfTestReadFramebuffer(&finalDisplayFB, "viewport");
+        if (pixels && pictureCopy)
+            selfTestCheck(selfTestRegionDiff(pictureCopy, pixels, w, h, bx, by, BOX_RADIUS_PX) == 0,
+                          "materials: after redo BoxB is red again");
+        free(pixels);
+    }
+
+    // The Resource Manager shows the same values (same buffer, same shared controls).
+    if (step == MAT_STEP_RM_SHOT - 2 && copyMaterial != (u32)-1)
+    {
+        g_selectedMaterialIdx = (i32)copyMaterial;
+        showResourceManager   = true;
+        g_resourceManagerTab  = 3;
+        ImGui::SetWindowFocus("Resource Manager");
+    }
+    if (step == MAT_STEP_RM_SHOT)
+    {
+        selfTestWindowShot("material_resource_manager");
+        const Material *copy = &resources->materialBuffer[copyMaterial];
+        INFO("selftest: materials: the Resource Manager has material %u selected: colour (%.2f, %.2f, %.2f), roughness %.2f",
+             copyMaterial, copy->colour.x, copy->colour.y, copy->colour.z, copy->roughness);
+    }
+    if (step == MAT_STEP_RM_SHOT + 1)
+    {
+        showResourceManager = false;
+        ImGui::SetWindowFocus("Inspector");
+    }
+
+    // Save: the copy goes into the scene file's material block.
+    if (step == MAT_STEP_SAVE)
+    {
+        c8 why[256];
+        selfTestCheck(changesHasUnsavedChanges(), "materials: unsaved before the save");
+        selfTestCheck(editorSaveCurrentScene(why, sizeof(why)), "materials: the scene saved");
+        selfTestCheck(!changesHasUnsavedChanges(), "materials: clean after the save");
+        materialsAtSave = resources->materialUsed;
+    }
+    // A material-only edit (no entity data changes): the scene must count as unsaved.
+    if (step == MAT_STEP_EDIT_SHARED)
+        resources->materialBuffer[sharedMaterial].roughness = 0.65f;
+    if (step == MAT_STEP_CHECK_DIRTY)
+        selfTestCheck(changesHasUnsavedChanges(), "materials: a material-only edit makes the scene unsaved");
+    if (step == MAT_STEP_SAVE2)
+    {
+        c8 why[256];
+        selfTestCheck(editorSaveCurrentScene(why, sizeof(why)), "materials: the scene saved again");
+        selfTestCheck(!changesHasUnsavedChanges(), "materials: clean after the second save");
+    }
+
+    // Reload the file: both boxes must still be on the right materials.
+    if (step == MAT_STEP_RELOAD)
+    {
+        // Scramble the live state first, so a reload that did nothing would be seen.
+        resources->materialBuffer[copyMaterial].colour = {0.0f, 0.0f, 1.0f};
+        entityMaterialIDs[boxB] = (u32)-1;
+        editorLoadSceneFile(scenePathBuffer);
+    }
+    if (step == MAT_STEP_RELOADED)
+    {
+        boxA = boxB = NO_ENTITY;
+        for (u32 i = 0; i < entityCount; i++)
+        {
+            // addSceneEntity appends the entity number to the name ("BoxB 1").
+            if (strncmp(&names[i * MAX_NAME_SIZE], "BoxA", 4) == 0) boxA = i;
+            if (strncmp(&names[i * MAX_NAME_SIZE], "BoxB", 4) == 0) boxB = i;
+        }
+        selfTestCheck(boxA != NO_ENTITY && boxB != NO_ENTITY, "materials: reload: both boxes are in the scene");
+        if (boxA != NO_ENTITY && boxB != NO_ENTITY)
+        {
+            const Material *copy = &resources->materialBuffer[copyMaterial];
+            INFO("selftest: materials: after reload BoxA material id %d, BoxB material id %d (copy is %u): colour (%.2f, %.2f, %.2f) roughness %.2f; %u materials (%u saved)",
+                 (i32)entityMaterialIDs[boxA], (i32)entityMaterialIDs[boxB], copyMaterial,
+                 copy->colour.x, copy->colour.y, copy->colour.z, copy->roughness,
+                 resources->materialUsed, materialsAtSave);
+            selfTestCheck(entityMaterialIDs[boxA] == (u32)-1, "materials: reload: BoxA is on the model's material");
+            selfTestCheck(entityMaterialIDs[boxB] == copyMaterial, "materials: reload: BoxB points at its copy");
+            selfTestCheck(copy->colour.x > 0.99f && copy->colour.y < 0.11f && copy->colour.z < 0.11f && fabsf(copy->roughness - 0.2f) < 1e-4f,
+                          "materials: reload: the copy still has the edited colour and roughness");
+            selfTestCheck(fabsf(resources->materialBuffer[sharedMaterial].roughness - 0.65f) < 1e-4f,
+                          "materials: reload: the shared material still has its edit");
+            selfTestCheck(!changesHasUnsavedChanges(), "materials: a freshly loaded scene is clean");
+        }
+    }
+
+    // A duplicate of BoxB shares its unique material, which is then no longer unique.
+    if (step == MAT_STEP_DUPLICATE && boxB != NO_ENTITY)
+    {
+        duplicateSceneEntity(boxB);   // selects the copy
+        u32 dup = inspectorEntityID;
+        selfTestCheck(dup != boxB && entityMaterialIDs[dup] == copyMaterial, "materials: the duplicate shares BoxB's material");
+        selfTestCheck(countEntitiesUsingMaterial(copyMaterial) == 2, "materials: the copy is now shared by 2 entities");
+    }
+    if (step == MAT_STEP_DUP_SHOT) selfTestWindowShot("material_inspector_duplicate_shared");
+    // Deleting an entity leaves its material in the list.
+    if (step == MAT_STEP_DELETE)
+    {
+        u32 before = resources->materialUsed;
+        deleteSceneEntity(inspectorEntityID);
+        INFO("selftest: materials: deleting the duplicate left %u materials in the list (was %u): the unique copy of a deleted entity stays", resources->materialUsed, before);
+        selfTestCheck(resources->materialUsed == before, "materials: a deleted entity's material stays in the list (no cleanup yet)");
+    }
+    if (step == MAT_BLOCK_FRAMES - 1)
+    {
+        g_selfTestScrollToMaterial = false;
+        free(pictureShared); pictureShared = NULL;
+        free(pictureCopy);   pictureCopy   = NULL;
+        selfTestRemoveTempScene();
+    }
+}
+
+//---------------------------------------------------------------------------------------------------------------------
+// Block 4: unsaved changes, through the same functions the quit path uses
+// (changesHasUnsavedChanges, editorSaveCurrentScene, createBlankScene).
+
+static const u32 UNSAVED_BLOCK_FRAMES = 100;
+
+static void selfTestDirtyLog(const c8 *when, b8 expected)
+{
+    b8 dirty = changesHasUnsavedChanges();
+    INFO("selftest: unsaved: %s: %s (expected %s)", when, dirty ? "UNSAVED" : "not dirty", expected ? "UNSAVED" : "not dirty");
+    selfTestCheck(dirty == expected, when);
+}
+
+static void selfTestUnsavedBlock(u32 frame, u32 blockStart)
+{
+    if (frame < blockStart) return;
+    u32 step = frame - blockStart;
+    if (step >= UNSAVED_BLOCK_FRAMES) return;
+
+    static u32 box = NO_ENTITY;
+    c8 why[256];
+
+    if (step == 0)
+    {
+        entityCount = 0;
+        sceneArchetype.arena[0].count = 0;
+        addSceneFloor();
+        box = addSceneEntity("Box", "Box", SCENE_COLLIDER_NONE);
+        positions[box] = {0.0f, 1.0f, 0.0f};
+        selfTestUseTempScenePath();
+        selfTestCheck(editorSaveCurrentScene(why, sizeof(why)), "unsaved: the start scene saved");
+    }
+    if (step == 3) selfTestDirtyLog("a saved scene", false);
+
+    if (step == 4) positions[box].x += 1.0f;                       // one edit
+    if (step == 6) selfTestDirtyLog("after one edit", true);
+
+    if (step == 7) changesUndo();                                  // back to the saved state
+    if (step == 9) selfTestDirtyLog("after undo (back to the saved state)", false);
+
+    if (step == 10) changesRedo();
+    if (step == 12) selfTestDirtyLog("after redo", true);
+    if (step == 13) selfTestCheck(editorSaveCurrentScene(why, sizeof(why)), "unsaved: the save worked");
+    if (step == 15) selfTestDirtyLog("after redo and save", false);
+
+    // A held edit counts: change a value while the history is told to wait (like a held widget).
+    if (step == 16) g_changesSelfTestBusy = true;
+    if (step == 17) positions[box].y += 0.5f;
+    if (step == 18) selfTestDirtyLog("while an edit is still held", true);
+    if (step == 19) positions[box].y -= 0.5f;
+    if (step == 20) selfTestDirtyLog("held edit put back by hand", false);
+    if (step == 21) g_changesSelfTestBusy = false;
+
+    // Play: an edit made during play is thrown away on Stop, so Stop leaves the answer as it was.
+    if (step == 24) doBuildAndRun();
+    if (step == 40) positions[box].x += 3.0f;
+    if (step == 41) selfTestDirtyLog("during play (answer from before Play)", false);
+    if (step == 44) doStopGame();
+    if (step == 48) selfTestDirtyLog("after an edit during play, then Stop", false);
+
+    // New Scene.
+    if (step == 50) createBlankScene(128);
+    if (step == 53) selfTestDirtyLog("New Scene, empty", false);
+    if (step == 54) addSceneEntity("Box", "Box", SCENE_COLLIDER_NONE);
+    if (step == 56) selfTestDirtyLog("New Scene plus one entity (never saved)", true);
+    if (step == 57) selfTestCheck(scenePathBuffer[0] == '\0', "unsaved: a new scene has no file path yet");
+
+    // Load: a scene file replaces the scene, and it starts clean.
+    if (step == 60)
+    {
+        selfTestUseTempScenePath();   // the file saved in step 13 has the floor and the box
+        editorLoadSceneFile(scenePathBuffer);
+    }
+    if (step == 63) selfTestDirtyLog("a scene just loaded", false);
+    if (step == 64) isActive[0] = !isActive[0];                    // a different kind of edit
+    if (step == 66) selfTestDirtyLog("after toggling Active", true);
+    if (step == 67) isActive[0] = !isActive[0];
+    if (step == 69) selfTestDirtyLog("Active toggled back", false);
+
+    if (step == UNSAVED_BLOCK_FRAMES - 1) selfTestRemoveTempScene();
+}
+
+//---------------------------------------------------------------------------------------------------------------------
+// Quit modes (DRUID_EDITOR_SELFTEST_QUIT): instead of the long run, build the Player scene, get
+// into a state, ask to quit the way the window close button does (editorRequestQuit), and
+// report what happened. "clean" and "play" must exit without the dialog; "dirty" and "playdirty"
+// must open it; "failsave" checks that a save that cannot work does not count as saved.
+
+static const c8 *g_selfTestQuitMode = NULL;
+
+static void selfTestQuitBlock(u32 frame, u32 playerEntity, const c8 *outDir)
+{
+    const u32 FRAME_SAVE    = 40;
+    const u32 FRAME_PLAY    = 44;
+    const u32 FRAME_EDIT    = 100;
+    const u32 FRAME_ASK     = 104;
+    const u32 FRAME_CHECK   = 110;
+    const u32 FRAME_SHOT    = 114;
+    const u32 FRAME_GIVE_UP = 120;
+
+    b8 playing  = (strcmp(g_selfTestQuitMode, "play") == 0 || strcmp(g_selfTestQuitMode, "playdirty") == 0);
+    b8 wantsDialog = (strcmp(g_selfTestQuitMode, "dirty") == 0 || strcmp(g_selfTestQuitMode, "playdirty") == 0);
+    b8 editBeforePlay = (strcmp(g_selfTestQuitMode, "playdirty") == 0);
+    c8 why[256];
+
+    if (strcmp(g_selfTestQuitMode, "failsave") == 0)
+    {
+        if (frame == FRAME_SAVE)
+        {
+            createBlankScene(128);
+            addSceneEntity("Box", "Box", SCENE_COLLIDER_NONE);
+        }
+        if (frame == FRAME_SAVE + 3)
+        {
+            selfTestDirtyLog("failsave: a new scene with one entity", true);
+            b8 saved = editorSaveCurrentScene(why, sizeof(why));
+            INFO("selftest: failsave: Save with no file name: saved=%d, reason: %s", (int)saved, why);
+            selfTestCheck(!saved && changesHasUnsavedChanges(), "failsave: no file name: not saved, still unsaved");
+
+            snprintf(scenePathBuffer, sizeof(scenePathBuffer), "%s/no_such_folder/x.drsc", hubProjectDir);
+            saved = editorSaveCurrentScene(why, sizeof(why));
+            INFO("selftest: failsave: Save to an impossible path: saved=%d, reason: %s", (int)saved, why);
+            selfTestCheck(!saved && changesHasUnsavedChanges(), "failsave: impossible path: not saved, still unsaved");
+
+            // Quit now: the dialog must open.
+            editorRequestQuit();
+        }
+        if (frame == FRAME_SAVE + 6)
+        {
+            b8 open = ImGui::IsPopupOpen("Save before exiting?");
+            selfTestCheck(open && editor->state != EXIT, "failsave: quitting with unsaved changes opens the dialog");
+            g_selfTestWindowShotName = "selftest_quit_failsave_modal.bmp";
+        }
+        if (frame == FRAME_SAVE + 9)
+        {
+            INFO("selftest: quit mode failsave done");
+            selfTestSaveLog(outDir);
+            exit(0);
+        }
+        return;
+    }
+
+    if (frame == FRAME_SAVE)
+    {
+        selfTestUseTempScenePath();
+        selfTestCheck(editorSaveCurrentScene(why, sizeof(why)), "quit: the scene saved (clean start)");
+    }
+    if (editBeforePlay && frame == FRAME_SAVE + 2)
+        positions[playerEntity].x += 1.0f;               // unsaved before Play
+    if (playing && frame == FRAME_PLAY) doBuildAndRun();
+    if (playing && !editBeforePlay && frame == FRAME_EDIT)
+    {
+        // An edit made while the game runs is thrown away on Stop: it must not count.
+        positions[playerEntity].x += 5.0f;
+        selfTestCheck(g_gameRunning, "quit: the game is running");
+    }
+    if (!playing && wantsDialog && frame == FRAME_EDIT)
+        positions[playerEntity].x += 1.0f;
+
+    if (frame == FRAME_ASK)
+    {
+        INFO("selftest: quit mode %s: asking to quit now (game running=%d, unsaved answer=%d)",
+             g_selfTestQuitMode, (int)g_gameRunning, (int)changesHasUnsavedChanges());
+        selfTestSaveLog(outDir);   // the exit path saves it again with everything after this
+        editorRequestQuit();
+    }
+    // A clean quit never gets here: the process has already exited.
+    if (frame == FRAME_CHECK)
+    {
+        b8 dialog = ImGui::IsPopupOpen("Save before exiting?");
+        INFO("selftest: quit mode %s: dialog open=%d, game running=%d, exit requested=%d",
+             g_selfTestQuitMode, (int)dialog, (int)g_gameRunning, (int)(editor->state == EXIT));
+        selfTestCheck(wantsDialog && dialog && editor->state != EXIT && !g_gameRunning,
+                      "quit: with unsaved changes the dialog opens (and a running game was stopped first)");
+        g_selfTestWindowShotName = "selftest_quit_modal.bmp";
+    }
+    if (frame == FRAME_SHOT && wantsDialog)
+    {
+        // "Exit without Saving": what that button does.
+        INFO("selftest: quit mode %s: discarding and exiting, like the Exit without Saving button", g_selfTestQuitMode);
+        editor->state = EXIT;
+    }
+    if (frame == FRAME_GIVE_UP)
+    {
+        ERROR("selftest: quit mode %s: the editor did not exit", g_selfTestQuitMode);
+        selfTestSaveLog(outDir);
+        exit(1);
+    }
+}
+
+//---------------------------------------------------------------------------------------------------------------------
+
+// Called from destroy() so a run that ends by quitting still leaves its whole log.
+void editorSelfTestFinish(void)
+{
+    if (!g_selfTestActive) return;
+    selfTestRemoveTempScene();
+    selfTestSaveLog(g_selfTestOutDir);
+}
+
 // Called once per frame. Does nothing unless the self-test is switched on.
 static void editorSelfTestTick(void)
 {
@@ -10200,6 +11422,10 @@ static void editorSelfTestTick(void)
     {
         checked = true;
         active  = (getenv("DRUID_EDITOR_SELFTEST") != NULL);
+        g_selfTestActive = active;
+        const c8 *quitMode = getenv("DRUID_EDITOR_SELFTEST_QUIT");
+        if (quitMode && quitMode[0] != '\0') g_selfTestQuitMode = quitMode;
+        if (getenv("DRUID_EDITOR_SELFTEST_WIDTH")) g_selfTestSizeTag = "narrow_";
         g_selfTestGpu = (getenv("DRUID_EDITOR_SELFTEST_GPU") != NULL);
         outDir  = getenv("DRUID_EDITOR_SELFTEST_OUT");
         if (!outDir) outDir = ".";
@@ -10258,7 +11484,12 @@ static void editorSelfTestTick(void)
     // every check that needs the Player scene.
     const u32 FRAME_SAME_CAMERA    = dataFrames.undoStart + SELFTEST_DATA_FRAMES;  // selfTestSameCameraBlock
     const u32 FRAME_RESIZE         = FRAME_SAME_CAMERA + SAMECAM_BLOCK_FRAMES;  // optional (selfTestResizeBlock)
-    const u32 FRAME_EXIT           = FRAME_RESIZE + (g_selfTestResize ? SELFTEST_RESIZE_BLOCK_FRAMES : 0);
+    // The camera marker, Inspector layout, material and unsaved-changes blocks run last.
+    const u32 FRAME_MARKER_BLOCK   = FRAME_RESIZE + (g_selfTestResize ? SELFTEST_RESIZE_BLOCK_FRAMES : 0);
+    const u32 FRAME_INSPECT_BLOCK  = FRAME_MARKER_BLOCK + MARKER_BLOCK_FRAMES;
+    const u32 FRAME_MATERIAL_BLOCK = FRAME_INSPECT_BLOCK + INSPECT_BLOCK_FRAMES;
+    const u32 FRAME_UNSAVED_BLOCK  = FRAME_MATERIAL_BLOCK + MAT_BLOCK_FRAMES;
+    const u32 FRAME_EXIT           = FRAME_UNSAVED_BLOCK + UNSAVED_BLOCK_FRAMES;
 
     if (frame == FRAME_BUILD_SCENE)
     {
@@ -10301,6 +11532,15 @@ static void editorSelfTestTick(void)
         selfTestLogGpuLabels();
         selfTestLogRenderTargets();
     }
+    // A project that was just opened with its saved scene has nothing to save.
+    if (frame == FRAME_BUILD_SCENE - 10)
+        selfTestDirtyLog("project open with its saved scene", false);
+    if (g_selfTestQuitMode && frame > FRAME_BUILD_SCENE)
+    {
+        selfTestQuitBlock(frame, playerEntity, outDir);
+        return;
+    }
+
     // The Inspector shares a tab strip with other panels. Bring it forward for the pictures.
     if (frame == FRAME_BUILD_SCENE + 1) ImGui::SetWindowFocus("Inspector");
 
@@ -10457,6 +11697,10 @@ static void editorSelfTestTick(void)
     selfTestEntityData(frame, playerEntity, &dataFrames, outDir);
     selfTestSameCameraBlock(frame, FRAME_SAME_CAMERA, outDir);
     selfTestResizeBlock(frame, FRAME_RESIZE, outDir);
+    selfTestCameraMarkerBlock(frame, FRAME_MARKER_BLOCK, outDir);
+    selfTestInspectorBlock(frame, FRAME_INSPECT_BLOCK);
+    selfTestMaterialBlock(frame, FRAME_MATERIAL_BLOCK, outDir);
+    selfTestUnsavedBlock(frame, FRAME_UNSAVED_BLOCK);
     if (frame == FRAME_EXIT)
     {
         selfTestSaveLog(outDir);
@@ -10696,6 +11940,20 @@ void drawDockspaceAndPanels()
             ImGui::TextDisabled("  game is running");
         }
 
+        // The open scene, with a mark when it has changes that are not saved. Called every
+        // frame in edit mode, which also keeps the answer from before Play fresh.
+        {
+            c8 sceneName[128];
+            editorSceneDisplayName(sceneName, sizeof(sceneName));
+            ImGui::Separator();
+            if (changesHasUnsavedChanges())
+                ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.30f, 1.0f), "  %s *", sceneName);
+            else
+                ImGui::TextDisabled("  %s", sceneName);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip(changesHasUnsavedChanges() ? "Unsaved changes (Ctrl+S saves)" : "No unsaved changes");
+        }
+
         ImGui::EndMenuBar();
     }
 
@@ -10758,57 +12016,53 @@ void drawDockspaceAndPanels()
     editorSelfTestTick();
 
     // --- Scene menu modals ---
+    // The file name is typed into its own buffer, not scenePathBuffer: that one holds the
+    // open scene's path (Ctrl+S and the quit dialog save to it), and must only change
+    // when a save has worked.
+    static c8 saveAsName[128] = "";
+    static c8 saveAsError[256] = "";
     if (showSaveModal)
     {
         ImGui::OpenPopup("Save Scene As");
         showSaveModal = false;
-        // Pre-fill with a default name if empty
+        saveAsError[0] = '\0';
         if (scenePathBuffer[0] == '\0')
-            strncpy(scenePathBuffer, "scene", sizeof(scenePathBuffer) - 1);
+            snprintf(saveAsName, sizeof(saveAsName), "scene");
+        else
+            editorSceneDisplayName(saveAsName, sizeof(saveAsName));
     }
     if (ImGui::BeginPopupModal("Save Scene As", NULL, ImGuiWindowFlags_AlwaysAutoResize))
     {
         ImGui::Text("Saves to: %s/scenes/", hubProjectDir);
-        ImGui::InputText("Filename", scenePathBuffer, sizeof(scenePathBuffer));
+        ImGui::InputText("Filename", saveAsName, sizeof(saveAsName));
+        if (saveAsError[0] != '\0')
+            ImGui::TextColored(ImVec4(0.95f, 0.40f, 0.40f, 1.0f), "%s", saveAsError);
         if (ImGui::Button("Save"))
         {
-            // Build full path: <project>/scenes/<name>.drsc
-            c8 fullPath[1024];
-            // Strip .drsc if user already typed it
-            c8 cleanName[512];
-            strncpy(cleanName, scenePathBuffer, sizeof(cleanName) - 1);
-            cleanName[sizeof(cleanName) - 1] = '\0';
+            // Strip .drsc if the user already typed it
+            c8 cleanName[128];
+            snprintf(cleanName, sizeof(cleanName), "%s", saveAsName);
             u32 nameLen = (u32)strlen(cleanName);
             if (nameLen > 5 && strcmp(cleanName + nameLen - 5, ".drsc") == 0)
                 cleanName[nameLen - 5] = '\0';
-            snprintf(fullPath, sizeof(fullPath), "%s/scenes/%s.drsc", hubProjectDir, cleanName);
 
-            // Build a SceneData from the live archetype and save it
-            SceneData sd = {0};
-            sd.archetypeCount = 1;
-            sd.archetypes = &sceneArchetype;
-            strncpy(sd.archetypeNames[0], "SceneEntity", MAX_SCENE_NAME - 1);
-            // Make sure the arena knows the live entity count
-            sceneArchetype.arena[0].count = entityCount;
-            sceneArchetype.cachedEntityCount = entityCount;
-            if (entityCount > 0 && sceneArchetype.activeChunkCount == 0)
-                sceneArchetype.activeChunkCount = 1;
-            // Sync material data
-            sd.materialCount = resources->materialUsed;
-            sd.materials     = resources->materialBuffer;
-            editorLendSceneTexRefs(&sd);
-
-            if (saveScene(fullPath, &sd))
+            // The name becomes a file inside <project>/scenes/: no folders, no drive letters.
+            b8 nameOk = (cleanName[0] != '\0') && !strpbrk(cleanName, "/\\:");
+            if (!nameOk)
             {
-                INFO("Scene saved to %s", fullPath);
+                snprintf(saveAsError, sizeof(saveAsError), "Use a plain file name: no folders, slashes or colons.");
             }
             else
             {
-                ERROR("Failed to save scene to %s", fullPath);
+                c8 fullPath[MAX_PATH_LENGTH];
+                snprintf(fullPath, sizeof(fullPath), "%s/scenes/%s.drsc", hubProjectDir, cleanName);
+                if (saveSceneForUser(fullPath, saveAsError, sizeof(saveAsError)))
+                {
+                    snprintf(scenePathBuffer, sizeof(scenePathBuffer), "%s", fullPath);
+                    saveAsError[0] = '\0';
+                    ImGui::CloseCurrentPopup();
+                }
             }
-
-
-            ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
         if (ImGui::Button("Cancel")) { ImGui::CloseCurrentPopup(); }

@@ -907,26 +907,8 @@ void update(f32 dt)
     if (canSave && ctrlSaveDown)
     {
         canSave = false; // prevent multiple saves on key hold
-        SceneData sd = {0};
-        sd.archetypeCount = 1;
-        sd.archetypes = &sceneArchetype;
-        sd.materialCount = resources->materialUsed;
-        sd.materials = resources->materialBuffer;
-        editorLendSceneTexRefs(&sd);
-        syncSceneArchetypeHashesFromIDs();
-
-        //copy the archetype name into the scene data
-        strncpy(sd.archetypeNames[0], "SceneEntity", MAX_SCENE_NAME - 1);
-        DEBUG("Saving to path: %s", scenePathBuffer);
-        if (saveScene(scenePathBuffer, &sd))
-        {
-            INFO("Scene saved successfully to %s", scenePathBuffer);
-        }
-        else
-        {
-            ERROR("Failed to save scene to %s", scenePathBuffer);
-        }
-
+        c8 why[256];
+        editorSaveCurrentScene(why, sizeof(why));   // logs its own error and marks the scene saved
     }
     else if (!canSave && !ctrlSaveDown)
     {
@@ -1034,21 +1016,74 @@ void update(f32 dt)
     }
 }
 
-static void saveCurrentScene()
+void editorRequestQuit(void)
 {
-    if (scenePathBuffer[0] == '\0') return;
-    SceneData sd = {0};
-    sd.archetypeCount = 1;
-    sd.archetypes     = &sceneArchetype;
-    sd.materialCount  = resources->materialUsed;
-    sd.materials      = resources->materialBuffer;
-    editorLendSceneTexRefs(&sd);
-    syncSceneArchetypeHashesFromIDs();
-    strncpy(sd.archetypeNames[0], "SceneEntity", MAX_SCENE_NAME - 1);
-    if (saveScene(scenePathBuffer, &sd))
-        INFO("Scene saved to %s", scenePathBuffer);
-    else
-        ERROR("Failed to save scene to %s", scenePathBuffer);
+    g_quitRequested = true;
+}
+
+// The window close button was pressed. The question "save first?" is only asked when
+// there is something to save; otherwise the editor just exits.
+// A running game is stopped first: Stop puts the scene back to what it was before Play,
+// so the check (and any save) sees the scene the user edited, not the play state.
+static const c8 *QUIT_POPUP_NAME = "Save before exiting?";
+static c8 g_quitSaveError[256] = "";   // why the last Save & Exit did not save; shown in the dialog
+
+static void handleQuitRequest(void)
+{
+    if (g_gameRunning)
+    {
+        INFO("Quit: stopping the game first, so the scene is checked as it was before Play");
+        doStopGame();
+    }
+    if (!changesHasUnsavedChanges())
+    {
+        editor->state = EXIT;
+        return;
+    }
+    g_quitSaveError[0] = '\0';
+    ImGui::OpenPopup(QUIT_POPUP_NAME);
+}
+
+static void drawQuitPopup(void)
+{
+    ImVec2 centre = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(centre, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal(QUIT_POPUP_NAME, NULL,
+                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove))
+        return;
+
+    c8 sceneName[128];
+    editorSceneDisplayName(sceneName, sizeof(sceneName));
+    ImGui::Text("The scene \"%s\" has unsaved changes.", sceneName);
+    ImGui::Text("Do you want to save it before exiting?");
+    if (g_quitSaveError[0] != '\0')
+    {
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.40f, 0.40f, 1.0f));
+        ImGui::TextWrapped("Not saved, so the editor stays open: %s", g_quitSaveError);
+        ImGui::PopStyleColor();
+    }
+    ImGui::Spacing();
+
+    if (ImGui::Button("Save & Exit", ImVec2(120, 0)))
+    {
+        // Exit only after a save that worked. A failed save leaves the dialog open with the reason.
+        if (editorSaveCurrentScene(g_quitSaveError, sizeof(g_quitSaveError)))
+        {
+            editor->state = EXIT;
+            ImGui::CloseCurrentPopup();
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Exit without Saving", ImVec2(160, 0)))
+    {
+        editor->state = EXIT;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(80, 0)))
+        ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
 }
 
 void render(f32 dt)
@@ -1060,40 +1095,13 @@ void render(f32 dt)
 
     drawDockspaceAndPanels();
 
-    // Quit confirmation modal — opened when the window close button is pressed
+    // Window close button (or the self-test): exit now, or ask first if there is something to save.
     if (g_quitRequested)
-        ImGui::OpenPopup("Save before exiting?");
-
-    ImVec2 centre = ImGui::GetMainViewport()->GetCenter();
-    ImGui::SetNextWindowPos(centre, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    if (ImGui::BeginPopupModal("Save before exiting?", NULL,
-                               ImGuiWindowFlags_AlwaysAutoResize |
-                               ImGuiWindowFlags_NoMove))
     {
-        ImGui::Text("You have unsaved changes.");
-        ImGui::Text("Do you want to save the scene before exiting?");
-        ImGui::Spacing();
-
-        if (ImGui::Button("Save & Exit", ImVec2(120, 0)))
-        {
-            saveCurrentScene();
-            editor->state = EXIT;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Exit without Saving", ImVec2(160, 0)))
-        {
-            editor->state = EXIT;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(80, 0)))
-        {
-            g_quitRequested = false;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndPopup();
+        g_quitRequested = false;
+        handleQuitRequest();
     }
+    drawQuitPopup();
 
     ImGui::Render();
     profileGpuPassBegin(GPU_PASS_UI);
@@ -1108,6 +1116,7 @@ void render(f32 dt)
 
 void destroy()
 {
+    editorSelfTestFinish();   // self-test only: keeps the log of a run that ended by quitting
     changesShutdown();   // saves .druidmeta/editor.settings
 
     if (hubProjectDir[0] != '\0')

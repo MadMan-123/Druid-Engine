@@ -108,7 +108,7 @@ static b8 snapshotFitsScene(const UndoSnapshot *snap, const UndoScene *scene)
     return true;
 }
 
-static b8 sceneDiffersFrom(const UndoSnapshot *snap, const UndoScene *scene)
+b8 undoSceneDiffers(const UndoSnapshot *snap, const UndoScene *scene)
 {
     if (!snapshotFitsScene(snap, scene)) return true;
     if (snap->entityCount != scene->entityCount) return true;
@@ -429,7 +429,7 @@ b8 undoRecordIfChanged(UndoHistory *h, const UndoScene *scene)
         return false;
     }
 
-    if (!sceneDiffersFrom(&h->current, scene))
+    if (!undoSceneDiffers(&h->current, scene))
     {
         // No change. Remember the selection, so an undo of the next change puts
         // back the selection from just before it.

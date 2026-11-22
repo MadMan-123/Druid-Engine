@@ -158,16 +158,89 @@ b8 changesRedo(void)
     return true;
 }
 
+//---------------------------------------------------------------------------------------------------------------------
+// Unsaved changes
+
+// The scene as last saved or loaded: entity snapshot plus the material list.
+static UndoSnapshot g_savedScene;
+static Material    *g_savedMaterials     = NULL;
+static u32          g_savedMaterialCount = 0;
+static b8           g_savedValid         = false;   // false: nothing remembered, so ask to be safe
+static b8           g_dirtyBeforePlay    = false;   // last answer while the game was not running
+
+static void freeSavedState(void)
+{
+    undoSnapshotFree(&g_savedScene);
+    free(g_savedMaterials);
+    g_savedMaterials     = NULL;
+    g_savedMaterialCount = 0;
+    g_savedValid         = false;
+}
+
+void changesMarkSaved(void)
+{
+    freeSavedState();
+    UndoScene scene = changesLiveScene();
+    if (!scene.layout) return;   // no scene: nothing can be unsaved
+
+    if (!undoSnapshotTake(&g_savedScene, &scene)) return;   // ERROR logged; stays "unknown", so quit asks
+
+    u32 count = resources ? resources->materialUsed : 0;
+    if (count > 0)
+    {
+        g_savedMaterials = (Material *)malloc(sizeof(Material) * count);
+        if (!g_savedMaterials)
+        {
+            ERROR("changes: out of memory remembering %u materials; unsaved changes cannot be told apart, so the editor will always ask before quitting", count);
+            undoSnapshotFree(&g_savedScene);
+            return;
+        }
+        memcpy(g_savedMaterials, resources->materialBuffer, sizeof(Material) * count);
+    }
+    g_savedMaterialCount = count;
+    g_savedValid         = true;
+    g_dirtyBeforePlay    = false;
+}
+
+static b8 materialsDifferFromSaved(void)
+{
+    u32 count = resources ? resources->materialUsed : 0;
+    if (count != g_savedMaterialCount) return true;
+    if (count == 0) return false;
+    return memcmp(g_savedMaterials, resources->materialBuffer, sizeof(Material) * count) != 0;
+}
+
+b8 changesHasUnsavedChanges(void)
+{
+    if (g_gameRunning) return g_dirtyBeforePlay;
+
+    UndoScene scene = changesLiveScene();
+    if (!scene.layout)
+    {
+        g_dirtyBeforePlay = false;
+        return false;
+    }
+    if (!g_savedValid)
+    {
+        g_dirtyBeforePlay = true;
+        return true;
+    }
+    g_dirtyBeforePlay = undoSceneDiffers(&g_savedScene, &scene) || materialsDifferFromSaved();
+    return g_dirtyBeforePlay;
+}
+
 void changesSceneReplaced(void)
 {
     UndoScene scene = changesLiveScene();
     if (!scene.layout)
     {
         undoFree(&g_undo);   // no scene: nothing to undo
+        freeSavedState();
         return;
     }
     syncSceneArchetypeHashesFromIDs();
     undoReset(&g_undo, &scene);
+    changesMarkSaved();      // a new or loaded scene starts out matching its file (or empty)
 }
 
 //---------------------------------------------------------------------------------------------------------------------
@@ -323,6 +396,7 @@ void changesShutdown(void)
 {
     saveSettingsIfChanged(true);
     undoFree(&g_undo);
+    freeSavedState();
 }
 
 void changesFrameEnd(void)
