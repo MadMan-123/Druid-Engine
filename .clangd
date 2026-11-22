@@ -4,8 +4,6 @@
 # so point clangd at the real one.
 CompileFlags:
   CompilationDatabase: build/game-ready
-  # GCC keeps omp.h (OpenMP, used by the renderer) with its own private headers,
-  # where clang does not look. -idirafter searches this folder LAST, so clang
-  # still uses its own versions of every other header in there.
-  # The path names the GCC version: update it after a compiler upgrade.
-  Add: [-idirafter, C:/msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0/include]
+# Known gap: clangd cannot find omp.h (OpenMP, used by renderer.c). GCC keeps it
+# with its private headers. Adding that folder to clangd's search path was tried
+# and breaks float.h, so the one unresolved include is left alone.
