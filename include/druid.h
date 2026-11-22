@@ -364,6 +364,11 @@ extern "C"
     DAPI f32 radians(f32 degrees);
 
     DAPI f32 lerp(f32 a, f32 b, f32 t);
+    // Straight-line blend between two vectors: t = 0 gives a, t = 1 gives b,
+    // 0.5 is half way. t is not clamped, so values outside 0..1 go past the ends.
+    DAPI Vec2 v2Lerp(Vec2 a, Vec2 b, f32 t);
+    DAPI Vec3 v3Lerp(Vec3 a, Vec3 b, f32 t);
+    DAPI Vec4 v4Lerp(Vec4 a, Vec4 b, f32 t);    // for colours; use quatSlerp for rotations
     // constants
     #define PI 3.14159265358979323846f
     #define PI_HALFRES 3.14159265f

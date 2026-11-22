@@ -380,6 +380,23 @@ inline Mat4 mat4ScaleVal(Mat4 a, f32 scale)
 
 // These three were declared in druid.h but never written, so calling them
 // failed at link time. They work element by element.
+// Straight-line blends. a + (b - a) * t for each part.
+inline Vec2 v2Lerp(Vec2 a, Vec2 b, f32 t)
+{
+    return (Vec2){ a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t };
+}
+
+inline Vec3 v3Lerp(Vec3 a, Vec3 b, f32 t)
+{
+    return (Vec3){ a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t };
+}
+
+inline Vec4 v4Lerp(Vec4 a, Vec4 b, f32 t)
+{
+    return (Vec4){ a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t,
+                   a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t };
+}
+
 inline Mat4 mat4ScaleMatrix(Mat4 a, f32 scale)
 {
     return mat4ScaleVal(a, scale);

@@ -216,6 +216,11 @@ int main()
     assert(a != b && !(a != a));
     Vec3 scaled = a; scaled *= Vec3{2, 1, 2};
     assert((scaled == Vec3{2, 2, 6}));
+    // lerp: the two ends, and half way
+    assert((v3Lerp(a, b, 0.0f) == a) && (v3Lerp(a, b, 1.0f) == b));
+    assert((v3Lerp(Vec3{0, 0, 0}, Vec3{2, 4, 6}, 0.5f) == Vec3{1, 2, 3}));
+    assert((v2Lerp(Vec2{0, 0}, Vec2{2, 4}, 0.5f) == Vec2{1, 2}));
+    assert((v4Lerp(Vec4{0, 0, 0, 0}, Vec4{2, 4, 6, 8}, 0.5f) == Vec4{1, 2, 3, 4}));
     // matrix add, subtract and scale match the C functions
     Mat4 identity = mat4Identity();
     Mat4 twice = identity + identity;
