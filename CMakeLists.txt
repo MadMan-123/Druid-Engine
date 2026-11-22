@@ -8,6 +8,12 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
+# Write compile_commands.json into the build folder, for code editors (clangd,
+# VS Code). It must be set BEFORE the targets are made: it used to sit below
+# add_library(druid), so the engine's own files were missing from the list and
+# editors could not find its headers.
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
 # Note: LTO disabled — mingw GCC crashes (silent ICE) when compiling shared library with -flto
 # The game plugin uses LTO fine since it's a separate TU; engine DLL triggers GCC bug
 
@@ -68,8 +74,6 @@ target_link_libraries(druid PUBLIC
 )
 
 
-# Optional: Enable compile_commands.json generation
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # Every DLL libdruid.dll needs at load time goes next to it in bin/.
 # Without the compiler's own runtime DLLs here, a game only starts when the

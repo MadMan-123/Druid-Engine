@@ -1,0 +1,11 @@
+# clangd (the code-completion engine used by vim, and by VS Code's clangd extension)
+# reads the list of compile commands that CMake writes into the build folder.
+# The copy in the repo root is from an old in-source build and is out of date,
+# so point clangd at the real one.
+CompileFlags:
+  CompilationDatabase: build/game-ready
+  # GCC keeps omp.h (OpenMP, used by the renderer) with its own private headers,
+  # where clang does not look. -idirafter searches this folder LAST, so clang
+  # still uses its own versions of every other header in there.
+  # The path names the GCC version: update it after a compiler upgrade.
+  Add: [-idirafter, C:/msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0/include]
