@@ -1642,6 +1642,10 @@ typedef struct
     b8            debugView;      // show renderer->debugView; false draws the lit picture
 } SceneView;
 
+// Self-test only: draws the Viewport without its editor overlays, so it can be
+// compared pixel for pixel with the Game panel from the same camera.
+static b8 g_selfTestHideOverlays = false;
+
 // The skybox, behind everything already drawn (depth test LEQUAL, no depth writes).
 static void drawSkybox()
 {
@@ -1660,10 +1664,9 @@ static void drawSkybox()
     profileGpuPassEnd();
 }
 
-// Every active scene entity that has a model. Camera entities have none; they get a
-// small marker when cameraMarkers is set (editor overlays only, so the Game view
-// never shows the camera it is looking through).
-static void drawSceneEntities(b8 cameraMarkers)
+// Every active scene entity that has a model. Camera entities have none; their marker
+// is an editor overlay (drawSceneCameraMarkers).
+static void drawSceneEntities()
 {
     PROFILE_SCOPE("Scene Render");
     Transform newTransform = {0};
@@ -1690,15 +1693,7 @@ static void drawSceneEntities(b8 cameraMarkers)
 
         u32 modelID = modelIDs[id];
         if (modelID == (u32)-1 || modelID >= resources->modelUsed)
-        {
-            if (cameraMarkers && sceneCameraFlags && sceneCameraFlags[id])
-            {
-                Transform marker = {positions[id], rotations[id], {0.2f, 0.2f, 0.35f}};
-                drawSceneCameraMarker(marker);
-                lastBoundShader = 0;   // the marker bound its own shader
-            }
             continue;
-        }
 
         Model *model = &resources->modelBuffer[modelID];
 
@@ -1758,6 +1753,60 @@ static void drawGameRenderCallbacks(f32 dt)
         rendererDrawRenderables(renderer);
     g_gameDLL.plugin.render(dt);
     setGameInputBlocked(false);
+}
+
+// Editor overlay: the scene camera entity as a flat yellow box (the camera body, longest
+// along its view axis) and a small view pyramid in gizmo lines showing where it looks and
+// which way is up. Drawn after lighting, into the view's target with its depth, so the
+// box is hidden behind scene geometry like a real object.
+// WHY not with the scene geometry: in the deferred path the box went into the G-buffer
+// with a flat-colour shader that writes only the first target (position); the lighting
+// pass then shaded it from whatever normal and albedo were left there, which showed as
+// a pale, shapeless quad.
+static void drawSceneCameraMarkers()
+{
+    if (!sceneCameraFlags) return;
+
+    const Vec3 BODY_HALF_SIZE = {0.2f, 0.2f, 0.35f};
+    const f32  VIEW_LENGTH    = 1.0f;   // pyramid depth along the view direction
+    const f32  VIEW_HALF_W    = 0.45f;
+    const f32  VIEW_HALF_H    = 0.3f;
+    const f32  UP_MARK_HEIGHT = 0.2f;   // the little triangle above the top edge
+    GizmoColor colour = makeGizmoColor(1.0f, 0.85f, 0.2f, 1.0f);
+
+    for (u32 id = 0; id < entityCount; id++)
+    {
+        if (!isActive[id] || !sceneCameraFlags[id]) continue;
+
+        Vec3 pos = positions[id];
+        Vec4 rot = rotations[id];
+        Transform body = {pos, rot, BODY_HALF_SIZE};
+        drawSceneCameraMarker(body);
+
+        Vec3 forward = quatTransform(rot, v3Forward);
+        Vec3 right   = v3Scale(quatTransform(rot, v3Right), VIEW_HALF_W);
+        Vec3 up      = v3Scale(quatTransform(rot, v3Up), VIEW_HALF_H);
+        Vec3 centre  = v3Add(pos, v3Scale(forward, VIEW_LENGTH));
+        Vec3 topLeft     = v3Add(v3Sub(centre, right), up);
+        Vec3 topRight    = v3Add(v3Add(centre, right), up);
+        Vec3 bottomRight = v3Sub(v3Add(centre, right), up);
+        Vec3 bottomLeft  = v3Sub(v3Sub(centre, right), up);
+
+        gizmoDrawLine(pos, topLeft, colour);
+        gizmoDrawLine(pos, topRight, colour);
+        gizmoDrawLine(pos, bottomRight, colour);
+        gizmoDrawLine(pos, bottomLeft, colour);
+        gizmoDrawLine(topLeft, topRight, colour);
+        gizmoDrawLine(topRight, bottomRight, colour);
+        gizmoDrawLine(bottomRight, bottomLeft, colour);
+        gizmoDrawLine(bottomLeft, topLeft, colour);
+
+        Vec3 upTip = v3Add(v3Add(centre, up), v3Scale(quatTransform(rot, v3Up), UP_MARK_HEIGHT));
+        Vec3 upLeft  = v3Add(v3Sub(centre, v3Scale(right, 0.5f)), up);
+        Vec3 upRight = v3Add(v3Add(centre, v3Scale(right, 0.5f)), up);
+        gizmoDrawLine(upLeft, upTip, colour);
+        gizmoDrawLine(upTip, upRight, colour);
+    }
 }
 
 // Edit mode: an outline for every scene entity with a configured collider.
@@ -1961,7 +2010,8 @@ static void drawSceneView(const SceneView *view, f32 dt)
             renderer->debugView = DEBUG_VIEW_LIT;
     }
 
-    if (view->editorOverlays)
+    b8 overlays = view->editorOverlays && !g_selfTestHideOverlays;
+    if (overlays)
         gizmoBeginFrame();
 
     bindFramebuffer(view->target);
@@ -1976,7 +2026,7 @@ static void drawSceneView(const SceneView *view, f32 dt)
     else
         drawSkybox();
 
-    drawSceneEntities(view->editorOverlays);
+    drawSceneEntities();
     if (gameRunning)
         drawGameRenderCallbacks(dt);
 
@@ -1993,8 +2043,11 @@ static void drawSceneView(const SceneView *view, f32 dt)
         drawSkybox();
     }
 
-    if (view->editorOverlays)
+    if (overlays)
+    {
+        drawSceneCameraMarkers();
         drawEditorOverlays(view->camera);
+    }
 
     unbindFramebuffer();
     glDisable(GL_DEPTH_TEST);
@@ -8637,29 +8690,37 @@ static void selfTestWriteBmp(const c8 *outDir, const c8 *fileName, const u8 *pix
     INFO("selftest: saved %ux%u picture to %s", w, h, path);
 }
 
-// Saves one framebuffer's colour as a .bmp file. 'what' names it in errors.
-static void selfTestSaveFramebuffer(const Framebuffer *fb, const c8 *what, const c8 *outDir, const c8 *fileName)
+// Reads one framebuffer's colour as tightly packed BGR, bottom row first. The caller
+// frees the result. NULL (with an ERROR naming 'what') when it cannot.
+static u8 *selfTestReadFramebuffer(const Framebuffer *fb, const c8 *what)
 {
     u32 w = fb->width;
     u32 h = fb->height;
     if (fb->fbo == 0 || w == 0 || h == 0)
     {
         ERROR("selftest: %s framebuffer is not ready", what);
-        return;
+        return NULL;
     }
 
     u8 *pixels = (u8 *)malloc((size_t)w * h * 3);
     if (!pixels)
     {
         ERROR("selftest: out of memory for the %s picture", what);
-        return;
+        return NULL;
     }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fb->fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_BGR, GL_UNSIGNED_BYTE, pixels);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    return pixels;
+}
 
-    selfTestWriteBmp(outDir, fileName, pixels, w, h);
+// Saves one framebuffer's colour as a .bmp file. 'what' names it in errors.
+static void selfTestSaveFramebuffer(const Framebuffer *fb, const c8 *what, const c8 *outDir, const c8 *fileName)
+{
+    u8 *pixels = selfTestReadFramebuffer(fb, what);
+    if (!pixels) return;
+    selfTestWriteBmp(outDir, fileName, pixels, fb->width, fb->height);
     free(pixels);
 }
 
@@ -9112,6 +9173,427 @@ static void selfTestResizeBlock(u32 frame, u32 blockStart, const c8 *outDir)
     }
 }
 
+// Same-camera check. The Viewport and the Game panel draw the same scene through the
+// same code (drawSceneView), so with the editor camera put exactly on the game's camera
+// (position, orientation, field of view, near/far; the panels share one dock node, so
+// the size and aspect match too) the two pictures must be the same, pixel for pixel.
+// The Viewport's overlays are switched off for the comparison (g_selfTestHideOverlays).
+// The scene uses the monkey model: an asymmetric shape, turned on all three axes and
+// scaled differently per axis, once as a plain scene entity and once as a Player
+// archetype entity (drawn by rendererDrawRenderables in play mode). A box looks the same
+// under most wrong rotations, which is how a wrong rotation went unseen before.
+// Runs once in edit mode and once in play mode, each followed by a picture pair from a
+// different editor camera (overlays on), which is what a person sees.
+static const c8 *const SAMECAM_MODEL          = "monkey3.obj";
+static const u32 SAMECAM_SETTLE_FRAMES        = 4;    // camera copied this many frames before the pictures
+static const u32 SAMECAM_PLAY_WAIT_FRAMES     = 60;   // play started, scripts have run, physics has settled
+static const u32 SAMECAM_MAX_CHANNEL_DIFF     = 0;    // same inputs through the same draw code: exact
+static const f32 SAMECAM_TRANSFORM_TOLERANCE  = 1e-5f;
+
+static const u32 SAMECAM_STEP_EDIT_SHOT       = 1 + SAMECAM_SETTLE_FRAMES;
+static const u32 SAMECAM_STEP_EDIT_WIDE       = SAMECAM_STEP_EDIT_SHOT + 1;
+static const u32 SAMECAM_STEP_EDIT_WIDE_SHOT  = SAMECAM_STEP_EDIT_WIDE + 3;
+static const u32 SAMECAM_STEP_EDIT_WIDE_HIDE  = SAMECAM_STEP_EDIT_WIDE_SHOT + 1;   // same camera, overlays off
+static const u32 SAMECAM_STEP_EDIT_WIDE_KEEP  = SAMECAM_STEP_EDIT_WIDE_HIDE + 2;   // kept for edit-vs-play
+static const u32 SAMECAM_STEP_PLAY            = SAMECAM_STEP_EDIT_WIDE_KEEP + 1;
+static const u32 SAMECAM_STEP_PLAY_SHOT       = SAMECAM_STEP_PLAY + SAMECAM_PLAY_WAIT_FRAMES;
+static const u32 SAMECAM_STEP_PLAY_WIDE       = SAMECAM_STEP_PLAY_SHOT + 1;
+static const u32 SAMECAM_STEP_PLAY_WIDE_SHOT  = SAMECAM_STEP_PLAY_WIDE + 3;
+static const u32 SAMECAM_STEP_PLAY_WIDE_HIDE  = SAMECAM_STEP_PLAY_WIDE_SHOT + 1;
+static const u32 SAMECAM_STEP_PLAY_WIDE_CMP   = SAMECAM_STEP_PLAY_WIDE_HIDE + 2;
+static const u32 SAMECAM_STEP_STOP            = SAMECAM_STEP_PLAY_WIDE_CMP + 1;
+static const u32 SAMECAM_STEP_AFTER_STOP      = SAMECAM_STEP_STOP + 2;
+static const u32 SAMECAM_BLOCK_FRAMES         = SAMECAM_STEP_AFTER_STOP + 2;
+
+// What the check placed, so play mode and stop can be checked against it.
+typedef struct
+{
+    u32  entity;     // scene index, NO_ENTITY when it could not be added
+    Vec4 rotation;
+    Vec3 scale;
+} SameCamPlaced;
+
+static SameCamPlaced g_sameCamPlain = {NO_ENTITY, {0, 0, 0, 1}, {1, 1, 1}};
+static SameCamPlaced g_sameCamArch  = {NO_ENTITY, {0, 0, 0, 1}, {1, 1, 1}};
+
+// Yaw about Y, then pitch about X, then roll about Z, in degrees.
+static Vec4 selfTestYawPitchRoll(f32 yawDeg, f32 pitchDeg, f32 rollDeg)
+{
+    Vec4 yawQuat   = quatFromAxisAngle(v3Up, radians(yawDeg));
+    Vec4 pitchQuat = quatFromAxisAngle(v3Right, radians(pitchDeg));
+    Vec4 rollQuat  = quatFromAxisAngle({0.0f, 0.0f, 1.0f}, radians(rollDeg));
+    return quatNormalize(quatMul(quatMul(yawQuat, pitchQuat), rollQuat));
+}
+
+static SameCamPlaced selfTestAddMonkey(const c8 *name, Vec3 pos, Vec4 rotation, Vec3 scale)
+{
+    SameCamPlaced placed = {NO_ENTITY, rotation, scale};
+    u32 id = addSceneEntity(name, SAMECAM_MODEL, SCENE_COLLIDER_BOX);
+    if (id == NO_ENTITY) return placed;
+    if (modelIDs[id] == (u32)-1)
+        ERROR("selftest: same-camera: no model '%s' in Editor/res, the check cannot see rotations", SAMECAM_MODEL);
+    positions[id] = pos;
+    rotations[id] = rotation;
+    scales[id]    = scale;
+    placed.entity = id;
+    return placed;
+}
+
+// A fresh scene: floor, the two monkeys, a light and a scene camera. In memory only.
+static void selfTestBuildSameCamScene(void)
+{
+    entityCount = 0;
+    sceneArchetype.arena[0].count = 0;
+    addSceneFloor();
+
+    g_sameCamPlain = selfTestAddMonkey("Monkey", {-2.0f, 1.2f, 0.0f},
+                                       selfTestYawPitchRoll(35.0f, 25.0f, -40.0f), {1.3f, 0.7f, 1.0f});
+    g_sameCamArch  = selfTestAddMonkey("Player monkey", {2.0f, 1.2f, -1.0f},
+                                       selfTestYawPitchRoll(-50.0f, -20.0f, 30.0f), {0.8f, 1.2f, 0.9f});
+    if (g_sameCamArch.entity != NO_ENTITY)
+    {
+        // Static, so it stays where it was put and play mode can be checked against it.
+        // The Player script's camera then sits still behind it.
+        for (u32 a = 0; a < g_archRegistry.count; a++)
+        {
+            if (strcmp(g_archRegistry.entries[a].name, "Player") == 0)
+                archetypeIDs[g_sameCamArch.entity] = a;
+        }
+        if (archetypeIDs[g_sameCamArch.entity] == (u32)-1)
+            ERROR("selftest: same-camera: the project has no Player archetype, the archetype draw path is not checked");
+        syncSceneArchetypeHashesFromIDs();
+    }
+
+    addSceneLight();
+    u32 light = entityCount - 1;
+    positions[light] = {1.0f, 4.0f, 3.0f};
+    if (lightRanges)      lightRanges[light]      = 15.0f;
+    if (lightIntensities) lightIntensities[light] = 3.0f;
+
+    u32 cam = addSceneEntity("Camera", NULL, SCENE_COLLIDER_NONE);
+    if (cam != NO_ENTITY && sceneCameraFlags)
+    {
+        positions[cam] = {0.5f, 3.0f, 8.0f};
+        rotations[cam] = selfTestYawPitchRoll(8.0f, -15.0f, 0.0f);
+        setSceneCameraEntity(cam);
+    }
+    else
+    {
+        ERROR("selftest: same-camera: could not add a scene camera");
+    }
+
+    currentInspectorState = EMPTY_VIEW;   // no transform handles on a selected entity
+    manipulateTransform   = false;
+    INFO("selftest: same-camera scene built, %u entities", entityCount);
+}
+
+// Puts the editor camera exactly on the camera the Game panel draws with.
+// Returns false (with an ERROR) when there is none.
+static b8 selfTestEditorCameraOnGameCamera(void)
+{
+    if (g_gameRunning)
+    {
+        Camera *gameCam = renderer ? rendererGetCamera(renderer, renderer->activeCamera) : NULL;
+        if (!gameCam)
+        {
+            ERROR("selftest: same-camera: the game has no active camera");
+            return false;
+        }
+        sceneCam.pos         = gameCam->pos;
+        sceneCam.orientation = gameCam->orientation;
+        g_editorFov  = gameCam->fovDeg;
+        g_editorNear = gameCam->nearClip;
+        g_editorFar  = gameCam->farClip;
+        return true;
+    }
+    // Edit mode: the Game panel uses the scene camera entity with the editor's lens.
+    i32 camEntity = findSceneCameraEntity();
+    if (camEntity < 0)
+    {
+        ERROR("selftest: same-camera: the scene has no camera entity");
+        return false;
+    }
+    sceneCam.pos         = positions[camEntity];
+    sceneCam.orientation = rotations[camEntity];
+    return true;
+}
+
+// The camera the Game panel drew with this frame, for the log.
+static const Camera *selfTestGameCameraNow(Camera *scratch)
+{
+    if (g_gameRunning)
+        return renderer ? rendererGetCamera(renderer, renderer->activeCamera) : NULL;
+    i32 camEntity = findSceneCameraEntity();
+    if (camEntity < 0) return NULL;
+    *scratch = sceneCam;
+    scratch->pos         = positions[camEntity];
+    scratch->orientation = rotations[camEntity];
+    return scratch;
+}
+
+// Pixels (BGR, 3 bytes each) whose largest channel difference is over
+// SAMECAM_MAX_CHANNEL_DIFF. The largest difference seen goes to *maxDiff.
+static u32 selfTestCountDifferingPixels(const u8 *a, const u8 *b, u32 pixelCount, u32 *maxDiff)
+{
+    u32 differing = 0;
+    *maxDiff = 0;
+    for (u32 p = 0; p < pixelCount; p++)
+    {
+        u32 pixelMax = 0;
+        for (u32 c = 0; c < 3; c++)
+        {
+            i32 d = (i32)a[p * 3 + c] - (i32)b[p * 3 + c];
+            u32 absDiff = (u32)(d < 0 ? -d : d);
+            if (absDiff > pixelMax) pixelMax = absDiff;
+        }
+        if (pixelMax > SAMECAM_MAX_CHANNEL_DIFF) differing++;
+        if (pixelMax > *maxDiff) *maxDiff = pixelMax;
+    }
+    return differing;
+}
+
+// Edit-vs-play: the Viewport from one fixed editor camera, overlays off, in edit mode
+// and again in play mode. Nothing in the scene moves (the Player monkey is static), so
+// the pictures must match. In play mode the Player monkey is drawn by the renderables
+// path from the transform store, in edit mode from the scene arrays: this catches a
+// rotation or scale that is lost or changed on the way into the store.
+static u8 *g_sameCamEditReference = NULL;   // Viewport pixels in edit mode
+static u32 g_sameCamEditRefW = 0;
+static u32 g_sameCamEditRefH = 0;
+
+static void selfTestKeepEditReference(void)
+{
+    free(g_sameCamEditReference);
+    g_sameCamEditReference = selfTestReadFramebuffer(&finalDisplayFB, "viewport");
+    g_sameCamEditRefW = finalDisplayFB.width;
+    g_sameCamEditRefH = finalDisplayFB.height;
+}
+
+static void selfTestCompareEditPlay(const c8 *outDir)
+{
+    selfTestSaveViewport(outDir, "selftest_samecam_editplay_play.bmp");
+    if (!g_sameCamEditReference)
+    {
+        ERROR("selftest: same-camera [edit vs play]: FAIL, no edit-mode picture was kept");
+        return;
+    }
+    selfTestWriteBmp(outDir, "selftest_samecam_editplay_edit.bmp", g_sameCamEditReference, g_sameCamEditRefW, g_sameCamEditRefH);
+    if (finalDisplayFB.width != g_sameCamEditRefW || finalDisplayFB.height != g_sameCamEditRefH)
+    {
+        ERROR("selftest: same-camera [edit vs play]: FAIL, the Viewport changed size: %ux%u then %ux%u",
+              g_sameCamEditRefW, g_sameCamEditRefH, finalDisplayFB.width, finalDisplayFB.height);
+        return;
+    }
+    u8 *play = selfTestReadFramebuffer(&finalDisplayFB, "viewport");
+    if (!play)
+    {
+        ERROR("selftest: same-camera [edit vs play]: FAIL, the play picture could not be read");
+        return;
+    }
+    u32 pixelCount = g_sameCamEditRefW * g_sameCamEditRefH;
+    u32 maxDiff    = 0;
+    u32 differing  = selfTestCountDifferingPixels(g_sameCamEditReference, play, pixelCount, &maxDiff);
+    free(play);
+    free(g_sameCamEditReference);
+    g_sameCamEditReference = NULL;
+
+    if (differing == 0)
+        INFO("selftest: same-camera [edit vs play]: PASS, the Viewport is identical in edit and play mode "
+             "(max channel difference %u)", maxDiff);
+    else
+        ERROR("selftest: same-camera [edit vs play]: FAIL, %u of %u pixels differ (max channel difference %u)",
+              differing, pixelCount, maxDiff);
+}
+
+// Both pictures of this frame: saved, then compared. Logs PASS as INFO, FAIL as ERROR.
+static void selfTestCompareViews(const c8 *tag, const c8 *outDir)
+{
+    Camera scratch;
+    const Camera *gameCam = selfTestGameCameraNow(&scratch);
+    if (!gameCam)
+    {
+        ERROR("selftest: same-camera [%s]: FAIL, no game camera to compare with", tag);
+        return;
+    }
+    // The comparison only means something if the two cameras really are the same.
+    b8 sameCamera = memcmp(&gameCam->pos, &sceneCam.pos, sizeof(Vec3)) == 0
+                 && memcmp(&gameCam->orientation, &sceneCam.orientation, sizeof(Vec4)) == 0
+                 && gameCam->fovDeg == sceneCam.fovDeg && gameCam->nearClip == sceneCam.nearClip
+                 && gameCam->farClip == sceneCam.farClip && gameCam->aspect == sceneCam.aspect;
+    if (!sameCamera)
+    {
+        ERROR("selftest: same-camera [%s]: FAIL, the cameras differ: editor pos (%.3f, %.3f, %.3f) fov %.2f aspect %.4f, "
+              "game pos (%.3f, %.3f, %.3f) fov %.2f aspect %.4f", tag,
+              sceneCam.pos.x, sceneCam.pos.y, sceneCam.pos.z, sceneCam.fovDeg, sceneCam.aspect,
+              gameCam->pos.x, gameCam->pos.y, gameCam->pos.z, gameCam->fovDeg, gameCam->aspect);
+        return;
+    }
+
+    c8 file[96];
+    snprintf(file, sizeof(file), "selftest_samecam_%s_viewport.bmp", tag);
+    selfTestSaveViewport(outDir, file);
+    snprintf(file, sizeof(file), "selftest_samecam_%s_game.bmp", tag);
+    selfTestSaveGameView(outDir, file);
+
+    const Framebuffer *viewportFB = &finalDisplayFB;
+    const Framebuffer *gameFB     = &viewportFBs[GAME_DISPLAY_FBO_INDEX];
+    if (viewportFB->width != gameFB->width || viewportFB->height != gameFB->height)
+    {
+        ERROR("selftest: same-camera [%s]: FAIL, the panels differ in size: Viewport %ux%u, Game %ux%u",
+              tag, viewportFB->width, viewportFB->height, gameFB->width, gameFB->height);
+        return;
+    }
+    u8 *a = selfTestReadFramebuffer(viewportFB, "viewport");
+    u8 *b = selfTestReadFramebuffer(gameFB, "Game panel");
+    if (!a || !b)
+    {
+        ERROR("selftest: same-camera [%s]: FAIL, a picture could not be read", tag);
+        free(a);
+        free(b);
+        return;
+    }
+
+    u32 pixelCount = viewportFB->width * viewportFB->height;
+    u32 maxDiff    = 0;
+    u32 differing  = selfTestCountDifferingPixels(a, b, pixelCount, &maxDiff);
+    free(a);
+    free(b);
+
+    if (differing == 0)
+        INFO("selftest: same-camera [%s]: PASS, Viewport and Game identical (%ux%u, max channel difference %u)",
+             tag, viewportFB->width, viewportFB->height, maxDiff);
+    else
+        ERROR("selftest: same-camera [%s]: FAIL, %u of %u pixels differ (max channel difference %u)",
+              tag, differing, pixelCount, maxDiff);
+}
+
+static b8 selfTestNear(f32 a, f32 b)
+{
+    return fabsf(a - b) <= SAMECAM_TRANSFORM_TOLERANCE;
+}
+
+// The scene arrays still hold what was placed. In play mode syncEcsToScene copies
+// archetype rows back from the transform store every frame, so for the Player
+// monkey this checks the store got the rotation and scale when play started.
+static void selfTestCheckPlaced(const SameCamPlaced *placed, const c8 *what, const c8 *when)
+{
+    if (placed->entity == NO_ENTITY || placed->entity >= entityCount)
+    {
+        ERROR("selftest: same-camera: %s is missing %s", what, when);
+        return;
+    }
+    Vec4 r = rotations[placed->entity];
+    Vec3 s = scales[placed->entity];
+    // q and -q are the same rotation.
+    f32 dot = r.x * placed->rotation.x + r.y * placed->rotation.y + r.z * placed->rotation.z + r.w * placed->rotation.w;
+    b8 rotationOk = selfTestNear(fabsf(dot), 1.0f);
+    b8 scaleOk    = selfTestNear(s.x, placed->scale.x) && selfTestNear(s.y, placed->scale.y) && selfTestNear(s.z, placed->scale.z);
+    if (rotationOk && scaleOk)
+        INFO("selftest: same-camera: %s keeps its rotation and scale %s", what, when);
+    else
+        ERROR("selftest: same-camera: %s %s has rotation (%.4f, %.4f, %.4f, %.4f) scale (%.4f, %.4f, %.4f), "
+              "placed with (%.4f, %.4f, %.4f, %.4f) scale (%.4f, %.4f, %.4f)", what, when,
+              r.x, r.y, r.z, r.w, s.x, s.y, s.z,
+              placed->rotation.x, placed->rotation.y, placed->rotation.z, placed->rotation.w,
+              placed->scale.x, placed->scale.y, placed->scale.z);
+}
+
+static void selfTestSameCameraBlock(u32 frame, u32 blockStart, const c8 *outDir)
+{
+    if (frame < blockStart) return;
+    u32 step = frame - blockStart;
+    if (step >= SAMECAM_BLOCK_FRAMES) return;
+
+    // Roughly where the user's screenshot was taken from: up, to the side, looking down.
+    const Vec3 WIDE_POS       = {6.0f, 7.0f, 12.0f};
+    const f32  WIDE_YAW_DEG   = 26.6f;
+    const f32  WIDE_PITCH_DEG = -27.6f;
+
+    // The lens is copied from the game camera in play mode; put the editor's back afterwards.
+    static f32 savedFov  = 0.0f;
+    static f32 savedNear = 0.0f;
+    static f32 savedFar  = 0.0f;
+
+    if (step == 0)
+    {
+        savedFov  = g_editorFov;
+        savedNear = g_editorNear;
+        savedFar  = g_editorFar;
+        selfTestBuildSameCamScene();
+        ImGui::SetWindowFocus("Game");   // drawn only while it is the front tab
+        g_selfTestHideOverlays = true;
+    }
+
+    // Edit mode, same camera.
+    if (step >= 1 && step <= SAMECAM_STEP_EDIT_SHOT && !g_gameRunning)
+        selfTestEditorCameraOnGameCamera();
+    if (step == SAMECAM_STEP_EDIT_SHOT)
+        selfTestCompareViews("edit", outDir);
+
+    // Edit mode, the editor camera somewhere else, overlays on.
+    if (step == SAMECAM_STEP_EDIT_WIDE)
+    {
+        g_selfTestHideOverlays = false;
+        selfTestAimEditorCamera(WIDE_POS, WIDE_YAW_DEG, WIDE_PITCH_DEG);
+    }
+    if (step == SAMECAM_STEP_EDIT_WIDE_SHOT)
+    {
+        selfTestSaveViewport(outDir, "selftest_samecam_edit_wide_viewport.bmp");
+        selfTestSaveGameView(outDir, "selftest_samecam_edit_wide_game.bmp");
+    }
+    if (step == SAMECAM_STEP_EDIT_WIDE_HIDE) g_selfTestHideOverlays = true;
+    if (step == SAMECAM_STEP_EDIT_WIDE_KEEP)
+    {
+        selfTestKeepEditReference();
+        g_selfTestHideOverlays = false;
+    }
+
+    // Play mode, same camera.
+    if (step == SAMECAM_STEP_PLAY) doBuildAndRun();
+    if (step == SAMECAM_STEP_PLAY_SHOT - SAMECAM_SETTLE_FRAMES)
+    {
+        if (!g_gameRunning) ERROR("selftest: same-camera: the game is not running");
+        ImGui::SetWindowFocus("Game");
+        g_selfTestHideOverlays = true;
+    }
+    if (step >= SAMECAM_STEP_PLAY_SHOT - SAMECAM_SETTLE_FRAMES && step <= SAMECAM_STEP_PLAY_SHOT && g_gameRunning)
+        selfTestEditorCameraOnGameCamera();
+    if (step == SAMECAM_STEP_PLAY_SHOT)
+    {
+        selfTestCompareViews("play", outDir);
+        selfTestCheckPlaced(&g_sameCamPlain, "the plain monkey", "in play mode");
+        selfTestCheckPlaced(&g_sameCamArch,  "the Player monkey", "in play mode");
+    }
+
+    // Play mode, the editor camera somewhere else, overlays on.
+    if (step == SAMECAM_STEP_PLAY_WIDE)
+    {
+        g_selfTestHideOverlays = false;
+        selfTestAimEditorCamera(WIDE_POS, WIDE_YAW_DEG, WIDE_PITCH_DEG);
+    }
+    if (step == SAMECAM_STEP_PLAY_WIDE_SHOT)
+    {
+        selfTestSaveViewport(outDir, "selftest_samecam_play_wide_viewport.bmp");
+        selfTestSaveGameView(outDir, "selftest_samecam_play_wide_game.bmp");
+    }
+    if (step == SAMECAM_STEP_PLAY_WIDE_HIDE) g_selfTestHideOverlays = true;
+    if (step == SAMECAM_STEP_PLAY_WIDE_CMP)
+    {
+        selfTestCompareEditPlay(outDir);
+        g_selfTestHideOverlays = false;
+    }
+
+    if (step == SAMECAM_STEP_STOP) doStopGame();
+    if (step == SAMECAM_STEP_AFTER_STOP)
+    {
+        selfTestCheckPlaced(&g_sameCamPlain, "the plain monkey", "after stop");
+        selfTestCheckPlaced(&g_sameCamArch,  "the Player monkey", "after stop");
+        g_editorFov  = savedFov;
+        g_editorNear = savedNear;
+        g_editorFar  = savedFar;
+    }
+}
+
 // Called once per frame. Does nothing unless the self-test is switched on.
 static void editorSelfTestTick(void)
 {
@@ -9169,7 +9651,8 @@ static void editorSelfTestTick(void)
     // and finish before the undo test stops the game, so no two steps share a frame.
     const u32 FRAME_VIEWS_PLAY     = FRAME_PLAY_END + 4;
     const u32 FRAME_UNDO_TEST      = FRAME_VIEWS_PLAY + viewBlock;  // Stop, then undo / redo checks (selfTestUndoRedo)
-    const u32 FRAME_RESIZE         = FRAME_UNDO_TEST + 42;  // optional (selfTestResizeBlock)
+    const u32 FRAME_SAME_CAMERA    = FRAME_UNDO_TEST + 42;  // selfTestSameCameraBlock, its own scene and play
+    const u32 FRAME_RESIZE         = FRAME_SAME_CAMERA + SAMECAM_BLOCK_FRAMES;  // optional (selfTestResizeBlock)
     const u32 FRAME_EXIT           = FRAME_RESIZE + (g_selfTestResize ? SELFTEST_RESIZE_BLOCK_FRAMES : 0);
 
     if (frame == FRAME_BUILD_SCENE)
@@ -9366,6 +9849,7 @@ static void editorSelfTestTick(void)
         selfTestLogRenderTargets();
     }
     selfTestUndoRedo(frame, FRAME_PLAY, FRAME_UNDO_TEST);
+    selfTestSameCameraBlock(frame, FRAME_SAME_CAMERA, outDir);
     selfTestResizeBlock(frame, FRAME_RESIZE, outDir);
     if (frame == FRAME_EXIT)
     {
