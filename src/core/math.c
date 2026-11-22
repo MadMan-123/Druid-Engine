@@ -378,6 +378,39 @@ inline Mat4 mat4ScaleVal(Mat4 a, f32 scale)
     return result;
 }
 
+// These three were declared in druid.h but never written, so calling them
+// failed at link time. They work element by element.
+inline Mat4 mat4ScaleMatrix(Mat4 a, f32 scale)
+{
+    return mat4ScaleVal(a, scale);
+}
+
+inline Mat4 mat4Add(Mat4 a, Mat4 b)
+{
+    Mat4 result;
+    for (i32 i = 0; i < 4; i++)
+    {
+        for (i32 j = 0; j < 4; j++)
+        {
+            result.m[i][j] = a.m[i][j] + b.m[i][j];
+        }
+    }
+    return result;
+}
+
+inline Mat4 mat4Sub(Mat4 a, Mat4 b)
+{
+    Mat4 result;
+    for (i32 i = 0; i < 4; i++)
+    {
+        for (i32 j = 0; j < 4; j++)
+        {
+            result.m[i][j] = a.m[i][j] - b.m[i][j];
+        }
+    }
+    return result;
+}
+
 
 Mat3 mat4ToMat3(const Mat4 m4) 
 {

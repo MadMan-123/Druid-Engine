@@ -210,6 +210,18 @@ int main()
     assert((c == Vec3{9, 12, 15}));
     c -= a;
     assert((c == Vec3{8, 10, 12}));
+    // part-by-part multiply matches v3Mul / v2Mul, and != is the opposite of ==
+    assert((a * b == v3Mul(a, b)) && (a * b == Vec3{4, 10, 18}));
+    assert((Vec2{2, 3} * Vec2{4, 5} == v2Mul(Vec2{2, 3}, Vec2{4, 5})));
+    assert(a != b && !(a != a));
+    Vec3 scaled = a; scaled *= Vec3{2, 1, 2};
+    assert((scaled == Vec3{2, 2, 6}));
+    // matrix add, subtract and scale match the C functions
+    Mat4 identity = mat4Identity();
+    Mat4 twice = identity + identity;
+    assert(twice.m[0][0] == 2.0f && twice.m[0][1] == 0.0f);
+    assert((twice - identity).m[1][1] == 1.0f);
+    assert((identity * 3.0f).m[2][2] == 3.0f && (3.0f * identity).m[3][3] == 3.0f);
     Mat4 m = mat4Identity() * mat4Identity();
     Vec4 v = m * Vec4{1, 2, 3, 1};
     assert((v == Vec4{1, 2, 3, 1}));

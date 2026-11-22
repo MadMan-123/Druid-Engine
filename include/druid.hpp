@@ -45,6 +45,10 @@ inline Vec2 &operator-=(Vec2 &a, Vec2 b) { a = a - b; return a; }
 inline Vec2 &operator*=(Vec2 &a, f32 s)  { a = a * s; return a; }
 inline Vec2 &operator/=(Vec2 &a, f32 s)  { a = a / s; return a; }
 inline bool operator==(Vec2 a, Vec2 b) { return a.x == b.x && a.y == b.y; }
+inline bool operator!=(Vec2 a, Vec2 b) { return !(a == b); }
+// Vec2 * Vec2 multiplies part by part, the same as v2Mul. For the dot product use v2Dot.
+inline Vec2 operator*(Vec2 a, Vec2 b)     { return {a.x * b.x, a.y * b.y}; }
+inline Vec2 &operator*=(Vec2 &a, Vec2 b)  { a = a * b; return a; }
 
 // ---- Vec3 ----
 inline Vec3 operator+(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
@@ -58,6 +62,11 @@ inline Vec3 &operator-=(Vec3 &a, Vec3 b) { a = a - b; return a; }
 inline Vec3 &operator*=(Vec3 &a, f32 s)  { a = a * s; return a; }
 inline Vec3 &operator/=(Vec3 &a, f32 s)  { a = a / s; return a; }
 inline bool operator==(Vec3 a, Vec3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
+inline bool operator!=(Vec3 a, Vec3 b) { return !(a == b); }
+// Vec3 * Vec3 multiplies part by part, the same as v3Mul: (2,1,2) * scale stretches x and z.
+// It is NOT the dot or cross product: use v3Dot and v3Cross for those.
+inline Vec3 operator*(Vec3 a, Vec3 b)     { return {a.x * b.x, a.y * b.y, a.z * b.z}; }
+inline Vec3 &operator*=(Vec3 &a, Vec3 b)  { a = a * b; return a; }
 
 // ---- Vec4 ----
 // No Vec4 * Vec4: a Vec4 is also a quaternion here, and component-wise multiply
@@ -72,11 +81,21 @@ inline Vec4 &operator+=(Vec4 &a, Vec4 b) { a = a + b; return a; }
 inline Vec4 &operator-=(Vec4 &a, Vec4 b) { a = a - b; return a; }
 inline Vec4 &operator*=(Vec4 &a, f32 s)  { a = a * s; return a; }
 inline bool operator==(Vec4 a, Vec4 b) { return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w; }
+inline bool operator!=(Vec4 a, Vec4 b) { return !(a == b); }
+inline Vec4 &operator/=(Vec4 &a, f32 s)  { a = a / s; return a; }
 
 // ---- Mat4 ----
 inline Mat4 operator*(Mat4 a, Mat4 b)  { return mat4Mul(a, b); }
 inline Vec4 operator*(Mat4 m, Vec4 v)  { return mat4TransformVec4(m, v); }
 inline Mat4 &operator*=(Mat4 &a, Mat4 b) { a = mat4Mul(a, b); return a; }
+// Element by element, the same as mat4Add, mat4Sub and mat4ScaleVal.
+inline Mat4 operator+(Mat4 a, Mat4 b)  { return mat4Add(a, b); }
+inline Mat4 operator-(Mat4 a, Mat4 b)  { return mat4Sub(a, b); }
+inline Mat4 operator*(Mat4 a, f32 s)   { return mat4ScaleVal(a, s); }
+inline Mat4 operator*(f32 s, Mat4 a)   { return mat4ScaleVal(a, s); }
+inline Mat4 &operator+=(Mat4 &a, Mat4 b) { a = mat4Add(a, b); return a; }
+inline Mat4 &operator-=(Mat4 &a, Mat4 b) { a = mat4Sub(a, b); return a; }
+inline Mat4 &operator*=(Mat4 &a, f32 s)  { a = mat4ScaleVal(a, s); return a; }
 
 //=====================================================================================================================
 // Store ids (TransformID, RenderID, BodyID are one-member structs in druid.h).
