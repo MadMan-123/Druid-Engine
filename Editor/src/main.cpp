@@ -272,6 +272,20 @@ void rebindArchetypeFields()
     colliderOffsetXs   = (fieldCount > 32) ? (f32 *)fields[32] : nullptr;
     colliderOffsetYs   = (fieldCount > 33) ? (f32 *)fields[33] : nullptr;
     colliderOffsetZs   = (fieldCount > 34) ? (f32 *)fields[34] : nullptr;
+
+    // Checked by name and size too: a scene whose block has another size must not be
+    // read with this build's size (loadScene has already logged it).
+    entityFieldValues = nullptr;
+    const u32 FIELD_VALUES_INDEX = 35;
+    if (fieldCount > FIELD_VALUES_INDEX)
+    {
+        const FieldInfo *info = &sceneArchetype.layout->fields[FIELD_VALUES_INDEX];
+        if (info->name && strcmp(info->name, SCENE_FIELD_VALUES_NAME) == 0 && info->size == SCENE_FIELD_VALUES_SIZE)
+            entityFieldValues = (u8 *)fields[FIELD_VALUES_INDEX];
+        else
+            ERROR("Scene field %u is not '%s' of %u bytes; entity data values are off for this scene",
+                  FIELD_VALUES_INDEX, SCENE_FIELD_VALUES_NAME, SCENE_FIELD_VALUES_SIZE);
+    }
 }
 
 // After loading an old scene whose layout has fewer fields than the current
@@ -294,14 +308,24 @@ void migrateSceneArchetypeIfNeeded()
     u32 liveCount = sceneArchetype.arena[0].count;
     u32 capacity  = sceneArchetype.capacity;
 
+    // Room for every field of an old scene. (It was 32, below the 35 fields v6 scenes have,
+    // which dropped the collider offsets and read past these arrays.)
+    const u32 MIGRATE_MAX_FIELDS = 64;
+    if (loadedFields > MIGRATE_MAX_FIELDS)
+    {
+        ERROR("migrateSceneArchetypeIfNeeded: the scene has %u fields, more than %u; not migrated",
+              loadedFields, MIGRATE_MAX_FIELDS);
+        return;
+    }
+
     // Save old field pointers, sizes, and names (names are freed with the layout below)
     void **oldFields = getArchetypeFields(&sceneArchetype, 0);
     StructLayout *oldLayout = sceneArchetype.layout;
 
-    void  *fieldCopies[32] = {0};
-    u32    fieldSizes[32]  = {0};
-    c8     fieldNames[32][64] = {0};
-    for (u32 i = 0; i < loadedFields && i < 32; i++)
+    void  *fieldCopies[MIGRATE_MAX_FIELDS] = {0};
+    u32    fieldSizes[MIGRATE_MAX_FIELDS]  = {0};
+    c8     fieldNames[MIGRATE_MAX_FIELDS][MAX_FIELD_NAME] = {0};
+    for (u32 i = 0; i < loadedFields; i++)
     {
         u32 bytes = oldLayout->fields[i].size * liveCount;
         fieldSizes[i] = oldLayout->fields[i].size;
@@ -380,7 +404,7 @@ void migrateSceneArchetypeIfNeeded()
     sceneArchetype.arena[0].count = liveCount;
 
     // Free temp copies
-    for (u32 i = 0; i < loadedFields && i < 32; i++)
+    for (u32 i = 0; i < loadedFields; i++)
     {
         if (fieldCopies[i])
             free(fieldCopies[i]);
@@ -412,6 +436,7 @@ f32 *colliderHalfZs = nullptr;
 f32 *colliderOffsetXs = nullptr;
 f32 *colliderOffsetYs = nullptr;
 f32 *colliderOffsetZs = nullptr;
+u8  *entityFieldValues = nullptr;
 b8  *isLight = nullptr;
 u32 *lightTypes = nullptr;
 f32 *lightRanges = nullptr;

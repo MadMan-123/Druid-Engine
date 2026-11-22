@@ -81,7 +81,8 @@
     FIELD(SE_LIGHT_OUT_CONE,"lightOuterCone",    f32,  COLD)                        \
     FIELD(SE_COLLIDER_OFF_X,"ColliderOffsetX",   f32,  COLD)                        \
     FIELD(SE_COLLIDER_OFF_Y,"ColliderOffsetY",   f32,  COLD)                        \
-    FIELD(SE_COLLIDER_OFF_Z,"ColliderOffsetZ",   f32,  COLD)
+    FIELD(SE_COLLIDER_OFF_Z,"ColliderOffsetZ",   f32,  COLD)                        \
+    FIELD(SE_FIELD_VALUES,  SCENE_FIELD_VALUES_NAME, u8[SCENE_FIELD_VALUES_SIZE], COLD)
 
 // Enum for field indices
 enum { SCENEENTITY_FIELDS(_ARCH_ENUM_ENTRY) SceneEntity_FIELD_COUNT };
@@ -346,6 +347,15 @@ static i32       g_ecsFieldMap[MAX_ARCHETYPE_SYSTEMS][PREFAB_UI_MAX_FIELDS]; // 
 // has valid layout.fields pointers even before the DLL is loaded.
 static FieldInfo g_scannedFields[MAX_ARCHETYPE_SYSTEMS][PREFAB_UI_MAX_FIELDS];
 static c8        g_scannedFieldNames[MAX_ARCHETYPE_SYSTEMS][PREFAB_UI_MAX_FIELDS][EDITOR_FIELD_NAME_MAX];
+// Each field's C type as the header writes it ("u32", "Vec3", "c8[256]"; "" = not known), so the
+// value widgets can use the real type rather than guess from the size (a u32 and an f32 are both 4).
+static c8        g_scannedFieldTypes[MAX_ARCHETYPE_SYSTEMS][PREFAB_UI_MAX_FIELDS][ARCH_HEADER_TYPE_MAX];
+
+static void setScannedFieldType(u32 archIndex, u32 field, const c8 *typeName)
+{
+    if (archIndex >= MAX_ARCHETYPE_SYSTEMS || field >= PREFAB_UI_MAX_FIELDS) return;
+    snprintf(g_scannedFieldTypes[archIndex][field], ARCH_HEADER_TYPE_MAX, "%s", typeName ? typeName : "");
+}
 
 
 // ---- Resource Manager state (hosts Materials, Textures, Shaders, Models tabs) ----
@@ -1153,6 +1163,8 @@ static u8 runtimeArchetypeFlags(u8 fileFlags)
     return fileFlags & keep;
 }
 
+static const c8 *archetypeFieldType(u32 archID, const c8 *fieldName);   // defined with the value widget
+
 // Call after ECS system discovery in doBuildAndRun().
 static void populateEcsArchetypes()
 {
@@ -1231,6 +1243,17 @@ static void populateEcsArchetypes()
             }
         }
 
+        // Each DLL field's type from the header, so a value saved as another type is not
+        // written into it. Past PREFAB_UI_MAX_FIELDS no types: values are then checked by size only.
+        const c8 *fieldTypeList[PREFAB_UI_MAX_FIELDS];
+        const c8 *const *fieldTypes = nullptr;
+        if (dllLayout->count <= PREFAB_UI_MAX_FIELDS)
+        {
+            for (u32 f = 0; f < dllLayout->count; f++)
+                fieldTypeList[f] = archetypeFieldType(a, dllLayout->fields[f].name);
+            fieldTypes = fieldTypeList;
+        }
+
         // Populate the per-system archetype with matching scene entities
         const b8 isBufferedArch = FLAG_CHECK(sysArch->flags, ARCH_BUFFERED);
         void **sysFields = getArchetypeFields(sysArch, 0);
@@ -1271,6 +1294,15 @@ static void populateEcsArchetypes()
                 u32 sz = dllLayout->fields[f].size;
                 memcpy((u8 *)sysFields[f] + sz * idx,
                        (u8 *)scnFields[sf] + sz * id, sz);
+            }
+            // The entity's own data values, by field name, after the name-matched copy above:
+            // they are the more specific ones. Same function as the standalone runtime.
+            if (entityFieldValues)
+            {
+                c8 label[64];
+                snprintf(label, sizeof(label), "%.63s", &names[id * MAX_NAME_SIZE]);
+                fieldValuesApplyToRow(entityFieldValues + (u64)SCENE_FIELD_VALUES_SIZE * id, dllLayout,
+                                      sysFields, fieldTypes, idx, label);
             }
             // The pool already counted this row for buffered archetypes.
             if (!isBufferedArch) sysArch->arena[0].count++;
@@ -2680,6 +2712,7 @@ void scanProjectArchetypes(const c8 *projectDir)
                     }
 
                     u32 parsedSize = 0;
+                    setScannedFieldType(regIdx, fieldCount, "");
                     const c8 *szOf = strstr(entryStart, "sizeof(");
                     if (szOf)
                     {
@@ -2691,6 +2724,7 @@ void scanProjectArchetypes(const c8 *projectDir)
                             u32 tlen = (u32)(szEnd - szOf);
                             if (tlen < 64) memcpy(typeBuf, szOf, tlen);
                             parsedSize = knownTypeSize(typeBuf);
+                            setScannedFieldType(regIdx, fieldCount, typeBuf);
                         }
                     }
 
@@ -2769,6 +2803,7 @@ void scanProjectArchetypes(const c8 *projectDir)
                             // Skip past closing quote and comma to get the type argument
                             const c8 *comma2 = strchr(ne + 1, ',');
                             u32 parsedSize = 0;
+                            setScannedFieldType(regIdx, fieldCount, "");
                             if (comma2)
                             {
                                 comma2++;
@@ -2784,6 +2819,7 @@ void scanProjectArchetypes(const c8 *projectDir)
                                 {
                                     memcpy(typeBuf, comma2, tlen);
                                     parsedSize = knownTypeSize(typeBuf);
+                                    setScannedFieldType(regIdx, fieldCount, typeBuf);
                                 }
                             }
 
@@ -2813,6 +2849,7 @@ void scanProjectArchetypes(const c8 *projectDir)
                             g_scannedFields[regIdx][pi].name        = g_scannedFieldNames[regIdx][pi];
                             g_scannedFields[regIdx][pi].size        = parsed[pi].size;
                             g_scannedFields[regIdx][pi].temperature = parsed[pi].temperature;
+                            setScannedFieldType(regIdx, pi, parsed[pi].typeName);
                         }
                         fieldCount = parsedCount;
                     }
@@ -2947,10 +2984,12 @@ void scanProjectArchetypes(const c8 *projectDir)
 
             // Same layout "Create StaticObject" generates: the three store ids.
             static const c8 *soFieldNames[] = { "Transform", "Render", "Body" };
+            static const c8 *soFieldTypes[] = { "TransformID", "RenderID", "BodyID" };
             const u32 soCount = 3;
 
             for (u32 f = 0; f < soCount; f++)
             {
+                setScannedFieldType(idx, f, soFieldTypes[f]);
                 strncpy(g_scannedFieldNames[idx][f], soFieldNames[f], EDITOR_FIELD_NAME_MAX - 1);
                 g_scannedFields[idx][f].name = g_scannedFieldNames[idx][f];
                 g_scannedFields[idx][f].size = sizeof(u32);     // TransformID, RenderID, BodyID
@@ -3086,6 +3125,7 @@ static void drawArchetypesWindow()
                     g_archRegistry.entries[r] = g_archRegistry.entries[r + 1];
                     memcpy(g_scannedFields[r],     g_scannedFields[r + 1],     sizeof(g_scannedFields[0]));
                     memcpy(g_scannedFieldNames[r], g_scannedFieldNames[r + 1], sizeof(g_scannedFieldNames[0]));
+                    memcpy(g_scannedFieldTypes[r], g_scannedFieldTypes[r + 1], sizeof(g_scannedFieldTypes[0]));
                     // Fix layout.name (points into entry->name) and
                     // layout.fields (points into the static row) after the copy.
                     g_archRegistry.entries[r].layout.name   = g_archRegistry.entries[r].name;
@@ -3097,6 +3137,7 @@ static void drawArchetypesWindow()
                 memset(&g_archRegistry.entries[last], 0, sizeof(ArchetypeFileEntry));
                 memset(g_scannedFields[last],     0, sizeof(g_scannedFields[0]));
                 memset(g_scannedFieldNames[last], 0, sizeof(g_scannedFieldNames[0]));
+                memset(g_scannedFieldTypes[last], 0, sizeof(g_scannedFieldTypes[0]));
                 g_archRegistry.count--;
 
                 remapSceneArchetypeIDsFromHashes();
@@ -3497,6 +3538,7 @@ static void drawArchetypesWindow()
                             g_scannedFields[a][i].name = g_scannedFieldNames[a][i];
                             g_scannedFields[a][i].size = rFields[i].size;
                             g_scannedFields[a][i].temperature = rFields[i].temperature;
+                            setScannedFieldType(a, i, rTypes[i]);
                             nextIdx++;
                         }
                         entry->layout.fields = g_scannedFields[a];
@@ -3782,6 +3824,7 @@ static void drawArchetypesWindow()
                     g_scannedFields[regIdx][i].name = g_scannedFieldNames[regIdx][i];
                     g_scannedFields[regIdx][i].size = allFields[i].size;
                     g_scannedFields[regIdx][i].temperature = allFields[i].temperature;
+                    setScannedFieldType(regIdx, i, allTypes[i]);
                     nextIdx++;
                 }
 
@@ -4061,33 +4104,61 @@ static bool loadPrefabForEditor(const c8 *path, EditorPrefabData *out)
 }
 
 // --------------------------------------------------------------------------
-// Draw an ImGui editor widget for a single field value.
-// data: pointer to raw field bytes.  size: byte size of the field.
-// name: used as label and for integer-type heuristics.
-static void drawFieldEditor(const c8 *name, void *data, u32 size)
-{
-    // Heuristic: if name contains ID/Type/Count/Index treat 4-byte as integer
-    bool treatAsInt = (size == 4) &&
-        (strstr(name,"ID")    != NULL || strstr(name,"Type")  != NULL ||
-         strstr(name,"Count") != NULL || strstr(name,"Index") != NULL ||
-         strstr(name,"Slot")  != NULL);
+// One editable widget for a value of an archetype field type: the prefab editor, the
+// Inspector's "Data" section (saved values) and its "Data (live)" section (the running row)
+// all use this. `type` is the C type from the archetype header ("f32", "Vec3", "c8[256]").
+// A type it has no widget for (Mat4, the id types), an unknown type, or a size that does not
+// match the type is shown read-only: guessing from the size alone would show a u32 as a float.
+// Draws one widget with the id "##v"; draw the row label first. Returns true when it changed.
+static const f32 VALUE_DRAG_SPEED = 0.01f;
 
-    switch (size)
+static b8 drawTypedValueWidget(const c8 *type, void *data, u32 size)
+{
+    if (!type) type = "";
+    u32 typeSize = headerTypeSize(type);
+    if (typeSize == 0 || typeSize != size)
     {
-    case 1:  { bool v = (*(u8*)data) != 0; if (ImGui::Checkbox("##v", &v)) *(u8*)data = v ? 1 : 0; } break;
-    case 4:
-        if (treatAsInt) ImGui::DragInt  ("##v", (int*)data);
-        else            ImGui::DragFloat("##v", (f32*)data, 0.01f);
-        break;
-    case 8:  ImGui::DragFloat2("##v", (f32*)data, 0.01f); break;
-    case 12: ImGui::DragFloat3("##v", (f32*)data, 0.01f); break;
-    case 16: ImGui::DragFloat4("##v", (f32*)data, 0.01f); break;
-    case 64: ImGui::TextDisabled("(Mat4 — not editable here)"); break;
-    case 256: ImGui::InputText("##v", (c8*)data, 256); break;
-    default:
-        ImGui::TextDisabled("(%u bytes)", size);
-        break;
+        ImGui::TextDisabled("%s, %u bytes (read only)", type[0] != '\0' ? type : "unknown type", size);
+        return false;
     }
+
+    if (strcmp(type, "f32") == 0) return ImGui::DragFloat("##v", (f32 *)data, VALUE_DRAG_SPEED);
+    if (strcmp(type, "i32") == 0) return ImGui::DragScalar("##v", ImGuiDataType_S32, data, 1.0f);
+    if (strcmp(type, "u32") == 0) return ImGui::DragScalar("##v", ImGuiDataType_U32, data, 1.0f);
+    if (strcmp(type, "u64") == 0) return ImGui::DragScalar("##v", ImGuiDataType_U64, data, 1.0f);
+    if (strcmp(type, "Vec2") == 0) return ImGui::DragFloat2("##v", (f32 *)data, VALUE_DRAG_SPEED);
+    if (strcmp(type, "Vec3") == 0) return ImGui::DragFloat3("##v", (f32 *)data, VALUE_DRAG_SPEED);
+    if (strcmp(type, "Vec4") == 0) return ImGui::DragFloat4("##v", (f32 *)data, VALUE_DRAG_SPEED);
+    if (strcmp(type, "b8") == 0)
+    {
+        bool checked = *(b8 *)data != 0;
+        if (!ImGui::Checkbox("##v", &checked)) return false;
+        *(b8 *)data = (b8)checked;
+        return true;
+    }
+    if (strncmp(type, "c8[", 3) == 0)
+    {
+        // A text field from a file or a game may have no terminator; InputText needs one.
+        ((c8 *)data)[size - 1] = '\0';
+        return ImGui::InputText("##v", (c8 *)data, (size_t)size);
+    }
+
+    ImGui::TextDisabled("%s (read only)", type);
+    return false;
+}
+
+// The C type of one of an archetype's fields, by field name ("" when not known).
+static const c8 *archetypeFieldType(u32 archID, const c8 *fieldName)
+{
+    if (archID >= g_archRegistry.count || !fieldName) return "";
+    const ArchetypeFileEntry *entry = &g_archRegistry.entries[archID];
+    if (!entry->layout.fields) return "";
+    for (u32 f = 0; f < entry->layout.count && f < PREFAB_UI_MAX_FIELDS; f++)
+    {
+        const c8 *name = entry->layout.fields[f].name;
+        if (name && strcmp(name, fieldName) == 0) return g_scannedFieldTypes[archID][f];
+    }
+    return "";
 }
 
 // Helper: find field index by display name in archetype layout
@@ -4614,7 +4685,10 @@ static void drawPrefabsWindow()
                     ImGui::TextUnformatted(fi->name);
                     ImGui::TableSetColumnIndex(1);
                     ImGui::SetNextItemWidth(-1);
-                    drawFieldEditor(fi->name, s_fieldData[f], fi->size);
+                    if (fi->size > PREFAB_UI_FIELD_DATA)
+                        ImGui::TextDisabled("%u bytes, more than a prefab value holds", fi->size);
+                    else
+                        drawTypedValueWidget(archetypeFieldType((u32)s_selArch, fi->name), s_fieldData[f], fi->size);
                     ImGui::PopID();
                 }
                 ImGui::EndTable();
@@ -5598,6 +5672,7 @@ static u32 addSceneEntity(const c8 *baseName, const c8 *modelName, u32 colliderS
     if (colliderOffsetXs) colliderOffsetXs[id] = 0.0f;
     if (colliderOffsetYs) colliderOffsetYs[id] = 0.0f;
     if (colliderOffsetZs) colliderOffsetZs[id] = 0.0f;
+    if (entityFieldValues) memset(entityFieldValues + (u64)SCENE_FIELD_VALUES_SIZE * id, 0, SCENE_FIELD_VALUES_SIZE);
 
     snprintf(&names[id * MAX_NAME_SIZE], MAX_NAME_SIZE, "%s %u", baseName, id);
 
@@ -6205,12 +6280,176 @@ static void drawSoARawFields(u32 entityID)
         u32       fsize = layout->fields[f].size;
         void     *ptr   = (u8 *)fields[f] + (u64)fsize * entityID;
 
+        // A binary block: a text box here would let typing corrupt it. The Data section edits it.
+        if (fname && strcmp(fname, SCENE_FIELD_VALUES_NAME) == 0)
+        {
+            ImGui::TextDisabled("%s  (%u bytes, edited in Data)", fname, fsize);
+            continue;
+        }
+
         ImGui::PushID((int)f);
         drawSoAField(fname, fsize, ptr);
         ImGui::PopID();
     }
 
     ImGui::PopID();
+}
+
+//=====================================================================================================================
+// Entity data values: per scene entity, a value for each of its archetype's own fields
+// (Health, Speed, ...), kept in the entity's "fieldValues" block (format in druid.h).
+// The Inspector's "Data" section edits them; play start writes them into the archetype row.
+
+// The entity's value block, or NULL when the scene has none.
+static u8 *entityDataBlock(u32 eid)
+{
+    if (!entityFieldValues || eid >= entityCount) return nullptr;
+    return entityFieldValues + (u64)SCENE_FIELD_VALUES_SIZE * eid;
+}
+
+// Store one value for the entity. The Inspector's Data rows and the self-test both come here.
+// Logs an ERROR and returns false when it cannot (no block, no room, corrupt block).
+static b8 entityDataSetValue(u32 eid, const c8 *fieldName, const c8 *type, const void *value, u32 size)
+{
+    u8 *block = entityDataBlock(eid);
+    if (!block)
+    {
+        ERROR("Data: entity %u has no data block; '%s' was not stored", eid, fieldName);
+        return false;
+    }
+    return fieldValuesSet(block, fieldName, type, value, size);
+}
+
+static b8 archetypeHasField(u32 archID, const c8 *fieldName)
+{
+    if (archID >= g_archRegistry.count) return false;
+    const StructLayout *layout = &g_archRegistry.entries[archID].layout;
+    for (u32 f = 0; f < layout->count && layout->fields; f++)
+    {
+        if (layout->fields[f].name && strcmp(layout->fields[f].name, fieldName) == 0) return true;
+    }
+    return false;
+}
+
+// Does a saved value fit this field as it is now? Same size, and the same type when both know it.
+static b8 savedValueFitsField(const FieldValueInfo *saved, const c8 *fieldType, u32 fieldSize)
+{
+    if (saved->size != fieldSize) return false;
+    if (saved->type[0] == '\0' || fieldType[0] == '\0') return true;
+    return strcmp(saved->type, fieldType) == 0;
+}
+
+// The rule when an entity's archetype changes (or is removed, newArchID = -1): values whose
+// name, size and type match a field of the new archetype are kept (an Enemy and a Player that
+// both have Health keep it), every other value is dropped, named in one INFO line. So nothing
+// stale stays attached silently.
+// Defaults: the new archetype's other fields start with no value (zero in the row). A default
+// source, such as a prefab of the new archetype, would be stamped into the block here.
+static void entityDataOnArchetypeChanged(u32 eid, u32 newArchID)
+{
+    u8 *block = entityDataBlock(eid);
+    if (!block) return;
+
+    FieldValueList list;
+    c8 why[128];
+    if (!fieldValuesParse(block, &list, why, sizeof(why)))
+    {
+        ERROR("Data: entity %u had corrupt data values (%s); cleared", eid, why);
+        memset(block, 0, SCENE_FIELD_VALUES_SIZE);
+        return;
+    }
+
+    c8 dropped[256] = "";
+    u32 droppedCount = 0;
+    for (u32 i = 0; i < list.count; i++)
+    {
+        const FieldValueInfo *saved = &list.items[i];
+        b8 keep = false;
+        if (newArchID < g_archRegistry.count)
+        {
+            const StructLayout *layout = &g_archRegistry.entries[newArchID].layout;
+            for (u32 f = 0; f < layout->count && layout->fields; f++)
+            {
+                if (!layout->fields[f].name || strcmp(layout->fields[f].name, saved->name) != 0) continue;
+                keep = savedValueFitsField(saved, archetypeFieldType(newArchID, saved->name), layout->fields[f].size);
+                break;
+            }
+        }
+        if (keep) continue;
+        size_t used = strlen(dropped);
+        snprintf(dropped + used, sizeof(dropped) - used, "%s%s", droppedCount > 0 ? ", " : "", saved->name);
+        droppedCount++;
+        fieldValuesRemove(block, saved->name);   // the list's offsets are stale now, names are not
+    }
+    if (droppedCount > 0)
+        INFO("Data: '%.63s' dropped %u value(s) that do not fit its new archetype: %s",
+             &names[eid * MAX_NAME_SIZE], droppedCount, dropped);
+}
+
+// "Keep" during play: values to copy into their entity's saved data when play stops (Stop puts
+// the pre-play scene back, so they are written after that).
+struct KeptValue
+{
+    u32 sceneID;
+    c8  name[FIELD_VALUE_NAME_MAX];
+    c8  type[FIELD_VALUE_TYPE_MAX];
+    u32 size;
+    u8  value[SCENE_FIELD_VALUES_SIZE];
+};
+// ponytail: a fixed list; a Keep beyond it logs an ERROR. Plenty for hand-picked values.
+static const u32 KEPT_VALUES_MAX = 32;
+static KeptValue g_keptValues[KEPT_VALUES_MAX];
+static u32       g_keptValueCount = 0;
+
+// Remember a live value for its entity. The same entity and field again replaces the earlier one.
+static b8 entityDataKeepLiveValue(u32 sceneID, const c8 *fieldName, const c8 *type, const void *value, u32 size)
+{
+    if (size == 0 || size > SCENE_FIELD_VALUES_SIZE || strlen(fieldName) >= FIELD_VALUE_NAME_MAX
+        || strlen(type) >= FIELD_VALUE_TYPE_MAX)
+    {
+        ERROR("Data: '%s' (%u bytes) cannot be kept", fieldName, size);
+        return false;
+    }
+    KeptValue *slot = nullptr;
+    for (u32 i = 0; i < g_keptValueCount; i++)
+    {
+        if (g_keptValues[i].sceneID == sceneID && strcmp(g_keptValues[i].name, fieldName) == 0)
+            slot = &g_keptValues[i];
+    }
+    if (!slot)
+    {
+        if (g_keptValueCount >= KEPT_VALUES_MAX)
+        {
+            ERROR("Data: already keeping %u values; '%s' was not kept", KEPT_VALUES_MAX, fieldName);
+            return false;
+        }
+        slot = &g_keptValues[g_keptValueCount++];
+    }
+    slot->sceneID = sceneID;
+    snprintf(slot->name, sizeof(slot->name), "%s", fieldName);
+    snprintf(slot->type, sizeof(slot->type), "%s", type);
+    slot->size = size;
+    memcpy(slot->value, value, size);
+    INFO("Data: '%s' will be kept when play stops", fieldName);
+    return true;
+}
+
+// Called once the pre-play scene is back: writes the kept values into the saved data.
+static void entityDataApplyKeptValues(void)
+{
+    for (u32 i = 0; i < g_keptValueCount; i++)
+    {
+        const KeptValue *kept = &g_keptValues[i];
+        if (kept->sceneID >= entityCount)
+        {
+            ERROR("Data: kept '%s' belongs to entity %u, which is not in the scene; not kept",
+                  kept->name, kept->sceneID);
+            continue;
+        }
+        if (entityDataSetValue(kept->sceneID, kept->name, kept->type, kept->value, kept->size))
+            INFO("Data: kept '%s' for '%.63s'", kept->name, &names[kept->sceneID * MAX_NAME_SIZE]);
+    }
+    g_keptValueCount = 0;
 }
 
 //=====================================================================================================================
@@ -6825,46 +7064,13 @@ static void drawInspectorApplyPrefab(u32 eid, u32 currentArchID)
         s_applyForArch = (u32)-1; // force re-scan next frame
 }
 
-// The archetype's fields: live values while the game runs, a plain list otherwise.
-static void drawInspectorArchetypeFields(u32 eid, u32 currentArchID)
+// The archetype's field list (names and sizes). In play mode the live values are in the
+// "Data (live)" section instead (drawInspectorLiveData).
+static void drawInspectorArchetypeFields(u32 currentArchID)
 {
-    if (currentArchID >= g_archRegistry.count) return;
+    if (currentArchID >= g_archRegistry.count || g_gameRunning) return;
 
     ArchetypeFileEntry *archEntry = &g_archRegistry.entries[currentArchID];
-    if (g_gameRunning && g_ecsSystemLoaded[currentArchID]
-        && g_ecsArchEntityCount[currentArchID] > 0
-        && g_ecsArchetypes[currentArchID].arena)
-    {
-        u32 perSysIdx = (u32)-1;
-        for (u32 i = 0; i < g_ecsArchEntityCount[currentArchID]; i++)
-        {
-            if (g_ecsSceneMap[currentArchID][i] == eid)
-            { perSysIdx = i; break; }
-        }
-        if (perSysIdx == (u32)-1)
-        {
-            ImGui::TextDisabled("Entity not in this archetype's runtime set");
-            return;
-        }
-        void **fields = getArchetypeFields(&g_ecsArchetypes[currentArchID], 0);
-        StructLayout *layout = g_ecsArchetypes[currentArchID].layout;
-        if (!fields || !layout) return;
-
-        ImGui::SeparatorText("Fields (live)");
-        for (u32 f = 0; f < layout->count; f++)
-        {
-            u32 sz = layout->fields[f].size;
-            void *ptr = (u8 *)fields[f] + sz * perSysIdx;
-            ImGui::PushID((int)(5000 + f));
-            // Route through drawSoAField so u32, b8, string
-            // and vector fields all render with the right
-            // widget (size-only matching confuses u32/f32).
-            drawSoAField(layout->fields[f].name, sz, ptr);
-            ImGui::PopID();
-        }
-        return;
-    }
-
     StructLayout *layout = &archEntry->layout;
     if (!layout->fields)
     {
@@ -6894,6 +7100,7 @@ static void drawInspectorArchetype(u32 eid)
     {
         if (ImGui::Selectable("None", currentArchID == (u32)-1))
         {
+            if (currentArchID != (u32)-1) entityDataOnArchetypeChanged(eid, (u32)-1);
             archetypeIDs[eid] = (u32)-1;
             if (archetypeHashes) archetypeHashes[eid] = 0ull;
         }
@@ -6902,6 +7109,7 @@ static void drawInspectorArchetype(u32 eid)
             bool sel = (currentArchID == a);
             if (ImGui::Selectable(g_archRegistry.entries[a].name, sel))
             {
+                if (currentArchID != a) entityDataOnArchetypeChanged(eid, a);
                 archetypeIDs[eid] = a;
                 if (archetypeHashes)
                     archetypeHashes[eid] = archetypeHashFromName(g_archRegistry.entries[a].name);
@@ -6914,7 +7122,200 @@ static void drawInspectorArchetype(u32 eid)
     // Read again: the combo may just have changed it.
     currentArchID = archetypeIDs[eid];
     drawInspectorApplyPrefab(eid, currentArchID);
-    drawInspectorArchetypeFields(eid, currentArchID);
+    drawInspectorArchetypeFields(currentArchID);
+}
+
+// One saved-value row of the Data section: the field's widget on the saved value (zero when
+// there is none yet), or, when the saved value no longer fits the field, what it was saved as
+// and a Reset button.
+static void drawEntityDataRow(u32 eid, const u8 *block, const FieldValueList *saved,
+                              const c8 *fieldName, const c8 *fieldType, u32 fieldSize)
+{
+    inspectorLabel(fieldName);
+    if (fieldSize > SCENE_FIELD_VALUES_SIZE - FIELD_VALUE_HEADER_SIZE)
+    {
+        ImGui::TextDisabled("%u bytes, more than an entity's data holds", fieldSize);
+        return;
+    }
+
+    const FieldValueInfo *value = fieldValuesFind(saved, fieldName);
+    if (value && !savedValueFitsField(value, fieldType, fieldSize))
+    {
+        ImGui::TextDisabled("saved as %s, %u bytes: not used", value->type[0] ? value->type : "?", value->size);
+        inspectorLabel("");
+        if (ImGui::Button("Reset"))
+            fieldValuesRemove(entityDataBlock(eid), fieldName);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("The field is now %s, %u bytes. Reset drops the old value.", fieldType, fieldSize);
+        return;
+    }
+
+    u8 buffer[SCENE_FIELD_VALUES_SIZE];
+    memset(buffer, 0, sizeof(buffer));
+    if (value) memcpy(buffer, block + value->offset, fieldSize);
+    if (drawTypedValueWidget(fieldType, buffer, fieldSize))
+        entityDataSetValue(eid, fieldName, fieldType, buffer, fieldSize);
+}
+
+// Edit mode: the entity's saved values for its archetype's own fields.
+static void drawInspectorSavedData(u32 eid, u32 archID)
+{
+    if (!inspectorSection("Data", NULL)) return;
+
+    u8 *block = entityDataBlock(eid);
+    if (!block)
+    {
+        inspectorHelp("This scene has no data values. Save it again with this editor to add them.");
+        return;
+    }
+    FieldValueList saved;
+    c8 why[128];
+    if (!fieldValuesParse(block, &saved, why, sizeof(why)))
+    {
+        // Only fieldValuesSet writes the block and loadScene checks it, so this is a bug: say so.
+        ImGui::TextColored(ImVec4(0.95f, 0.40f, 0.40f, 1.0f), "Data is corrupt: %s", why);
+        if (ImGui::Button("Clear data"))
+            memset(block, 0, SCENE_FIELD_VALUES_SIZE);
+        return;
+    }
+
+    const StructLayout *layout = &g_archRegistry.entries[archID].layout;
+    u32 rows = 0;
+    for (u32 f = 0; f < layout->count && layout->fields; f++)
+    {
+        const c8 *fieldName = layout->fields[f].name;
+        if (!fieldName || fieldValuesIsEngineField(fieldName)) continue;
+        ImGui::PushID((int)f);
+        drawEntityDataRow(eid, block, &saved, fieldName, archetypeFieldType(archID, fieldName), layout->fields[f].size);
+        ImGui::PopID();
+        rows++;
+    }
+    if (rows == 0)
+    {
+        inspectorHelp("This archetype has no fields of its own. Add some in the Archetype Designer.");
+        return;
+    }
+
+    // Saved values whose field is gone (renamed or removed): kept, so renaming back restores
+    // them, but shown so they are not attached silently.
+    c8 unused[256] = "";
+    u32 unusedCount = 0;
+    for (u32 i = 0; i < saved.count; i++)
+    {
+        if (archetypeHasField(archID, saved.items[i].name)) continue;
+        size_t used = strlen(unused);
+        snprintf(unused + used, sizeof(unused) - used, "%s%s", unusedCount > 0 ? ", " : "", saved.items[i].name);
+        unusedCount++;
+    }
+    if (unusedCount > 0)
+    {
+        c8 help[320];
+        snprintf(help, sizeof(help), "Saved for fields this archetype no longer has: %s", unused);
+        inspectorHelp(help);
+        if (ImGui::Button("Drop these"))
+        {
+            for (u32 i = 0; i < saved.count; i++)
+            {
+                if (!archetypeHasField(archID, saved.items[i].name)) fieldValuesRemove(block, saved.items[i].name);
+            }
+        }
+    }
+    inspectorHelp("Saved with the scene. Written into the entity's archetype row when play starts.");
+}
+
+// Play mode: where the entity's row is in its running archetype, or -1.
+static u32 liveRowOfEntity(u32 archID, u32 eid)
+{
+    if (archID >= MAX_ARCHETYPE_SYSTEMS || !g_ecsSystemLoaded[archID] || !g_ecsArchetypes[archID].arena)
+        return (u32)-1;
+    if (!g_ecsSceneMap[archID]) return (u32)-1;
+    for (u32 i = 0; i < g_ecsArchEntityCount[archID]; i++)
+    {
+        if (g_ecsSceneMap[archID][i] == eid) return i;
+    }
+    return (u32)-1;
+}
+
+// Play mode: the address of one field of the entity's running row, or NULL.
+static void *liveFieldValue(u32 archID, u32 eid, const c8 *fieldName, u32 *outSize)
+{
+    u32 row = liveRowOfEntity(archID, eid);
+    if (row == (u32)-1) return nullptr;
+    Archetype *arch = &g_ecsArchetypes[archID];
+    void **fields = getArchetypeFields(arch, 0);
+    if (!fields || !arch->layout) return nullptr;
+    for (u32 f = 0; f < arch->layout->count; f++)
+    {
+        if (!arch->layout->fields[f].name || strcmp(arch->layout->fields[f].name, fieldName) != 0) continue;
+        *outSize = arch->layout->fields[f].size;
+        return (u8 *)fields[f] + (u64)arch->layout->fields[f].size * row;
+    }
+    return nullptr;
+}
+
+// Play mode: the running row's values. Edits go straight into the row, so the game sees them
+// at once; they are not saved (Stop restores the scene) unless Keep is pressed.
+static void drawInspectorLiveData(u32 eid, u32 archID)
+{
+    if (!inspectorSection("Data (live)", NULL)) return;
+
+    u32 row = liveRowOfEntity(archID, eid);
+    if (row == (u32)-1)
+    {
+        inspectorHelp("This entity is not running in its archetype (no game system, or it was not added).");
+        return;
+    }
+    Archetype *arch = &g_ecsArchetypes[archID];
+    void **fields = getArchetypeFields(arch, 0);
+    if (!fields || !arch->layout) return;
+
+    const c8 *KEEP_TEXT = "Keep";
+    f32 keepWidth = ImGui::CalcTextSize(KEEP_TEXT).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+    for (u32 f = 0; f < arch->layout->count; f++)
+    {
+        const c8 *fieldName = arch->layout->fields[f].name;
+        u32 size = arch->layout->fields[f].size;
+        void *value = (u8 *)fields[f] + (u64)size * row;
+        ImGui::PushID((int)(5000 + f));
+        if (fieldValuesIsEngineField(fieldName))
+        {
+            // Store ids (slot / gen) and Alive: the engine's, read only.
+            if (!drawStoreIdField(fieldName, size, value))
+            {
+                inspectorLabel(fieldName);
+                ImGui::TextDisabled("%u bytes (engine field)", size);
+            }
+            ImGui::PopID();
+            continue;
+        }
+
+        const c8 *type = archetypeFieldType(archID, fieldName);
+        inspectorLabel(fieldName);
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - keepWidth - ImGui::GetStyle().ItemSpacing.x);
+        drawTypedValueWidget(type, value, size);
+        ImGui::SameLine();
+        if (ImGui::Button(KEEP_TEXT))
+            entityDataKeepLiveValue(eid, fieldName, type, value, size);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Save this value into the entity's Data, so it stays after Stop.");
+        ImGui::PopID();
+    }
+    inspectorHelp("Changes here go straight into the running game. Stop puts the saved Data back; "
+                  "press Keep to save a value.");
+}
+
+// The "Data" section of an entity with an archetype: saved values in edit mode, the running
+// row in play mode.
+static void drawInspectorEntityData(u32 eid)
+{
+    if (!archetypeIDs) return;
+    u32 archID = archetypeIDs[eid];
+    if (archID >= g_archRegistry.count) return;
+
+    if (g_gameRunning)
+        drawInspectorLiveData(eid, archID);
+    else
+        drawInspectorSavedData(eid, archID);
 }
 
 // Collapsed by default: the raw data behind every control above.
@@ -6977,6 +7378,7 @@ static void drawInspectorWindow()
             if (sceneCameraFlags && sceneCameraFlags[eid])  drawInspectorSceneCamera(eid);
             drawInspectorAddMenu(eid);
             drawInspectorArchetype(eid);
+            drawInspectorEntityData(eid);
             drawInspectorAdvanced(eid);
         }
         break;
@@ -8191,7 +8593,19 @@ static void drawRuntimeEntitiesTab(void)
 static const c8 *PLAY_SNAPSHOT_PATH = "__play_snapshot__.drsc";
 static b8 g_hasPlaySnapshot = false;
 
+static b8 saveEditorSceneTo(const c8 *fullPath);
+
 static void snapshotScene()
+{
+    c8 fullPath[MAX_PATH_LENGTH];
+    snprintf(fullPath, sizeof(fullPath), "%s/%s", hubProjectDir, PLAY_SNAPSHOT_PATH);
+    g_hasPlaySnapshot = saveEditorSceneTo(fullPath);
+    if (!g_hasPlaySnapshot)
+        WARN("Failed to snapshot scene before play");
+}
+
+// The live scene (entities and materials) to a scene file. Used by the play snapshot and the self-test.
+static b8 saveEditorSceneTo(const c8 *fullPath)
 {
     SceneData sd = {0};
     sd.archetypeCount = 1;
@@ -8205,12 +8619,7 @@ static void snapshotScene()
     sd.materials     = resources->materialBuffer;
     editorLendSceneTexRefs(&sd);
     syncSceneArchetypeHashesFromIDs();
-
-    c8 fullPath[MAX_PATH_LENGTH];
-    snprintf(fullPath, sizeof(fullPath), "%s/%s", hubProjectDir, PLAY_SNAPSHOT_PATH);
-    g_hasPlaySnapshot = saveScene(fullPath, &sd);
-    if (!g_hasPlaySnapshot)
-        WARN("Failed to snapshot scene before play");
+    return saveScene(fullPath, &sd);
 }
 
 static void restoreSnapshot()
@@ -8360,6 +8769,7 @@ void doBuildAndRun()
 
     // snapshot the current scene so we can restore it when play stops
     snapshotScene();
+    g_keptValueCount = 0;   // Keep presses belong to one run
 
     startGameCameraAtSceneCamera();
 
@@ -8444,6 +8854,9 @@ void doStopGame()
     Camera editorCam = sceneCam;
     restoreSnapshot();
     sceneCam = editorCam;
+    // After the restore, or it would overwrite them. Part of the post-Stop state, so not an
+    // undo entry of their own.
+    entityDataApplyKeptValues();
     g_entitiesTabRequest = ENTITIES_TAB_SCENE;   // the runtime list is empty now
     INFO("Game stopped");
 }
@@ -8863,6 +9276,186 @@ static void selfTestUndoRedo(u32 frame, u32 framePlay, u32 frameStart)
     }
 }
 
+// Entity data values (the Inspector's "Data" section), through the calls its widgets make:
+// entityDataSetValue (an edit-mode row), the live row pointer (a "Data (live)" row) and
+// entityDataKeepLiveValue (its Keep button). Separate from the picture steps; every check logs
+// INFO when it holds and ERROR when it does not.
+struct SelfTestDataFrames
+{
+    u32 set;          // edit mode: set Health and Speed
+    u32 picture;      // edit mode: Inspector scrolled to Data, whole-window picture
+    u32 liveRead;     // play: the row must hold the set values
+    u32 liveChange;   // play: Health changed live, Speed changed live and kept
+    u32 liveCheck;    // play: the row must hold the live values
+    u32 afterStop;    // edit mode again (Stop is selfTestUndoRedo's first step)
+    u32 undoStart;    // edit mode: one value edit, undo, redo, save, picture
+};
+
+static const u32  SELFTEST_HEALTH      = 150;
+static const f32  SELFTEST_SPEED       = 6.5f;
+static const u32  SELFTEST_HEALTH_LIVE = 42;
+static const f32  SELFTEST_SPEED_KEPT  = 9.25f;
+static const u32  SELFTEST_HEALTH_UNDO = 300;
+static const u32  SELFTEST_DATA_FRAMES = 12;   // frames the undo part needs
+
+// Reads a saved value of the entity; false when it has none of that size.
+static b8 selfTestSavedValue(u32 eid, const c8 *fieldName, void *out, u32 size)
+{
+    const u8 *block = entityDataBlock(eid);
+    FieldValueList list;
+    c8 why[128];
+    if (!block || !fieldValuesParse(block, &list, why, sizeof(why))) return false;
+    const FieldValueInfo *info = fieldValuesFind(&list, fieldName);
+    if (!info || info->size != size) return false;
+    memcpy(out, block + info->offset, size);
+    return true;
+}
+
+// The live row's Health and Speed; false when the entity has no running row with them.
+static b8 selfTestLiveValues(u32 archID, u32 eid, u32 **health, f32 **speed)
+{
+    u32 healthSize = 0;
+    u32 speedSize  = 0;
+    *health = (u32 *)liveFieldValue(archID, eid, "Health", &healthSize);
+    *speed  = (f32 *)liveFieldValue(archID, eid, "Speed", &speedSize);
+    return *health && *speed && healthSize == sizeof(u32) && speedSize == sizeof(f32);
+}
+
+static void selfTestEntityData(u32 frame, u32 eid, const SelfTestDataFrames *at, const c8 *outDir)
+{
+    static u8  blockBeforeEdit[SCENE_FIELD_VALUES_SIZE];
+    static u8  blockAfterEdit[SCENE_FIELD_VALUES_SIZE];
+    static u32 historyBeforeEdit = 0;
+
+    if (eid == NO_ENTITY || eid >= entityCount || !archetypeIDs) return;
+    u32 archID = archetypeIDs[eid];
+    if (archID >= g_archRegistry.count)
+    {
+        if (frame == at->set) ERROR("selftest: data: the Player entity has no archetype");
+        return;
+    }
+
+    if (frame == at->set)
+    {
+        const c8 *healthType = archetypeFieldType(archID, "Health");
+        const c8 *speedType  = archetypeFieldType(archID, "Speed");
+        INFO("selftest: data: Player fields Health is '%s', Speed is '%s' (from the header)", healthType, speedType);
+        if (strcmp(healthType, "u32") != 0 || strcmp(speedType, "f32") != 0)
+            ERROR("selftest: data: expected Health u32 and Speed f32");
+        u32 health = SELFTEST_HEALTH;
+        f32 speed  = SELFTEST_SPEED;
+        b8 ok = entityDataSetValue(eid, "Health", healthType, &health, sizeof(health))
+             && entityDataSetValue(eid, "Speed", speedType, &speed, sizeof(speed));
+        if (ok) INFO("selftest: data: set Health %u and Speed %.2f on the Player in edit mode", health, speed);
+        else    ERROR("selftest: data: setting Health and Speed failed");
+        selfTestScrollInspector(1.0f);
+    }
+    if (frame == at->picture)
+    {
+        g_selfTestWindowShotName = "selftest_window_data_edit.bmp";
+        selfTestScrollInspector(0.0f);   // the next pictures expect the top
+    }
+
+    if (frame == at->liveRead || frame == at->liveCheck)
+    {
+        u32 *health = nullptr;
+        f32 *speed  = nullptr;
+        if (!selfTestLiveValues(archID, eid, &health, &speed))
+        {
+            ERROR("selftest: data: the Player has no running row with Health and Speed");
+            return;
+        }
+        b8 isRead = (frame == at->liveRead);
+        u32 wantHealth = isRead ? SELFTEST_HEALTH : SELFTEST_HEALTH_LIVE;
+        f32 wantSpeed  = isRead ? SELFTEST_SPEED  : SELFTEST_SPEED_KEPT;
+        const c8 *what = isRead ? "at play start" : "after the live change";
+        if (*health == wantHealth && *speed == wantSpeed)
+            INFO("selftest: data: archetype row %s: Health %u, Speed %.2f (as expected)", what, *health, *speed);
+        else
+            ERROR("selftest: data: archetype row %s: Health %u, Speed %.2f, expected %u and %.2f",
+                  what, *health, *speed, wantHealth, wantSpeed);
+    }
+    if (frame == at->liveChange)
+    {
+        u32 *health = nullptr;
+        f32 *speed  = nullptr;
+        if (!selfTestLiveValues(archID, eid, &health, &speed)) return;   // liveRead logged it
+        *health = SELFTEST_HEALTH_LIVE;   // what a "Data (live)" widget writes
+        *speed  = SELFTEST_SPEED_KEPT;
+        entityDataKeepLiveValue(eid, "Speed", archetypeFieldType(archID, "Speed"), speed, sizeof(f32));
+        INFO("selftest: data: live Health set to %u (not kept), Speed to %.2f (kept)",
+             SELFTEST_HEALTH_LIVE, SELFTEST_SPEED_KEPT);
+    }
+
+    if (frame == at->afterStop)
+    {
+        u32 health = 0;
+        f32 speed  = 0.0f;
+        b8 have = selfTestSavedValue(eid, "Health", &health, sizeof(health))
+               && selfTestSavedValue(eid, "Speed", &speed, sizeof(speed));
+        if (have && health == SELFTEST_HEALTH && speed == SELFTEST_SPEED_KEPT)
+            INFO("selftest: data: after Stop the saved Health is %u again (live change gone), Speed %.2f (kept)",
+                 health, speed);
+        else
+            ERROR("selftest: data: after Stop saved Health %u, Speed %.2f; expected %u and %.2f",
+                  health, speed, SELFTEST_HEALTH, SELFTEST_SPEED_KEPT);
+    }
+
+    if (frame < at->undoStart) return;
+    u32 step = frame - at->undoStart;
+    if (step == 0)
+    {
+        currentInspectorState = ENTITY_VIEW;
+        inspectorEntityID     = eid;
+        memcpy(blockBeforeEdit, entityDataBlock(eid), SCENE_FIELD_VALUES_SIZE);
+        historyBeforeEdit = changesHistory()->historyCount;
+        u32 health = SELFTEST_HEALTH_UNDO;
+        entityDataSetValue(eid, "Health", archetypeFieldType(archID, "Health"), &health, sizeof(health));
+        memcpy(blockAfterEdit, entityDataBlock(eid), SCENE_FIELD_VALUES_SIZE);
+    }
+    if (step == 2)
+    {
+        const UndoHistory *h = changesHistory();
+        if (h->historyCount == historyBeforeEdit + 1)
+            INFO("selftest: data: one value edit is one undo entry: %s", h->history[h->historyCount - 1].label);
+        else
+            ERROR("selftest: data: a value edit made %u undo entries, expected 1", h->historyCount - historyBeforeEdit);
+        changesUndo();
+    }
+    if (step == 3)
+    {
+        if (memcmp(entityDataBlock(eid), blockBeforeEdit, SCENE_FIELD_VALUES_SIZE) == 0)
+            INFO("selftest: data: undo put the entity's data back byte for byte");
+        else
+            ERROR("selftest: data: after undo the entity's data differs from before the edit");
+        changesRedo();
+    }
+    if (step == 4)
+    {
+        u32 health = 0;
+        selfTestSavedValue(eid, "Health", &health, sizeof(health));
+        if (memcmp(entityDataBlock(eid), blockAfterEdit, SCENE_FIELD_VALUES_SIZE) == 0 && health == SELFTEST_HEALTH_UNDO)
+            INFO("selftest: data: redo put Health %u back byte for byte", health);
+        else
+            ERROR("selftest: data: after redo Health is %u, expected %u", health, SELFTEST_HEALTH_UNDO);
+
+        // A scene file with these values, for the standalone game check. In the output folder,
+        // not the project: the self-test never saves into the project.
+        c8 path[MAX_PATH_LENGTH];
+        snprintf(path, sizeof(path), "%s/selftest_data.drsc", outDir);
+        if (saveEditorSceneTo(path)) INFO("selftest: data: scene with values saved to %s", path);
+        else                         ERROR("selftest: data: could not save %s", path);
+        currentInspectorState = ENTITY_VIEW;
+        inspectorEntityID     = eid;
+        ImGui::SetWindowFocus("Inspector");
+    }
+    // Scrolled on several frames: the Inspector's scroll range is only right once it has been
+    // drawn in front again.
+    if (step >= 5 && step <= 7) selfTestScrollInspector(1.0f);
+    if (step == 9)  g_selfTestWindowShotName = "selftest_window_data_after_stop.bmp";
+    if (step == 10) selfTestScrollInspector(0.0f);
+}
+
 // GPU self-test, switched on by DRUID_EDITOR_SELFTEST_GPU=1: four lights in the scene, one
 // viewport picture per debug view in edit mode and again in play mode, GPU pass times and
 // GPU object labels in the log.
@@ -9169,7 +9762,17 @@ static void editorSelfTestTick(void)
     // and finish before the undo test stops the game, so no two steps share a frame.
     const u32 FRAME_VIEWS_PLAY     = FRAME_PLAY_END + 4;
     const u32 FRAME_UNDO_TEST      = FRAME_VIEWS_PLAY + viewBlock;  // Stop, then undo / redo checks (selfTestUndoRedo)
-    const u32 FRAME_RESIZE         = FRAME_UNDO_TEST + 42;  // optional (selfTestResizeBlock)
+    // Entity data values (selfTestEntityData): set before the Player pictures, read and changed
+    // just before the play pictures, checked after Stop, then its own undo part.
+    SelfTestDataFrames dataFrames;
+    dataFrames.set        = 39;
+    dataFrames.picture    = 42;
+    dataFrames.liveRead   = FRAME_PLAY_SHOT - 4;
+    dataFrames.liveChange = FRAME_PLAY_SHOT - 3;
+    dataFrames.liveCheck  = FRAME_PLAY_SHOT - 2;
+    dataFrames.afterStop  = FRAME_UNDO_TEST + 1;
+    dataFrames.undoStart  = FRAME_UNDO_TEST + 42;
+    const u32 FRAME_RESIZE         = dataFrames.undoStart + SELFTEST_DATA_FRAMES;  // optional (selfTestResizeBlock)
     const u32 FRAME_EXIT           = FRAME_RESIZE + (g_selfTestResize ? SELFTEST_RESIZE_BLOCK_FRAMES : 0);
 
     if (frame == FRAME_BUILD_SCENE)
@@ -9366,6 +9969,7 @@ static void editorSelfTestTick(void)
         selfTestLogRenderTargets();
     }
     selfTestUndoRedo(frame, FRAME_PLAY, FRAME_UNDO_TEST);
+    selfTestEntityData(frame, playerEntity, &dataFrames, outDir);
     selfTestResizeBlock(frame, FRAME_RESIZE, outDir);
     if (frame == FRAME_EXIT)
     {
