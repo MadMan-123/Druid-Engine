@@ -198,6 +198,13 @@ void reloadProjectResources();
 void editorAdoptSceneTexRefs(SceneData *sd);
 void editorLendSceneTexRefs(SceneData *sd);
 
+// Load a scene file into the editor, replacing the current scene (Load Scene).
+void editorLoadSceneFile(const c8 *filePath);
+
+// Refresh the Inspector's rotation boxes from the selected entity's rotation,
+// after something other than the Inspector changed it (undo, redo).
+void editorRefreshInspectorRotation(void);
+
 // Load the project skybox if present, otherwise fall back to defaults.
 void loadPreferredSkybox();
 
