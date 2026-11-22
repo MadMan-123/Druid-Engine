@@ -84,6 +84,17 @@ extern Material* materials;
 extern f32 yaw;
 extern f32 currentPitch;
 
+// Editor camera fly speed, in units per second. Each mouse-wheel notch over the
+// Viewport multiplies it (see cameraSpeedFromWheel), so one notch feels the same
+// in a tiny scene and in a huge one. The default crosses the 20 unit default
+// floor in a couple of seconds.
+static const f32 CAM_SPEED_DEFAULT = 8.0f;
+static const f32 CAM_SPEED_MIN     = 0.05f;
+static const f32 CAM_SPEED_MAX     = 500.0f;
+static const f32 CAM_SPEED_STEP    = 1.25f;   // speed multiplier per wheel notch
+extern f32 camMoveSpeed;
+void cameraSpeedFromWheel(f32 wheelNotches);
+
 extern b8 canMoveViewPort;
 extern b8 g_runtimeFreeView;
 extern b8 manipulateTransform;
@@ -129,7 +140,7 @@ extern u32 inspectorEntityID;
 extern ManipulateTransformState manipulateState;
 extern const c8** consoleLines;
 // Application lifecycle hooks implemented for the Editor
-void processInput(void* appData);
+void editorProcessInput(void* appData);
 void init();
 void update(f32 dt);
 void render(f32 dt);
@@ -167,6 +178,8 @@ void remapSceneArchetypeIDsFromHashes();
 
 // Sync the editor camera from the designated scene-camera entity, if present.
 void applySceneCameraEntityToSceneCam();
+// Puts the editor camera at its start position, above the origin looking slightly down.
+void resetEditorCamera();
 
 // Release material registry GPU resources (preview FBO, GBuffer, sphere mesh).
 void shutdownMaterialRegistry();
@@ -177,6 +190,13 @@ void buildShaderSourceTable(const c8 *resDir);
 
 // Reload all project resources (new assets + force-recompile all shaders).
 void reloadProjectResources();
+
+// The open scene's material texture names (SceneData.texRefs) live for the whole session.
+// Adopt: call where a loaded scene's materials are copied into resources->materialBuffer;
+// takes sd's texRefs and frees the previous scene's.
+// Lend: call on a SceneData about to be saved, so slots whose texture is not loaded keep their name.
+void editorAdoptSceneTexRefs(SceneData *sd);
+void editorLendSceneTexRefs(SceneData *sd);
 
 // Load the project skybox if present, otherwise fall back to defaults.
 void loadPreferredSkybox();
@@ -189,3 +209,7 @@ void destroyMultiFBOs();
 void renderFBOToScreen(u32 fboIndex, u32 shaderProgram);
 
 void modelThumbsClear();
+
+// Self-test only: saves the whole window after ImGui has drawn it, if the
+// self-test asked for a picture this frame. Call right after RenderDrawData.
+void editorSelfTestCaptureWindow(void);

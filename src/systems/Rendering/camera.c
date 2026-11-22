@@ -5,10 +5,32 @@ Mat4 getViewProjection(const Camera* camera)
     Vec3 forward = quatTransform(camera->orientation, v3Forward);
     Vec3 up = quatTransform(camera->orientation, v3Up);
     Vec3 target = v3Add(camera->pos, forward);
-    
+
     Mat4 view = mat4LookAt(camera->pos, target, up);
-    
+
     return mat4Mul(camera->projection, view);
+}
+
+PhysRay cameraScreenPointToRay(const Camera *camera, Vec2 screenPos, f32 screenWidth, f32 screenHeight)
+{
+    // Pixel -> NDC. Y is flipped: screen space is top-left origin/Y-down,
+    // NDC is bottom-left origin/Y-up.
+    f32 ndcX = (2.0f * screenPos.x / screenWidth)  - 1.0f;
+    f32 ndcY = 1.0f - (2.0f * screenPos.y / screenHeight);
+
+    Mat4 invViewProj = mat4Inverse(getViewProjection(camera));
+
+    Vec4 nearWorld = mat4TransformVec4(invViewProj, (Vec4){ ndcX, ndcY, -1.0f, 1.0f });
+    Vec4 farWorld  = mat4TransformVec4(invViewProj, (Vec4){ ndcX, ndcY,  1.0f, 1.0f });
+
+    Vec3 nearPos = v3Scale((Vec3){ nearWorld.x, nearWorld.y, nearWorld.z }, 1.0f / nearWorld.w);
+    Vec3 farPos  = v3Scale((Vec3){ farWorld.x,  farWorld.y,  farWorld.z  }, 1.0f / farWorld.w);
+
+    PhysRay ray;
+    ray.origin      = nearPos;
+    ray.direction    = v3Norm(v3Sub(farPos, nearPos));
+    ray.maxDistance  = camera->farClip - camera->nearClip;
+    return ray;
 }
 Mat4 getView(const Camera* camera, b8 removeTranslation) 
 {

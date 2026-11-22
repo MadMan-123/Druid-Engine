@@ -32,12 +32,18 @@ target_link_libraries(editor PRIVATE
 )
 
 # Post-build: copy DLLs to output directory
+# libdruid.dll in particular MUST be kept in lockstep with editor.exe — a stale
+# copy here silently links against an old Application struct layout at
+# runtime (different field offsets), causing state writes (e.g. app->state =
+# EXIT) and other struct fields to appear to do nothing instead of a link/load
+# error. Always copy it on every editor build, not just when druid rebuilds.
 add_custom_command(TARGET editor POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_SOURCE_DIR}/deps/glew32.dll"
+        $<TARGET_FILE:druid>
         $<TARGET_FILE_DIR:editor>
+    # Same runtime DLL list the engine copies into bin/ (root CMakeLists.txt).
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_SOURCE_DIR}/deps/SDL3.dll"
+        ${DRUID_RUNTIME_DLLS}
         $<TARGET_FILE_DIR:editor>
 )
 

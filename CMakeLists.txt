@@ -71,6 +71,25 @@ target_link_libraries(druid PUBLIC
 # Optional: Enable compile_commands.json generation
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Every DLL libdruid.dll needs at load time goes next to it in bin/.
+# Without the compiler's own runtime DLLs here, a game only starts when the
+# right copies happen to be first on PATH; a wrong libstdc++-6.dll (Git ships
+# one) gives "Entry Point Not Found" at launch.
+# deps/libassimp-6.dll must be the build for THIS toolchain (MSYS2 ucrt64:
+# pacman -S mingw-w64-ucrt-x86_64-assimp).
+get_filename_component(TOOLCHAIN_BIN "${CMAKE_C_COMPILER}" DIRECTORY)
+set(DRUID_RUNTIME_DLLS
+    "${CMAKE_SOURCE_DIR}/deps/libassimp-6.dll"
+    "${CMAKE_SOURCE_DIR}/deps/glew32.dll"
+    "${CMAKE_SOURCE_DIR}/deps/SDL3.dll"
+    "${TOOLCHAIN_BIN}/libstdc++-6.dll"      # Assimp and C++ game code
+    "${TOOLCHAIN_BIN}/libgcc_s_seh-1.dll"
+    "${TOOLCHAIN_BIN}/libwinpthread-1.dll"
+    "${TOOLCHAIN_BIN}/libgomp-1.dll"        # OpenMP, used by the renderer
+    "${TOOLCHAIN_BIN}/libminizip-1.dll"     # Assimp
+    "${TOOLCHAIN_BIN}/zlib1.dll"            # Assimp
+    "${TOOLCHAIN_BIN}/libbz2-1.dll"         # minizip
+)
 # Add Editor as a subdirectory if it's a separate project
 add_subdirectory(Editor)
 # Add a custom clean target to wipe CMake config
@@ -83,7 +102,7 @@ add_custom_target(clean_cache
 
 add_custom_command(TARGET druid POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "${CMAKE_SOURCE_DIR}/deps/libassimp-6.dll"
-    "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/libassimp-6.dll"
+    ${DRUID_RUNTIME_DLLS}
+    "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
 )
 

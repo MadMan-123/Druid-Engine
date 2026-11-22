@@ -23,9 +23,6 @@ static i32 selectedProjectIdx  = -1;
 static c8  statusMsg[MAX_PATH_LENGTH] = "";
 static f32   statusTimer                = 0.0f;
 
-static SDL_Event hubEvnt;
-
-
 static void setStatus(const c8 *msg)
 {
     strncpy(statusMsg, msg, sizeof(statusMsg) - 1);
@@ -156,27 +153,177 @@ static void removeFromSaved(i32 idx)
 }
 
 
+// Self-contained pump: polls and forwards SDL events directly within this
+// module rather than through druid.dll's shared processInput()/onInputEvent
+// callback indirection. Kept this way after the real bug (a stale
+// Editor/bin/libdruid.dll silently mismatching the Application struct layout
+// editor.exe was built against — see the POST_BUILD fix in
+// Editor/CMakeLists.txt) turned out to also explain the driver-level hang
+// this replaced; a self-contained pump is simpler and avoids depending on a
+// struct shared across the DLL boundary for anything but init/update/render.
+static SDL_Event s_hubEvnt;
 void hubProcessInput(void *appData)
 {
     Application *app = (Application *)appData;
     SDL_PumpEvents();
-    while (SDL_PollEvent(&hubEvnt))
+    while (SDL_PollEvent(&s_hubEvnt))
     {
-        ImGui_ImplSDL3_ProcessEvent(&hubEvnt);
-        if (hubEvnt.type == SDL_EVENT_QUIT)
+        if (ImGui::GetCurrentContext())
+            ImGui_ImplSDL3_ProcessEvent(&s_hubEvnt);
+        if (s_hubEvnt.type == SDL_EVENT_QUIT)
             app->state = EXIT;
     }
+}
+
+// Turns a web-style colour (0xRRGGBB) into an ImGui colour.
+static ImVec4 themeColour(u32 hex, f32 alpha)
+{
+    f32 r = (f32)((hex >> 16) & 0xFF) / 255.0f;
+    f32 g = (f32)((hex >> 8) & 0xFF) / 255.0f;
+    f32 b = (f32)(hex & 0xFF) / 255.0f;
+    return ImVec4(r, g, b, alpha);
+}
+
+void applyEditorTheme()
+{
+    // ---- Palette ----------------------------------------------------------
+    // A dark terminal look: near-black panels, soft grey text, one green accent.
+    // Change the look of the whole editor by editing these values.
+    const u32 BG_DEEP    = 0x0B0D10;   // menu bar, title bars, unselected tabs
+    const u32 BG_PANEL   = 0x111418;   // panel background
+    const u32 BG_FIELD   = 0x1B1F25;   // text boxes, sliders, buttons, section headers
+    const u32 BG_HOVER   = 0x262B33;   // the above when the mouse is over it
+    const u32 BG_ACTIVE  = 0x323843;   // the above while pressed
+    const u32 BORDER     = 0x242932;
+    const u32 TEXT       = 0xC5CAD1;   // soft grey, not white
+    const u32 TEXT_DIM   = 0x6F7783;
+    const u32 ACCENT     = 0x6CC28A;   // terminal green: ticks, sliders, the open tab's line
+    const u32 ACCENT_DIM = 0x2C4A3A;   // selected rows
+
+    // ---- Font -------------------------------------------------------------
+    // A fixed-width coding font, for the terminal feel. The first file that
+    // exists is used. If none do, ImGui falls back to its built-in font.
+    const c8 *FONT_PATHS[] = {
+        "C:/Windows/Fonts/CascadiaMono.ttf",
+        "C:/Windows/Fonts/consola.ttf",
+    };
+    const u32 FONT_PATH_COUNT = sizeof(FONT_PATHS) / sizeof(FONT_PATHS[0]);
+    const f32 FONT_SIZE = 15.0f;
+    ImGuiIO &io = ImGui::GetIO();
+    for (u32 i = 0; i < FONT_PATH_COUNT; i++)
+    {
+        if (!fileExists(FONT_PATHS[i])) continue;
+        io.Fonts->AddFontFromFileTTF(FONT_PATHS[i], FONT_SIZE);
+        break;
+    }
+
+    // ---- Shape and spacing --------------------------------------------------
+    // Roomy and slightly rounded, so it reads as modern, not boxy.
+    ImGui::StyleColorsDark();   // start from the defaults, then override
+    ImGuiStyle &style = ImGui::GetStyle();
+    style.WindowPadding     = ImVec2(10.0f, 10.0f);
+    style.FramePadding      = ImVec2(8.0f, 4.0f);
+    style.ItemSpacing       = ImVec2(8.0f, 6.0f);
+    style.ItemInnerSpacing  = ImVec2(6.0f, 4.0f);
+    style.IndentSpacing     = 16.0f;
+    style.ScrollbarSize     = 12.0f;
+    style.GrabMinSize       = 10.0f;
+    style.WindowRounding    = 4.0f;
+    style.ChildRounding     = 3.0f;
+    style.FrameRounding     = 3.0f;
+    style.PopupRounding     = 4.0f;
+    style.ScrollbarRounding = 6.0f;
+    style.GrabRounding      = 3.0f;
+    style.TabRounding       = 3.0f;
+    style.WindowBorderSize  = 1.0f;
+    style.FrameBorderSize   = 0.0f;
+    style.PopupBorderSize   = 1.0f;
+    style.SeparatorTextBorderSize = 1.0f;
+    style.WindowMenuButtonPosition = ImGuiDir_None;   // hides the small arrow on every tab bar
+
+    // ---- Colours ------------------------------------------------------------
+    ImVec4 *c = style.Colors;
+    c[ImGuiCol_Text]                 = themeColour(TEXT, 1.0f);
+    c[ImGuiCol_TextDisabled]         = themeColour(TEXT_DIM, 1.0f);
+    c[ImGuiCol_WindowBg]             = themeColour(BG_PANEL, 1.0f);
+    c[ImGuiCol_ChildBg]              = themeColour(BG_PANEL, 0.0f);
+    c[ImGuiCol_PopupBg]              = themeColour(BG_DEEP, 0.98f);
+    c[ImGuiCol_Border]               = themeColour(BORDER, 1.0f);
+    c[ImGuiCol_BorderShadow]         = themeColour(BG_DEEP, 0.0f);
+
+    c[ImGuiCol_FrameBg]              = themeColour(BG_FIELD, 1.0f);
+    c[ImGuiCol_FrameBgHovered]       = themeColour(BG_HOVER, 1.0f);
+    c[ImGuiCol_FrameBgActive]        = themeColour(BG_ACTIVE, 1.0f);
+
+    c[ImGuiCol_TitleBg]              = themeColour(BG_DEEP, 1.0f);
+    c[ImGuiCol_TitleBgActive]        = themeColour(BG_DEEP, 1.0f);
+    c[ImGuiCol_TitleBgCollapsed]     = themeColour(BG_DEEP, 1.0f);
+    c[ImGuiCol_MenuBarBg]            = themeColour(BG_DEEP, 1.0f);
+
+    c[ImGuiCol_ScrollbarBg]          = themeColour(BG_PANEL, 0.0f);
+    c[ImGuiCol_ScrollbarGrab]        = themeColour(BG_HOVER, 1.0f);
+    c[ImGuiCol_ScrollbarGrabHovered] = themeColour(BG_ACTIVE, 1.0f);
+    c[ImGuiCol_ScrollbarGrabActive]  = themeColour(ACCENT_DIM, 1.0f);
+
+    c[ImGuiCol_CheckMark]            = themeColour(ACCENT, 1.0f);
+    c[ImGuiCol_SliderGrab]           = themeColour(ACCENT, 0.55f);
+    c[ImGuiCol_SliderGrabActive]     = themeColour(ACCENT, 1.0f);
+
+    c[ImGuiCol_Button]               = themeColour(BG_FIELD, 1.0f);
+    c[ImGuiCol_ButtonHovered]        = themeColour(BG_HOVER, 1.0f);
+    c[ImGuiCol_ButtonActive]         = themeColour(ACCENT_DIM, 1.0f);
+
+    // ImGui uses these three for both section headers and selected list rows,
+    // so both get the same dim green. They cannot be coloured separately here.
+    c[ImGuiCol_Header]               = themeColour(ACCENT_DIM, 0.55f);
+    c[ImGuiCol_HeaderHovered]        = themeColour(ACCENT_DIM, 0.80f);
+    c[ImGuiCol_HeaderActive]         = themeColour(ACCENT_DIM, 1.0f);
+
+    c[ImGuiCol_Separator]            = themeColour(BORDER, 1.0f);
+    c[ImGuiCol_SeparatorHovered]     = themeColour(ACCENT_DIM, 1.0f);
+    c[ImGuiCol_SeparatorActive]      = themeColour(ACCENT, 1.0f);
+    c[ImGuiCol_ResizeGrip]           = themeColour(BG_HOVER, 0.0f);
+    c[ImGuiCol_ResizeGripHovered]    = themeColour(ACCENT_DIM, 0.8f);
+    c[ImGuiCol_ResizeGripActive]     = themeColour(ACCENT, 1.0f);
+
+    // Tabs: the open tab matches the panel under it, with a green line on top.
+    c[ImGuiCol_Tab]                       = themeColour(BG_DEEP, 1.0f);
+    c[ImGuiCol_TabHovered]                = themeColour(BG_HOVER, 1.0f);
+    c[ImGuiCol_TabSelected]               = themeColour(BG_PANEL, 1.0f);
+    c[ImGuiCol_TabSelectedOverline]       = themeColour(ACCENT, 1.0f);
+    c[ImGuiCol_TabDimmed]                 = themeColour(BG_DEEP, 1.0f);
+    c[ImGuiCol_TabDimmedSelected]         = themeColour(BG_PANEL, 1.0f);
+    c[ImGuiCol_TabDimmedSelectedOverline] = themeColour(BORDER, 1.0f);
+
+    c[ImGuiCol_DockingPreview]       = themeColour(ACCENT, 0.30f);
+    c[ImGuiCol_DockingEmptyBg]       = themeColour(BG_DEEP, 1.0f);
+
+    c[ImGuiCol_TableHeaderBg]        = themeColour(BG_FIELD, 1.0f);
+    c[ImGuiCol_TableBorderStrong]    = themeColour(BORDER, 1.0f);
+    c[ImGuiCol_TableBorderLight]     = themeColour(BORDER, 0.6f);
+    c[ImGuiCol_TableRowBg]           = themeColour(BG_PANEL, 0.0f);
+    c[ImGuiCol_TableRowBgAlt]        = themeColour(BG_FIELD, 0.35f);
+
+    c[ImGuiCol_TextSelectedBg]       = themeColour(ACCENT_DIM, 0.9f);
+    c[ImGuiCol_DragDropTarget]       = themeColour(ACCENT, 0.9f);
+    c[ImGuiCol_NavCursor]            = themeColour(ACCENT, 1.0f);
+    c[ImGuiCol_ModalWindowDimBg]     = themeColour(BG_DEEP, 0.6f);
 }
 
 void hubStart()
 {
     loadConfig();
 
+    // Unlike the editor, the hub never had a vsync/frame-rate cap — it was
+    // spinning as fast as the CPU/GPU allowed, hammering SwapBuffers and the
+    // per-frame GPU timer queries uncapped. Cap it like a normal UI screen.
+    setVSync(1);
+
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    ImGui::StyleColorsDark();
+    applyEditorTheme();
 
     ImGui_ImplSDL3_InitForOpenGL(display->sdlWindow,
                                  display->glContext);

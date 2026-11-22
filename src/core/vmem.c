@@ -77,6 +77,8 @@ static const MemArenaID tagToArena[MEM_TAG_MAX] = {
     MEM_ARENA_RENDERER,   // MODEL
     MEM_ARENA_RENDERER,   // GEOMETRY_BUFFER
     MEM_ARENA_GENERAL,    // AUDIO
+    MEM_ARENA_GENERAL,
+
 };
 
 //=====================================================================================================================
@@ -355,7 +357,8 @@ static const c8 *tagNames[MEM_TAG_MAX] = {
     "GAME",
     "MODEL",
     "GEOMETRY_BUFFER",
-    "AUDIO"
+    "AUDIO",
+    "APPLICATION"
 };
 
 static const c8 *arenaNames[MEM_ARENA_COUNT] = {

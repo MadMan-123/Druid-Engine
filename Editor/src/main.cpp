@@ -9,19 +9,48 @@
 #include <druid.h>
 #include <iostream>
 
-static SDL_Event evnt;
 static b8 g_quitRequested = false;
 Mesh *cubeMesh = nullptr;
 u32 shader = 0;
 
 f32 yaw = 0;
 f32 currentPitch = 0;
-f32 camMoveSpeed = 1.0f;
+f32 camMoveSpeed = CAM_SPEED_DEFAULT;
+
+// Positive notches speed the camera up, negative slow it down. Multiplying (not
+// adding) keeps the step proportional to the current speed.
+void cameraSpeedFromWheel(f32 wheelNotches)
+{
+    camMoveSpeed *= powf(CAM_SPEED_STEP, wheelNotches);
+    camMoveSpeed = clamp(camMoveSpeed, CAM_SPEED_MIN, CAM_SPEED_MAX);
+}
 static const f32 camRotateSpeed = 5.0f;
 static const u32 entityDefaultCount = 128;
 MaterialUniforms materialUniforms = {0};
 static u32 g_startupModelRefCount = 0;
 static c8 (*g_startupModelRefs)[MAX_NAME_SIZE] = nullptr;
+
+// Texture names of the open scene's materials (v6 scenes), indexed like resources->materialBuffer.
+// Kept for the whole session and lent to every saveScene, so a slot whose texture is not loaded
+// keeps its name instead of being saved empty or as whatever texture reuses its old handle.
+static u32 g_sceneTexRefCount = 0;
+static SceneTexRef *g_sceneTexRefs = nullptr;
+
+void editorAdoptSceneTexRefs(SceneData *sd)
+{
+    if (g_sceneTexRefs)
+        dfree(g_sceneTexRefs, sizeof(SceneTexRef) * g_sceneTexRefCount, MEM_TAG_SCENE);
+    g_sceneTexRefs     = sd->texRefs;
+    g_sceneTexRefCount = sd->texRefCount;
+    sd->texRefs     = nullptr;
+    sd->texRefCount = 0;
+}
+
+void editorLendSceneTexRefs(SceneData *sd)
+{
+    sd->texRefs     = g_sceneTexRefs;
+    sd->texRefCount = g_sceneTexRefCount;
+}
 
 Archetype sceneArchetype;
 c8 inputBoxBuffer[100];
@@ -124,43 +153,45 @@ void moveViewPortCamera(f32 dt)
     // apply user input to the camera
     moveCamera(dt);
     rotateCamera(dt);
-    
-    // Scroll wheel adjusts speed only while right-click-flying the camera
-    ImGuiIO &io = ImGui::GetIO();
-    if (io.MouseWheel != 0.0f && isMouseDown(SDL_BUTTON_RIGHT))
-    {
-        camMoveSpeed += io.MouseWheel * 0.5f;
-        camMoveSpeed = clamp(camMoveSpeed, 1.0f, 25.0f);
-    }
+    // The wheel is handled in drawViewportWindow (editor.cpp), not here: ImGui
+    // clears io.MouseWheel when a frame ends, so update() always sees 0.
 }
-void processInput(void *appData)
+// Self-contained pump (mirrors the hub's): polls and handles every SDL event
+// directly within this module. Deliberately NOT routed through the shared
+// druid.dll processInput()/onInputEvent callback indirection — that path was
+// found to trigger an NVIDIA-driver-level hang (main thread stuck inside
+// ImGui_ImplOpenGL3_RenderDrawData -> nvoglv64 -> GetExitCodeThread) when the
+// SDL_PollEvent drain running inside druid.dll called back into editor.exe
+// via a function pointer each event. Bisected by comparing against the hub,
+// which stopped hanging once it went back to polling SDL directly instead of
+// through druid.dll's processInput(). Root cause in the driver/CRT boundary
+// not fully understood; keeping the pump self-contained per-module avoids it.
+static SDL_Event s_editorEvnt;
+void editorProcessInput(void *appData)
 {
-    // void* should be Application
     Application *app = (Application *)appData;
-    // tell SDL to process events
-    SDL_PumpEvents();
 
-    while (SDL_PollEvent(&evnt)) // get and process events
+    SDL_PumpEvents();
+    while (SDL_PollEvent(&s_editorEvnt))
     {
-        // pass imgui events — guard against stale events arriving before init
         if (ImGui::GetCurrentContext())
-            ImGui_ImplSDL3_ProcessEvent(&evnt);
-        switch (evnt.type)
+            ImGui_ImplSDL3_ProcessEvent(&s_editorEvnt);
+
+        switch (s_editorEvnt.type)
         {
-        // if the quit event is triggered then change the state to exit
         case SDL_EVENT_QUIT:
-            g_quitRequested = true;
+            g_quitRequested = true; // editor wants to show a confirm/save prompt, not exit immediately
             break;
         case SDL_EVENT_GAMEPAD_ADDED:
-            checkForGamepadConnection(&evnt);
+            checkForGamepadConnection(&s_editorEvnt);
             break;
         case SDL_EVENT_GAMEPAD_REMOVED:
-            checkForGamepadRemoved(&evnt);
+            checkForGamepadRemoved(&s_editorEvnt);
             break;
         case SDL_EVENT_WINDOW_RESIZED:
         {
-            i32 w = evnt.window.data1;
-            i32 h = evnt.window.data2;
+            i32 w = s_editorEvnt.window.data1;
+            i32 h = s_editorEvnt.window.data2;
             if (w > 0 && h > 0)
             {
                 app->width  = (f32)w;
@@ -421,11 +452,18 @@ void init()
     {
         const char *base = SDL_GetBasePath();
         if (base)
-            snprintf(iniPath, sizeof(iniPath), "%simgui_editor.ini", base);
+            snprintf(iniPath, sizeof(iniPath), "%sdruid_editor_layout_v2.ini", base);
         else
-            snprintf(iniPath, sizeof(iniPath), "imgui_editor.ini");
+            snprintf(iniPath, sizeof(iniPath), "druid_editor_layout_v2.ini");
     }
     io.IniFilename = iniPath;
+    if (getenv("DRUID_EDITOR_SELFTEST"))
+    {
+        // Self-test: leave the saved layout alone, unless a COPY of one is named,
+        // to see how an old layout file comes out.
+        const c8 *testLayout = getenv("DRUID_EDITOR_SELFTEST_INI");
+        io.IniFilename = testLayout ? testLayout : NULL;
+    }
 
     io.ConfigFlags |=
         ImGuiConfigFlags_NavEnableKeyboard; // Enable Keyboard Controls
@@ -434,7 +472,7 @@ void init()
         ImGuiConfigFlags_NavEnableGamepad; // Enable Gamepad Controls
 
     // io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
-    ImGui::StyleColorsDark();
+    applyEditorTheme();
 
     // Initialize ImGui backends
     ImGui_ImplSDL3_InitForOpenGL(display->sdlWindow,
@@ -501,6 +539,7 @@ void init()
         {
             r->defaultShader = shader;
 
+            resetEditorCamera();
             // Acquire a camera in the renderer and sync it with sceneCam
             g_editorCamSlot = rendererAcquireCamera(r, sceneCam.pos, 70.0f, 1.0f, 0.1f, 100.0f);
             rendererSetActiveCamera(r, g_editorCamSlot);
@@ -518,18 +557,8 @@ void init()
 
     cubeMesh = createBoxMesh();
 
-    // register built-in primitive models (box, plane, sphere)
-    {
-        Mesh *boxPrim   = createBoxMesh();
-        Mesh *planePrim = createPlaneMesh();
-        Mesh *spherePrim = createSphereMesh();
-        if (boxPrim)    resRegisterPrimitive(resources, "Box",    boxPrim);
-        if (planePrim)  resRegisterPrimitive(resources, "Plane",  planePrim);
-        if (spherePrim) resRegisterPrimitive(resources, "Sphere", spherePrim);
-        dfree(boxPrim, sizeof(Mesh), MEM_TAG_MESH);
-        dfree(planePrim, sizeof(Mesh), MEM_TAG_MESH);
-        dfree(spherePrim, sizeof(Mesh), MEM_TAG_MESH);
-    }
+    // register built-in primitive models (box, plane, sphere) — same call the standalone runtime makes
+    resRegisterBuiltinPrimitives(resources);
 
     // initialize ID framebuffer for entity picking
     initIDFramebuffer();
@@ -604,6 +633,7 @@ void init()
                            sizeof(Material) * count);
                     resources->materialUsed = count;
                     dfree(sd.materials, sizeof(Material) * sd.materialCount, MEM_TAG_SCENE);
+                    editorAdoptSceneTexRefs(&sd);
                 }
 
                 if (g_startupModelRefs)
@@ -646,6 +676,22 @@ void init()
         c8 projTexMetaPath[MAX_PATH_LENGTH];
         snprintf(projTexMetaPath, sizeof(projTexMetaPath), "%stextures.meta", projRes);
         loadTextureMetadata(projTexMetaPath);
+
+        // The startup scene loaded before the project's textures, so its material texture
+        // names could only resolve against the editor's own. Resolve again now, on the copy
+        // that is drawn and saved, and before presets so presets still overwrite as before.
+        if (g_sceneTexRefs)
+        {
+            SceneData texData = {0};
+            texData.materialCount = resources->materialUsed;
+            texData.materials     = resources->materialBuffer;
+            texData.texRefCount   = g_sceneTexRefCount;
+            texData.texRefs       = g_sceneTexRefs;
+            u32 resolved = sceneResolveMaterialTextures(&texData);
+            INFO("Startup scene: %u material texture slots re-resolved after loading project textures",
+                 resolved);
+        }
+
         applyMaterialPresets(resources, hubProjectDir);
         buildShaderSourceTable(projRes);
 
@@ -830,6 +876,7 @@ void update(f32 dt)
         sd.archetypes = &sceneArchetype;
         sd.materialCount = resources->materialUsed;
         sd.materials = resources->materialBuffer;
+        editorLendSceneTexRefs(&sd);
         syncSceneArchetypeHashesFromIDs();
 
         //copy the archetype name into the scene data
@@ -959,6 +1006,7 @@ static void saveCurrentScene()
     sd.archetypes     = &sceneArchetype;
     sd.materialCount  = resources->materialUsed;
     sd.materials      = resources->materialBuffer;
+    editorLendSceneTexRefs(&sd);
     syncSceneArchetypeHashesFromIDs();
     strncpy(sd.archetypeNames[0], "SceneEntity", MAX_SCENE_NAME - 1);
     if (saveScene(scenePathBuffer, &sd))
@@ -1013,6 +1061,7 @@ void render(f32 dt)
 
     ImGui::Render();
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    editorSelfTestCaptureWindow();
 
     // multi-viewport support
     ImGui::UpdatePlatformWindows();
@@ -1040,6 +1089,12 @@ void destroy()
         dfree(g_startupModelRefs, sizeof(c8[MAX_NAME_SIZE]) * g_startupModelRefCount, MEM_TAG_SCENE);
         g_startupModelRefs = nullptr;
         g_startupModelRefCount = 0;
+    }
+    if (g_sceneTexRefs)
+    {
+        dfree(g_sceneTexRefs, sizeof(SceneTexRef) * g_sceneTexRefCount, MEM_TAG_SCENE);
+        g_sceneTexRefs = nullptr;
+        g_sceneTexRefCount = 0;
     }
 
     // destroy archetype and free its arenas
@@ -1090,12 +1145,23 @@ void destroy()
 
 i32 main(i32 argc, char **argv)
 {
-    // Run the hub first so the user can select a project
-    hubApplication = createApplication("Druid Hub", hubStart, hubUpdate, hubRender, hubDestroy);
-    hubApplication->width = 720.0f;
-    hubApplication->height = 480.0f;
-    hubApplication->inputProcess = hubProcessInput;
-    run(hubApplication);
+    // Self-test (see editorSelfTestTick in editor.cpp): the project comes from
+    // the environment, so the hub is skipped.
+    const char *selfTestProject = getenv("DRUID_EDITOR_SELFTEST");
+    if (selfTestProject && selfTestProject[0] != '\0')
+    {
+        snprintf(hubProjectDir, sizeof(hubProjectDir), "%s", selfTestProject);
+        hubProjectSelected = true;
+    }
+    else
+    {
+        // Run the hub first so the user can select a project
+        hubApplication = createApplication("Druid Hub", hubStart, hubUpdate, hubRender, hubDestroy);
+        hubApplication->width = 720.0f;
+        hubApplication->height = 480.0f;
+        hubApplication->inputProcess = hubProcessInput;
+        run(hubApplication);
+    }
 
     // Only launch the editor if the user confirmed a project
     if (!hubProjectSelected)
@@ -1121,9 +1187,17 @@ i32 main(i32 argc, char **argv)
         editor->width  = 1920.0f;
         editor->height = 1080.0f;
     }
+    // Self-test only: a chosen window size, to check the layout at other widths.
+    const c8 *testWidth  = getenv("DRUID_EDITOR_SELFTEST_WIDTH");
+    const c8 *testHeight = getenv("DRUID_EDITOR_SELFTEST_HEIGHT");
+    if (selfTestProject && testWidth && testHeight && atoi(testWidth) > 0 && atoi(testHeight) > 0)
+    {
+        editor->width  = (f32)atoi(testWidth);
+        editor->height = (f32)atoi(testHeight);
+    }
     viewportWidth = (u32)editor->width;
     viewportHeight = (u32)editor->height;
-    editor->inputProcess = processInput;
+    editor->inputProcess = editorProcessInput;
     run(editor);
     SDL_Quit();
     return 0;

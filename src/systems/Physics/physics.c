@@ -3,53 +3,31 @@
 #include <math.h>
 #include <string.h>
 
+// Physics world: gravity, fixed timestep and the solver. It simulates every live
+// body in the body store (bodies.c) and reads / writes positions through the
+// transform store. There is nothing to register: a body exists, so it is simulated.
+
 //=====================================================================================================================
 // Constants
 
-#define MAX_PHYS_ARCHETYPES  16
 #define MAX_PHYS_PAIRS       65536
 #define MAX_PHYS_MANIFOLDS   32768
-#define MAX_PHYS_BODIES      1048576
-
-// Collider shape tags (match scene entity: 1=Sphere, 2=Box)
-#define PSHAPE_SPHERE 1u
-#define PSHAPE_BOX    2u
+#define MAX_PHYS_BODIES      BODY_MAX_CAPACITY
 
 //=====================================================================================================================
-// PhysFieldBinding — cached per-archetype field indices, built once at registration
+// CollisionPair — two entries of this step's body list (indices into the g_bp* arrays)
 
 typedef struct
 {
-    i32 posX, posY, posZ;
-    i32 velX, velY, velZ;
-    i32 forceX, forceY, forceZ;
-    i32 bodyType;
-    i32 mass, invMass;
-    i32 restitution;
-    i32 damping;
-    // Collider shape fields
-    i32 radius;               // SphereRadius
-    i32 halfX, halfY, halfZ;  // ColliderHalfX/Y/Z
-    i32 offsetX, offsetY, offsetZ; // ColliderOffsetX/Y/Z — shifts AABB center from entity origin
-    i32 shape;                // ColliderShape field (optional, used if present)
-    i32 ccdEnabled;           // CCDEnabled b8 — opt into swept CCD for fast movers
-    // Scale — for fallback when radius/half are 0
-    i32 scaleField;
-    u32 scaleFieldSize;       // sizeof(f32) or sizeof(Vec3)
-} PhysFieldBinding;
-
-//=====================================================================================================================
-// CollisionPair — indices into registered archetypes
-
-typedef struct
-{
-    u32 archA,  indexA, chunkA;
-    u32 archB,  indexB, chunkB;
-    u32 shapeA, shapeB;  // cached from broadphase — avoids re-inferring in narrowphase
-    u32 bpIdxA, bpIdxB;  // flat body indices into g_bp* arrays — used by CCD narrowphase
+    u32 bpIdxA, bpIdxB;
 } CollisionPair;
 
-static f32 g_bpPosX[MAX_PHYS_BODIES];
+// This step's body list: one entry per live body with a valid transform, built at
+// the start of each substep. These are scratch copies for the broadphase and the
+// narrowphase (world-space collider centre, bounds); the body store stays the one
+// definition of a body.
+static u32 g_bpSlot[MAX_PHYS_BODIES];      // body store slot
+static f32 g_bpPosX[MAX_PHYS_BODIES];      // collider centre: transform position + offset
 static f32 g_bpPosY[MAX_PHYS_BODIES];
 static f32 g_bpPosZ[MAX_PHYS_BODIES];
 static f32 g_bpRadius[MAX_PHYS_BODIES];    // bounding sphere radius (expanded for CCD bodies)
@@ -58,20 +36,21 @@ static f32 g_bpHalfY[MAX_PHYS_BODIES];
 static f32 g_bpHalfZ[MAX_PHYS_BODIES];
 static u32 g_bpShape[MAX_PHYS_BODIES];     // PSHAPE_SPHERE or PSHAPE_BOX
 static u32 g_bpBodyType[MAX_PHYS_BODIES];
-static u32 g_bpArchIdx[MAX_PHYS_BODIES];
-static u32 g_bpChunkIdx[MAX_PHYS_BODIES];
-static u32 g_bpEntityIdx[MAX_PHYS_BODIES];
 static f32 g_bpVelX[MAX_PHYS_BODIES];      // start-of-step velocity (CCD bodies only)
 static f32 g_bpVelY[MAX_PHYS_BODIES];
 static f32 g_bpVelZ[MAX_PHYS_BODIES];
-static b8  g_bpCCD[MAX_PHYS_BODIES];       // true if this body has CCDEnabled
+static b8  g_bpCCD[MAX_PHYS_BODIES];       // true if this body sweeps
 static u32 g_bodyCount;
+
+// Bodies skipped last step because their transform was destroyed under them, so the
+// WARN fires when the number changes instead of every step.
+static u32 g_lastStaleTransformCount;
 
 //=====================================================================================================================
 // Contact-state tracking — enter/exit pair event detection
 //
-// Entity key packing: archIdx(4b)|chunkIdx(12b)|localIdx(16b) = 32 bits
-// Pair key: u64 = (min_entity_key << 32) | max_entity_key (canonical order)
+// Pair key: u64 = (smaller BodyID << 32) | larger BodyID. Full ids, not slots, so a
+// slot freed and reused within a step reads as a new pair, not a continuing one.
 //
 // Open-addressing hash set, two generations (prev/curr) swapped each substep.
 
@@ -83,9 +62,9 @@ static u64 g_csCurr[CS_TABLE_SIZE];
 static u32 g_csCurrCount;
 static b8  g_csInitialised;
 
-static inline u32 csEntityKey(u32 archIdx, u32 chunkIdx, u32 localIdx)
+static inline u64 csPairKey(BodyID a, BodyID b)
 {
-    return ((archIdx & 0xFu) << 28) | ((chunkIdx & 0xFFFu) << 16) | (localIdx & 0xFFFFu);
+    return (a < b) ? (((u64)a << 32) | b) : (((u64)b << 32) | a);
 }
 
 static inline b8 csInsert(u64 *table, u64 key)
@@ -250,236 +229,102 @@ struct PhysicsWorld
     u32  substeps;
     f32  accumulator;
 
-    Archetype       *bodyArchetypes[MAX_PHYS_ARCHETYPES];
-    PhysFieldBinding bindings[MAX_PHYS_ARCHETYPES];
-    u32              bodyArchetypeCount;
-
     CollisionPair    pairs[MAX_PHYS_PAIRS];
     u32              pairCount;
 
     ContactManifold  manifolds[MAX_PHYS_MANIFOLDS];
     u32              manifoldCount;
 
-    CollisionFn onCollision;
-    TriggerFn   onTrigger;
-
-    SpatialHashGrid *grid; // unused — hash is managed as file-scope statics
-
-    // Visibility-based compute LOD — set each frame via physWorldSetVisibility()
-    const b8   *visibility;       // external buffer (frame-allocated, not owned)
-    u32         visCount;         // entries in visibility[]
-    u32         lodInterval;      // non-visible entities update every N steps (0 = skip entirely)
-    u32         physFrameCounter; // internal counter for LOD scheduling
+    u32         physFrameCounter; // steps taken, for the first-step log line
 };
-
-//=====================================================================================================================
-// Field binding helpers
-
-static i32 findField(StructLayout *layout, const c8 *name)
-{
-    for (u32 i = 0; i < layout->count; i++)
-        if (strcmp(layout->fields[i].name, name) == 0) return (i32)i;
-    return -1;
-}
-
-static PhysFieldBinding buildBinding(StructLayout *layout)
-{
-    PhysFieldBinding b;
-    b.posX  = findField(layout, "PositionX");
-    b.posY  = findField(layout, "PositionY");
-    b.posZ  = findField(layout, "PositionZ");
-    if (b.posX < 0) b.posX = findField(layout, "positionX");
-    if (b.posY < 0) b.posY = findField(layout, "positionY");
-    if (b.posZ < 0) b.posZ = findField(layout, "positionZ");
-
-    b.velX    = findField(layout, "LinearVelocityX");
-    b.velY    = findField(layout, "LinearVelocityY");
-    b.velZ    = findField(layout, "LinearVelocityZ");
-    b.forceX  = findField(layout, "ForceX");
-    b.forceY  = findField(layout, "ForceY");
-    b.forceZ  = findField(layout, "ForceZ");
-    b.bodyType   = findField(layout, "PhysicsBodyType");
-    if (b.bodyType < 0) b.bodyType = findField(layout, "PhysBodyType");
-    b.mass       = findField(layout, "Mass");
-    b.invMass    = findField(layout, "InvMass");
-    b.restitution = findField(layout, "Restitution");
-    b.damping    = findField(layout, "LinearDamping");
-    b.radius     = findField(layout, "SphereRadius");
-    if (b.radius < 0) b.radius = findField(layout, "Radius");
-    b.halfX      = findField(layout, "ColliderHalfX");
-    b.halfY      = findField(layout, "ColliderHalfY");
-    b.halfZ      = findField(layout, "ColliderHalfZ");
-    b.offsetX    = findField(layout, "ColliderOffsetX");
-    b.offsetY    = findField(layout, "ColliderOffsetY");
-    b.offsetZ    = findField(layout, "ColliderOffsetZ");
-    b.shape      = findField(layout, "ColliderShape");
-    b.ccdEnabled = findField(layout, "CCDEnabled");
-
-    // Scale — prefer Vec3, fall back to f32 uniform
-    b.scaleField = findField(layout, "Scale");
-    if (b.scaleField < 0) b.scaleField = findField(layout, "scale");
-    b.scaleFieldSize = (b.scaleField >= 0) ? layout->fields[b.scaleField].size : 0;
-    return b;
-}
-
-//=====================================================================================================================
-// Effective collider size helpers — scale fallback when explicit sizes are 0
 
 static f32 clampf_local(f32 v, f32 lo, f32 hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
-static f32 effectiveRadius(void **fields, PhysFieldBinding *b, u32 i)
+// Transform slot of a body, or false when its transform was destroyed under it.
+static b8 bodyTransformSlot(u32 slot, u32 *outT)
 {
-    f32 r = (b->radius >= 0) ? ((f32 *)fields[b->radius])[i] : 0.0f;
-    if (r > 0.0f) return r;
-    // Fallback: derive from Scale
-    if (b->scaleField >= 0)
-    {
-        if (b->scaleFieldSize >= sizeof(Vec3))
-        {
-            Vec3 s = ((Vec3 *)fields[b->scaleField])[i];
-            f32 m = s.x > s.y ? s.x : s.y;
-            if (s.z > m) m = s.z;
-            return m * 0.5f;
-        }
-        else if (b->scaleFieldSize == sizeof(f32))
-        {
-            return ((f32 *)fields[b->scaleField])[i] * 0.5f;
-        }
-    }
-    return 0.5f;
+    TransformID t = bodies->transform[slot];
+    if (!transformIsValid(t)) return false;
+    *outT = transformIndex(t);
+    return true;
 }
 
-static Vec3 effectiveHalf(void **fields, PhysFieldBinding *b, u32 i)
+static void moveBody(u32 t, Vec3 delta)
 {
-    f32 hx = (b->halfX >= 0) ? ((f32 *)fields[b->halfX])[i] : 0.0f;
-    f32 hy = (b->halfY >= 0) ? ((f32 *)fields[b->halfY])[i] : 0.0f;
-    f32 hz = (b->halfZ >= 0) ? ((f32 *)fields[b->halfZ])[i] : 0.0f;
-    if (hx > 0.0f || hy > 0.0f || hz > 0.0f)
-        return (Vec3){hx, hy, hz};
-    // Fallback: half of Scale
-    if (b->scaleField >= 0)
-    {
-        if (b->scaleFieldSize >= sizeof(Vec3))
-        {
-            Vec3 s = ((Vec3 *)fields[b->scaleField])[i];
-            return (Vec3){s.x * 0.5f, s.y * 0.5f, s.z * 0.5f};
-        }
-        else if (b->scaleFieldSize == sizeof(f32))
-        {
-            f32 h = ((f32 *)fields[b->scaleField])[i] * 0.5f;
-            return (Vec3){h, h, h};
-        }
-    }
-    return (Vec3){0.5f, 0.5f, 0.5f};
+    transforms->posX[t] += delta.x;
+    transforms->posY[t] += delta.y;
+    transforms->posZ[t] += delta.z;
 }
 
-static u32 inferShape(void **fields, PhysFieldBinding *b, u32 i)
+// A body's owner archetype decides whether it is a trigger and which callbacks fire.
+// Bodies with no owner (static scene colliders) are never triggers.
+static b8 bodyIsTrigger(u32 slot)
 {
-    // Explicit shape field wins
-    if (b->shape >= 0)
-    {
-        u32 s = ((u32 *)fields[b->shape])[i];
-        if (s == PSHAPE_SPHERE || s == PSHAPE_BOX) return s;
-    }
-    // Infer from data: box if any half-extent is set, else sphere
-    f32 hx = (b->halfX >= 0) ? ((f32 *)fields[b->halfX])[i] : 0.0f;
-    f32 hy = (b->halfY >= 0) ? ((f32 *)fields[b->halfY])[i] : 0.0f;
-    f32 hz = (b->halfZ >= 0) ? ((f32 *)fields[b->halfZ])[i] : 0.0f;
-    f32 r  = (b->radius >= 0) ? ((f32 *)fields[b->radius])[i] : 0.0f;
-    if ((hx > 0.0f || hy > 0.0f || hz > 0.0f) && r == 0.0f)
-        return PSHAPE_BOX;
-    return PSHAPE_SPHERE;
+    Archetype *arch = bodies->owner[slot].arch;
+    return arch && arch->isTrigger;
 }
 
 //=====================================================================================================================
-// Flat body list build — iterate all registered archetypes each substep
+// Flat body list build — every live body, each substep
 
-static void buildBodyList(PhysicsWorld *world, f32 subDt)
+static void buildBodyList(f32 subDt)
 {
     g_bodyCount = 0;
-    const b8 *vis = world->visibility;
-    u32 visCount  = world->visCount;
-    u32 visIdx    = 0;
+    u32 staleTransforms = 0;
 
-    for (u32 a = 0; a < world->bodyArchetypeCount; a++)
+    for (u32 slot = 0; slot < bodies->highWater && g_bodyCount < MAX_PHYS_BODIES; slot++)
     {
-        Archetype *arch = world->bodyArchetypes[a];
-        PhysFieldBinding *b = &world->bindings[a];
-        if (b->posX < 0) continue;
-
-        for (u32 c = 0; c < arch->activeChunkCount; c++)
+        if (!bodies->alive[slot]) continue;
+        u32 t = 0;
+        if (!bodyTransformSlot(slot, &t))
         {
-            void **fields = getArchetypeFields(arch, c);
-            if (!fields) continue;
-            u32 count = arch->arena[c].count;
-            f32 *posX = (f32 *)fields[b->posX];
-            f32 *posY = (f32 *)fields[b->posY];
-            f32 *posZ = (f32 *)fields[b->posZ];
-            f32 *offX = (b->offsetX >= 0) ? (f32 *)fields[b->offsetX] : NULL;
-            f32 *offY = (b->offsetY >= 0) ? (f32 *)fields[b->offsetY] : NULL;
-            f32 *offZ = (b->offsetZ >= 0) ? (f32 *)fields[b->offsetZ] : NULL;
-            f32 *velX = (b->velX >= 0) ? (f32 *)fields[b->velX] : NULL;
-            f32 *velY = (b->velY >= 0) ? (f32 *)fields[b->velY] : NULL;
-            f32 *velZ = (b->velZ >= 0) ? (f32 *)fields[b->velZ] : NULL;
-            b8  *ccd  = (b->ccdEnabled >= 0) ? (b8 *)fields[b->ccdEnabled] : NULL;
-            u32 *bt   = (b->bodyType >= 0) ? (u32 *)fields[b->bodyType] : NULL;
+            staleTransforms++;
+            continue;
+        }
 
-            for (u32 i = 0; i < count && g_bodyCount < MAX_PHYS_BODIES; i++)
-            {
-                // Skip dead entities in pooled archetypes — prevents despawned bodies
-                // from re-firing collision callbacks on the next physics step.
-                if (FLAG_CHECK(arch->flags, ARCH_BUFFERED) &&
-                    !archetypePoolIsAlive(arch, c * arch->chunkCapacity + i))
-                    continue;
+        u32  idx    = g_bodyCount++;
+        Vec3 offset = bodies->offset[slot];
+        g_bpSlot[idx]     = slot;
+        g_bpPosX[idx]     = transforms->posX[t] + offset.x;
+        g_bpPosY[idx]     = transforms->posY[t] + offset.y;
+        g_bpPosZ[idx]     = transforms->posZ[t] + offset.z;
+        g_bpBodyType[idx] = bodies->type[slot];
+        g_bpShape[idx]    = bodies->shape[slot];
 
-                // Skip non-visible entities from collision detection entirely
-                if (vis && (visIdx + i) < visCount && !vis[visIdx + i])
-                    continue;
-                u32 idx = g_bodyCount++;
-                g_bpArchIdx[idx]   = a;
-                g_bpChunkIdx[idx]  = c;
-                g_bpEntityIdx[idx] = i;
-                g_bpPosX[idx]      = posX[i] + (offX ? offX[i] : 0.0f);
-                g_bpPosY[idx]      = posY[i] + (offY ? offY[i] : 0.0f);
-                g_bpPosZ[idx]      = posZ[i] + (offZ ? offZ[i] : 0.0f);
-                // If an archetype omits PhysicsBodyType, treat it as static by
-                // default so world geometry does not become dynamic implicitly.
-                g_bpBodyType[idx]  = bt ? bt[i] : PHYS_BODY_STATIC;
-                g_bpShape[idx]     = inferShape(fields, b, i);
+        if (g_bpShape[idx] == PSHAPE_BOX)
+        {
+            Vec3 h = bodies->halfExtents[slot];
+            g_bpHalfX[idx]  = h.x;
+            g_bpHalfY[idx]  = h.y;
+            g_bpHalfZ[idx]  = h.z;
+            g_bpRadius[idx] = sqrtf(h.x*h.x + h.y*h.y + h.z*h.z);
+        }
+        else
+        {
+            g_bpRadius[idx] = bodies->radius[slot];
+            g_bpHalfX[idx] = g_bpHalfY[idx] = g_bpHalfZ[idx] = 0.0f;
+        }
 
-                if (g_bpShape[idx] == PSHAPE_BOX)
-                {
-                    Vec3 h = effectiveHalf(fields, b, i);
-                    g_bpHalfX[idx] = h.x;
-                    g_bpHalfY[idx] = h.y;
-                    g_bpHalfZ[idx] = h.z;
-                    g_bpRadius[idx] = sqrtf(h.x*h.x + h.y*h.y + h.z*h.z);
-                }
-                else
-                {
-                    g_bpRadius[idx] = effectiveRadius(fields, b, i);
-                    g_bpHalfX[idx] = g_bpHalfY[idx] = g_bpHalfZ[idx] = 0.0f;
-                }
-
-                // CCD: store velocity and expand bounding sphere to cover full sweep
-                g_bpCCD[idx] = ccd ? ccd[i] : false;
-                if (g_bpCCD[idx] && velX && velY && velZ)
-                {
-                    f32 vx = velX[i], vy = velY[i], vz = velZ[i];
-                    g_bpVelX[idx] = vx;
-                    g_bpVelY[idx] = vy;
-                    g_bpVelZ[idx] = vz;
-                    f32 speed = sqrtf(vx*vx + vy*vy + vz*vz);
-                    g_bpRadius[idx] += speed * subDt;
-                }
-                else
-                {
-                    g_bpVelX[idx] = g_bpVelY[idx] = g_bpVelZ[idx] = 0.0f;
-                }
-            }
-            visIdx += count;
+        // CCD: store velocity and expand bounding sphere to cover full sweep
+        g_bpCCD[idx] = bodies->ccd[slot];
+        if (g_bpCCD[idx])
+        {
+            Vec3 v = bodies->velocity[slot];
+            g_bpVelX[idx] = v.x;
+            g_bpVelY[idx] = v.y;
+            g_bpVelZ[idx] = v.z;
+            g_bpRadius[idx] += sqrtf(v.x*v.x + v.y*v.y + v.z*v.z) * subDt;
+        }
+        else
+        {
+            g_bpVelX[idx] = g_bpVelY[idx] = g_bpVelZ[idx] = 0.0f;
         }
     }
+
+    if (staleTransforms != g_lastStaleTransformCount && staleTransforms > 0)
+        WARN("physWorldStep: %u bodies are not simulated because their transform was destroyed "
+             "(free the body before its transform)", staleTransforms);
+    g_lastStaleTransformCount = staleTransforms;
 }
 
 //=====================================================================================================================
@@ -550,11 +395,6 @@ static u32 broadphaseGetPairs(CollisionPair *pairs, u32 maxPairs)
             f32 _sr = g_bpRadius[_i] + g_bpRadius[_j];                                  \
             if (_dx*_dx + _dy*_dy + _dz*_dz < _sr * _sr && pairCount < maxPairs) {     \
                 CollisionPair *_cp = &pairs[pairCount++];                                \
-                _cp->archA  = g_bpArchIdx[_i];  _cp->chunkA = g_bpChunkIdx[_i];        \
-                _cp->indexA = g_bpEntityIdx[_i];                                         \
-                _cp->archB  = g_bpArchIdx[_j];  _cp->chunkB = g_bpChunkIdx[_j];        \
-                _cp->indexB = g_bpEntityIdx[_j];                                         \
-                _cp->shapeA = g_bpShape[_i];  _cp->shapeB = g_bpShape[_j];             \
                 _cp->bpIdxA = _i;             _cp->bpIdxB = _j;                         \
             }                                                                            \
         }                                                                                \
@@ -706,7 +546,21 @@ static b8 contactSphereSphere(Vec3 pa, f32 ra, Vec3 pb, f32 rb, ContactManifold 
     f32 dx = pb.x - pa.x, dy = pb.y - pa.y, dz = pb.z - pa.z;
     f32 d2 = dx*dx + dy*dy + dz*dz;
     f32 sumR = ra + rb;
-    if (d2 >= sumR * sumR || d2 < 1e-12f) return false;
+    if (d2 >= sumR * sumR) return false;
+
+    // Exactly-coincident centres: bailing out here (the old behaviour) meant two
+    // spheres spawned at the same point had NO contact generated and could never
+    // push apart — they stayed fused forever, and float noise crossing the
+    // epsilon made the contact flicker in and out. Emit an arbitrary but stable
+    // separating normal instead so the solver can resolve it.
+    if (d2 < 1e-12f)
+    {
+        m->pointCount = 1;
+        m->points[0].normal = (Vec3){0.0f, 1.0f, 0.0f};
+        m->points[0].depth  = sumR;
+        m->points[0].point  = pa;
+        return true;
+    }
 
     f32 dist = sqrtf(d2), inv = 1.0f / dist;
     m->pointCount = 1;
@@ -802,7 +656,11 @@ static b8 contactBoxBox(Vec3 pa, Vec3 ha, Vec3 pb, Vec3 hb, ContactManifold *m)
 PhysicsWorld *physWorldCreate(Vec3 gravity, f32 timestep)
 {
     PhysicsWorld *world = (PhysicsWorld *)dalloc(sizeof(PhysicsWorld), MEM_TAG_PHYSICS);
-    if (!world) return NULL;
+    if (!world)
+    {
+        ERROR("physWorldCreate: out of memory");
+        return NULL;
+    }
     memset(world, 0, sizeof(PhysicsWorld));
     world->gravity       = gravity;
     world->fixedTimestep = timestep;
@@ -832,6 +690,7 @@ void physWorldDestroy(PhysicsWorld *world)
 
     // Reset static broadphase state so re-init starts clean
     g_bodyCount        = 0;
+    g_lastStaleTransformCount = 0;
     g_shCellSize       = 0.0f;
     g_shInvCell        = 0.0f;
     g_shDirtyCount     = 0;
@@ -846,11 +705,408 @@ void physWorldDestroy(PhysicsWorld *world)
 }
 
 //=====================================================================================================================
+// Step stages
+
+// 1. Gravity + forces into velocity, then damping. Dynamic bodies only: static and
+//    kinematic bodies are never moved by physics.
+static void integrateVelocities(PhysicsWorld *world, f32 subDt)
+{
+    for (u32 slot = 0; slot < bodies->highWater; slot++)
+    {
+        if (!bodies->alive[slot]) continue;
+        if (bodies->type[slot] != PHYS_BODY_DYNAMIC) continue;
+        f32 invMass = bodies->invMass[slot];
+        if (invMass == 0.0f) continue;
+
+        Vec3 force = v3Add(bodies->force[slot], v3Scale(world->gravity, bodies->mass[slot]));
+        Vec3 vel   = v3Add(bodies->velocity[slot], v3Scale(force, invMass * subDt));
+
+        f32 dampFactor = 1.0f - bodies->damping[slot] * subDt;
+        if (dampFactor < 0.0f) dampFactor = 0.0f;
+        bodies->velocity[slot] = v3Scale(vel, dampFactor);
+    }
+}
+
+// CCD path for one pair: sweep the fast body from its start-of-step position. On a
+// hit it is snapped to the contact point with zero velocity and one manifold is
+// added. Returns true when the pair was handled here (moving CCD body).
+static b8 sweepCcdPair(PhysicsWorld *world, u32 p, f32 subDt)
+{
+    CollisionPair *pair = &world->pairs[p];
+    b8  ccdIsA = g_bpCCD[pair->bpIdxA];
+    u32 ccdBp  = ccdIsA ? pair->bpIdxA : pair->bpIdxB;
+    u32 tgtBp  = ccdIsA ? pair->bpIdxB : pair->bpIdxA;
+    u32 ccdSlot = g_bpSlot[ccdBp];
+
+    Vec3 p0  = {g_bpPosX[ccdBp], g_bpPosY[ccdBp], g_bpPosZ[ccdBp]};
+    Vec3 vel = {g_bpVelX[ccdBp], g_bpVelY[ccdBp], g_bpVelZ[ccdBp]};
+    Vec3 sw  = {vel.x * subDt, vel.y * subDt, vel.z * subDt};
+    f32  ccdR = bodies->radius[ccdSlot];
+    if (bodies->shape[ccdSlot] == PSHAPE_BOX)
+    {
+        // The sweep is a sphere test; a box sweeps as its bounding sphere.
+        Vec3 h = bodies->halfExtents[ccdSlot];
+        ccdR = sqrtf(v3Dot(h, h));
+    }
+
+    // Only sweep if the body is actually moving
+    if (sw.x*sw.x + sw.y*sw.y + sw.z*sw.z <= 1e-6f) return false;
+
+    f32 t = 1.0f;
+    Vec3 n = {0, 1, 0};
+    b8 sweptHit = false;
+    if (g_bpShape[tgtBp] == PSHAPE_BOX)
+    {
+        Vec3 bc = {g_bpPosX[tgtBp], g_bpPosY[tgtBp], g_bpPosZ[tgtBp]};
+        Vec3 bh = {g_bpHalfX[tgtBp], g_bpHalfY[tgtBp], g_bpHalfZ[tgtBp]};
+        sweptHit = sweptSphereVsBox(p0, sw, ccdR, bc, bh, &t, &n);
+    }
+    else
+    {
+        Vec3 tc = {g_bpPosX[tgtBp], g_bpPosY[tgtBp], g_bpPosZ[tgtBp]};
+        sweptHit = sweptSphereVsSphere(p0, sw, ccdR, tc, g_bpRadius[tgtBp], &t, &n);
+    }
+    if (!sweptHit) return true;
+
+    Vec3 hitPos = {p0.x + sw.x*t, p0.y + sw.y*t, p0.z + sw.z*t};
+
+    // Snap the CCD body to the contact point and zero its velocity. hitPos is the
+    // collider centre, so take the offset back off for the transform.
+    u32 tslot = 0;
+    if (bodyTransformSlot(ccdSlot, &tslot))
+    {
+        Vec3 pos = v3Sub(hitPos, bodies->offset[ccdSlot]);
+        transforms->posX[tslot] = pos.x;
+        transforms->posY[tslot] = pos.y;
+        transforms->posZ[tslot] = pos.z;
+    }
+    bodies->velocity[ccdSlot] = v3Zero;
+
+    ContactManifold *m = &world->manifolds[world->manifoldCount++];
+    m->bodyA = p; m->bodyB = p;
+    m->pointCount = 1;
+    // Normal from A toward B per engine convention;
+    // n is outward from target (B side) so negate when CCD is A
+    m->points[0].normal = ccdIsA ? (Vec3){-n.x,-n.y,-n.z} : n;
+    m->points[0].depth  = 0.0f;
+    m->points[0].point  = hitPos;
+    return true;
+}
+
+// 3. Narrowphase: one manifold per touching pair.
+static void generateContacts(PhysicsWorld *world, f32 subDt)
+{
+    world->manifoldCount = 0;
+    for (u32 p = 0; p < world->pairCount; p++)
+    {
+        if (world->manifoldCount >= MAX_PHYS_MANIFOLDS) break;
+
+        CollisionPair *pair = &world->pairs[p];
+        u32 a = pair->bpIdxA, b = pair->bpIdxB;
+
+        if (g_bpCCD[a] || g_bpCCD[b])
+        {
+            if (sweepCcdPair(world, p, subDt)) continue;
+        }
+
+        u32  slotA  = g_bpSlot[a],  slotB  = g_bpSlot[b];
+        u32  shapeA = g_bpShape[a], shapeB = g_bpShape[b];
+        Vec3 posA   = {g_bpPosX[a], g_bpPosY[a], g_bpPosZ[a]};
+        Vec3 posB   = {g_bpPosX[b], g_bpPosY[b], g_bpPosZ[b]};
+
+        ContactManifold *m = &world->manifolds[world->manifoldCount];
+        m->bodyA = p; m->bodyB = p;
+
+        b8 hit = false;
+        if (shapeA == PSHAPE_SPHERE && shapeB == PSHAPE_SPHERE)
+        {
+            hit = contactSphereSphere(posA, bodies->radius[slotA], posB, bodies->radius[slotB], m);
+        }
+        else if (shapeA == PSHAPE_SPHERE && shapeB == PSHAPE_BOX)
+        {
+            hit = contactSphereBox(posA, bodies->radius[slotA], posB, bodies->halfExtents[slotB], m);
+        }
+        else if (shapeA == PSHAPE_BOX && shapeB == PSHAPE_SPHERE)
+        {
+            hit = contactSphereBox(posB, bodies->radius[slotB], posA, bodies->halfExtents[slotA], m);
+            // Flip normal so it points from A toward B
+            if (hit && m->pointCount > 0)
+            {
+                m->points[0].normal.x = -m->points[0].normal.x;
+                m->points[0].normal.y = -m->points[0].normal.y;
+                m->points[0].normal.z = -m->points[0].normal.z;
+            }
+        }
+        else // box vs box
+        {
+            hit = contactBoxBox(posA, bodies->halfExtents[slotA], posB, bodies->halfExtents[slotB], m);
+        }
+
+        if (hit) world->manifoldCount++;
+    }
+}
+
+// SLOP: allowed resting penetration. Must be small relative to the
+// smallest collider in the scene — at the old 5mm a 19mm pool ball
+// was allowed to sink 26% of its radius, which reads as visible
+// vertical wobble.
+#define SLOP            0.0005f
+// Fraction of remaining penetration removed per step. Full (1.0)
+// correction teleports the body exactly to the slop boundary every
+// frame, which combined with the post-correction position integrate
+// launches it back out — the classic resting-jitter limit cycle.
+#define BAUMGARTE       0.2f
+// Below this approach speed restitution is forced to zero. A resting
+// body gains |g|*dt (~0.16 m/s at 60Hz) every step purely from
+// gravity; without this threshold that speed is reflected back as a
+// bounce forever and the body never settles.
+#define REST_VEL_THRESH 0.5f
+// Coulomb friction coefficient. There is no angular velocity in the
+// body store yet, so this is linear-only: it bleeds tangential
+// velocity so struck balls decelerate and resting balls stop
+// creeping. Not a substitute for real rolling friction.
+#define FRICTION_MU     0.2f
+
+// The two body store slots of a manifold, or false when the pair has a trigger or
+// neither body can be pushed (both inverse masses 0).
+static b8 solvablePair(PhysicsWorld *world, const ContactManifold *manifold, u32 *outA, u32 *outB)
+{
+    CollisionPair *pair = &world->pairs[manifold->bodyA];
+    u32 slotA = g_bpSlot[pair->bpIdxA];
+    u32 slotB = g_bpSlot[pair->bpIdxB];
+    if (bodyIsTrigger(slotA) || bodyIsTrigger(slotB)) return false;
+    if (bodies->invMass[slotA] + bodies->invMass[slotB] == 0.0f) return false;
+    *outA = slotA;
+    *outB = slotB;
+    return true;
+}
+
+// 4. Sequential impulse solver (velocity). Trigger pairs skip it entirely.
+static void solveVelocities(PhysicsWorld *world)
+{
+    // Reset accumulated impulses for this step's freshly built manifolds.
+    for (u32 mi = 0; mi < world->manifoldCount; mi++)
+        for (u32 ci = 0; ci < world->manifolds[mi].pointCount; ci++)
+        {
+            world->manifolds[mi].points[ci].normalImpulse  = 0.0f;
+            world->manifolds[mi].points[ci].tangentImpulse = 0.0f;
+        }
+
+    for (u32 iter = 0; iter < world->solverIterations; iter++)
+    {
+        for (u32 mi = 0; mi < world->manifoldCount; mi++)
+        {
+            ContactManifold *manifold = &world->manifolds[mi];
+            u32 sA = 0, sB = 0;
+            if (!solvablePair(world, manifold, &sA, &sB)) continue;
+
+            // invMass is already 0 for static, kinematic and mass-0 bodies.
+            f32 imA = bodies->invMass[sA];
+            f32 imB = bodies->invMass[sB];
+            f32 totalInvMass = imA + imB;
+            f32 eA = bodies->restitution[sA];
+            f32 eB = bodies->restitution[sB];
+            f32 e  = eA < eB ? eA : eB;
+            Vec3 *vA = &bodies->velocity[sA];
+            Vec3 *vB = &bodies->velocity[sB];
+
+            for (u32 ci = 0; ci < manifold->pointCount; ci++)
+            {
+                ContactPoint *c = &manifold->points[ci];
+                Vec3 n = c->normal;
+
+                Vec3 rv  = v3Sub(*vB, *vA);
+                f32  rvn = v3Dot(rv, n);
+
+                // Drop restitution for slow approaches (resting contact),
+                // otherwise gravity's per-step velocity is bounced back
+                // every frame and the body never comes to rest.
+                f32 eEff = (-rvn < REST_VEL_THRESH) ? 0.0f : e;
+
+                // Accumulate + clamp so the total impulse at this contact
+                // can never go negative (contacts push, never pull). This
+                // is what lets the iterations actually converge; solving
+                // for j directly each pass cannot undo another contact's
+                // overshoot.
+                f32 jn    = -(1.0f + eEff) * rvn / totalInvMass;
+                f32 oldJn = c->normalImpulse;
+                c->normalImpulse = fmaxf(oldJn + jn, 0.0f);
+                jn = c->normalImpulse - oldJn;
+
+                *vA = v3Sub(*vA, v3Scale(n, jn * imA));
+                *vB = v3Add(*vB, v3Scale(n, jn * imB));
+
+                // ── Coulomb friction along the tangent ──────────────
+                // Recompute relative velocity after the normal impulse.
+                rv = v3Sub(*vB, *vA);
+                f32  rvnPost = v3Dot(rv, n);
+                Vec3 tangent = v3Sub(rv, v3Scale(n, rvnPost));
+                f32  tLen = sqrtf(v3Dot(tangent, tangent));
+                if (tLen < 1e-6f) continue;
+                tangent = v3Scale(tangent, 1.0f / tLen);
+
+                f32 jt    = -v3Dot(rv, tangent) / totalInvMass;
+                f32 maxJt = FRICTION_MU * c->normalImpulse;
+                f32 oldJt = c->tangentImpulse;
+                f32 newJt = oldJt + jt;
+                if (newJt >  maxJt) newJt =  maxJt;
+                if (newJt < -maxJt) newJt = -maxJt;
+                c->tangentImpulse = newJt;
+                jt = newJt - oldJt;
+
+                *vA = v3Sub(*vA, v3Scale(tangent, jt * imA));
+                *vB = v3Add(*vB, v3Scale(tangent, jt * imB));
+            }
+        }
+    }
+}
+
+// 4b. Position correction (single pass, after velocity solve)
+static void correctPositions(PhysicsWorld *world)
+{
+    for (u32 mi = 0; mi < world->manifoldCount; mi++)
+    {
+        ContactManifold *manifold = &world->manifolds[mi];
+        u32 sA = 0, sB = 0;
+        if (!solvablePair(world, manifold, &sA, &sB)) continue;
+        u32 tA = 0, tB = 0;
+        if (!bodyTransformSlot(sA, &tA) || !bodyTransformSlot(sB, &tB)) continue;
+
+        f32 imA = bodies->invMass[sA];
+        f32 imB = bodies->invMass[sB];
+        f32 totalInvMass = imA + imB;
+
+        for (u32 ci = 0; ci < manifold->pointCount; ci++)
+        {
+            ContactPoint *c = &manifold->points[ci];
+            f32 corr = c->depth - SLOP;
+            if (corr <= 0.0f) continue;
+
+            // Scale by BAUMGARTE so penetration is removed
+            // asymptotically over several frames instead of the body
+            // being snapped exactly onto the slop boundary each step
+            // (which then gets launched by the position integrate
+            // that runs right after this pass).
+            f32 corrMag = corr * BAUMGARTE / totalInvMass;
+            moveBody(tA, v3Scale(c->normal, -corrMag * imA));
+            moveBody(tB, v3Scale(c->normal,  corrMag * imB));
+        }
+    }
+}
+
+// 5. Velocity into position for dynamic bodies (static and kinematic ones must not
+//    drift from leftover velocity), then clear every body's force.
+static void integratePositions(f32 subDt)
+{
+    for (u32 slot = 0; slot < bodies->highWater; slot++)
+    {
+        if (!bodies->alive[slot]) continue;
+        bodies->force[slot] = v3Zero;
+        if (bodies->type[slot] != PHYS_BODY_DYNAMIC) continue;
+        u32 t = 0;
+        if (!bodyTransformSlot(slot, &t)) continue;
+        moveBody(t, v3Scale(bodies->velocity[slot], subDt));
+    }
+}
+
+// Fire one side of a contact event on its owner archetype, if it has the callback.
+static void fireContact(u32 selfSlot, u32 otherSlot, b8 isTrigger, b8 isEnter,
+                        Vec3 normal, Vec3 point, f32 depth)
+{
+    Archetype *arch = bodies->owner[selfSlot].arch;
+    if (!arch) return;
+
+    ContactCallback cb = NULL;
+    if (isTrigger) cb = isEnter ? arch->cbs.onTriggerEnter : arch->cbs.onTriggerExit;
+    else           cb = isEnter ? arch->cbs.onCollideEnter : arch->cbs.onCollideExit;
+    if (!cb) return;
+
+    ContactInfo info;
+    info.self      = bodies->owner[selfSlot];
+    info.other     = bodies->owner[otherSlot];
+    info.selfBody  = bodyIDFromSlot(selfSlot);
+    info.otherBody = bodyIDFromSlot(otherSlot);
+    info.normal    = normal;
+    info.point     = point;
+    info.depth     = depth;
+    cb(&info);
+}
+
+// 6. Collision / trigger callbacks on the owners' archetypes (enter / exit).
+static void fireContactEvents(PhysicsWorld *world)
+{
+    // Build current frame contact key set from all manifolds.
+    for (u32 mi = 0; mi < world->manifoldCount; mi++)
+    {
+        CollisionPair *pair = &world->pairs[world->manifolds[mi].bodyA];
+        u32 slotA = g_bpSlot[pair->bpIdxA];
+        u32 slotB = g_bpSlot[pair->bpIdxB];
+        u64 pairKey = csPairKey(bodyIDFromSlot(slotA), bodyIDFromSlot(slotB));
+        if (csInsert(g_csCurr, pairKey)) g_csCurrCount++;
+    }
+
+    // Fire Enter for new pairs.
+    for (u32 mi = 0; mi < world->manifoldCount; mi++)
+    {
+        ContactManifold *manifold = &world->manifolds[mi];
+        CollisionPair   *pair     = &world->pairs[manifold->bodyA];
+        u32 slotA = g_bpSlot[pair->bpIdxA];
+        u32 slotB = g_bpSlot[pair->bpIdxB];
+        // A callback earlier in this loop may have despawned either one.
+        if (!bodies->alive[slotA] || !bodies->alive[slotB]) continue;
+
+        u64 pairKey = csPairKey(bodyIDFromSlot(slotA), bodyIDFromSlot(slotB));
+        if (csContains(g_csPrev, pairKey)) continue;    // Stay — no per-frame event
+
+        b8   isTrig = bodyIsTrigger(slotA) || bodyIsTrigger(slotB);
+        Vec3 normal = {0, 1, 0};
+        Vec3 point  = {0, 0, 0};
+        f32  depth  = 0.0f;
+        if (manifold->pointCount > 0)
+        {
+            normal = manifold->points[0].normal;
+            point  = manifold->points[0].point;
+            depth  = manifold->points[0].depth;
+        }
+
+        // B gets self/other swapped and the normal flipped.
+        fireContact(slotA, slotB, isTrig, true, normal, point, depth);
+        if (!bodies->alive[slotA] || !bodies->alive[slotB]) continue;
+        fireContact(slotB, slotA, isTrig, true, v3Scale(normal, -1.0f), point, depth);
+    }
+
+    // Fire Exit for pairs that were active last step but not this step.
+    for (u32 slot = 0; slot < CS_TABLE_SIZE; slot++)
+    {
+        u64 pairKey = g_csPrev[slot];
+        if (pairKey == CS_SENTINEL) continue;
+        if (csContains(g_csCurr, pairKey)) continue;  // still active
+
+        BodyID idA = (BodyID)(pairKey >> 32);
+        BodyID idB = (BodyID)(pairKey & 0xFFFFFFFFu);
+        // A destroyed body (despawned entity) gets no exit event.
+        if (!bodyIsValid(idA) || !bodyIsValid(idB)) continue;
+
+        u32 slotA = bodyIndex(idA);
+        u32 slotB = bodyIndex(idB);
+        b8 isTrig = bodyIsTrigger(slotA) || bodyIsTrigger(slotB);
+        fireContact(slotA, slotB, isTrig, false, (Vec3){0, 1, 0}, v3Zero, 0.0f);
+        if (!bodyIsValid(idA) || !bodyIsValid(idB)) continue;
+        fireContact(slotB, slotA, isTrig, false, (Vec3){0, 1, 0}, v3Zero, 0.0f);
+    }
+}
+
+//=====================================================================================================================
 // physWorldStep — fixed-timestep simulation tick
 
 void physWorldStep(PhysicsWorld *world, f32 dt)
 {
     if (!world) return;
+    if (!bodies)
+    {
+        ERROR("physWorldStep: no body store (bodyStoreCreate was not called); nothing simulated");
+        return;
+    }
     world->accumulator += dt;
 
     // Spiral-of-death prevention: if accumulator falls too far behind (e.g. a
@@ -865,524 +1121,25 @@ void physWorldStep(PhysicsWorld *world, f32 dt)
         {
             f32 subDt = world->fixedTimestep / (f32)world->substeps;
 
-            // ── 1. Gravity + velocity integration (SIMD-optimized) ────────────
-            // Visibility LOD: non-visible entities skip gravity on non-LOD frames.
-            // SIMD velocity integration still runs on ALL entities (vel += 0 = noop
-            // for skipped entities), so non-visible bodies coast naturally.
-            const b8 *vis = world->visibility;
-            u32 visCount  = world->visCount;
-            b8 isLodFrame = (vis && world->lodInterval > 0)
-                          ? (world->physFrameCounter % world->lodInterval == 0) : false;
-            u32 visIdx = 0;
+            integrateVelocities(world, subDt);
 
-            for (u32 a = 0; a < world->bodyArchetypeCount; a++)
-            {
-                Archetype *arch = world->bodyArchetypes[a];
-                PhysFieldBinding *b = &world->bindings[a];
-                if (b->velX < 0 || b->posX < 0) continue;
-
-                for (u32 c = 0; c < arch->activeChunkCount; c++)
-                {
-                    void **fields = getArchetypeFields(arch, c);
-                    if (!fields) continue;
-                    u32 count = arch->arena[c].count;
-
-                    f32 *velX    = (f32 *)fields[b->velX];
-                    f32 *velY    = (f32 *)fields[b->velY];
-                    f32 *velZ    = (f32 *)fields[b->velZ];
-                    f32 *frcX    = (f32 *)fields[b->forceX];
-                    f32 *frcY    = (f32 *)fields[b->forceY];
-                    f32 *frcZ    = (f32 *)fields[b->forceZ];
-                    // Guard invMass — archetypes without the field can't be integrated.
-                    if (b->invMass < 0) { visIdx += count; continue; }
-                    f32 *invMass = (f32 *)fields[b->invMass];
-                    f32 *massArr = (b->mass >= 0) ? (f32 *)fields[b->mass] : NULL;
-                    f32 *damp    = (b->damping >= 0) ? (f32 *)fields[b->damping] : NULL;
-                    u32 *bt      = (b->bodyType >= 0) ? (u32 *)fields[b->bodyType] : NULL;
-
-                    // Gravity accumulation: force += mass * gravity (per-entity for mass lookup)
-                    // Non-visible entities skip gravity unless this is a LOD update frame
-                    for (u32 i = 0; i < count; i++)
-                    {
-                        if (vis && (visIdx + i) < visCount
-                            && !vis[visIdx + i] && !isLodFrame)
-                            continue;
-                        // No body type field → treat as static (same convention as broadphase)
-                        if (!bt || bt[i] != PHYS_BODY_DYNAMIC) continue;
-                        // auto-compute invMass on first use (dynamic bodies only)
-                        if (massArr && invMass[i] == 0.0f && massArr[i] > 0.0f)
-                            invMass[i] = 1.0f / massArr[i];
-                        if (invMass[i] == 0.0f) continue;
-                        f32 m = 1.0f / invMass[i];
-                        frcX[i] += m * world->gravity.x;
-                        frcY[i] += m * world->gravity.y;
-                        frcZ[i] += m * world->gravity.z;
-                    }
-
-                    // Velocity integration (SIMD): vel += force * invMass * dt
-                    // Create scaled invMass array: invMass * subDt
-                    f32 *invMassScaled = frameAlloc(count * sizeof(f32));
-                    simdMulScalar(invMass, subDt, invMassScaled, count);
-
-                    // vel += force * (invMass * dt) using SIMD madd: out = a * b + c
-                    simdMadd(frcX, invMassScaled, velX, velX, count);
-                    simdMadd(frcY, invMassScaled, velY, velY, count);
-                    simdMadd(frcZ, invMassScaled, velZ, velZ, count);
-
-                    // Damping: vel *= (1 - damp * dt) using SIMD
-                    if (damp)
-                    {
-                        f32 *dampFactor = frameAlloc(count * sizeof(f32));
-                        // Compute: dampFactor[i] = 1 - damp[i] * subDt
-                        simdMulScalar(damp, subDt, dampFactor, count);  // damp * dt
-                        simdNeg(dampFactor, dampFactor, count);           // -(damp * dt)
-                        simdAddScalar(dampFactor, 1.0f, dampFactor, count);  // 1 - damp*dt
-
-                        // Clamp negative values to 0; skip non-dynamic bodies
-                        for (u32 i = 0; i < count; i++) {
-                            if (bt && bt[i] != PHYS_BODY_DYNAMIC) { dampFactor[i] = 1.0f; continue; }
-                            if (dampFactor[i] < 0.0f) dampFactor[i] = 0.0f;
-                        }
-
-                        // Apply damping: vel *= dampFactor
-                        simdMul(velX, dampFactor, velX, count);
-                        simdMul(velY, dampFactor, velY, count);
-                        simdMul(velZ, dampFactor, velZ, count);
-                    }
-
-                    visIdx += count;
-                }
-            }
-
-            // ── 2. Broadphase — spatial hash ────────────────────────────────
-            buildBodyList(world, subDt);
+            buildBodyList(subDt);
             world->pairCount = broadphaseGetPairs(world->pairs, MAX_PHYS_PAIRS);
-            if (world->physFrameCounter < 3)
-            {
-                INFO("PhysStep[%u]: archetypes=%u bodies=%u ghosts=%u oversized=%u pairs=%u cellSize=%.2f",
-                     world->physFrameCounter, world->bodyArchetypeCount,
-                     g_bodyCount, g_shGhostCount, g_shOversizedCount, world->pairCount, g_shCellSize);
-                for (u32 bi = 0; bi < g_bodyCount && bi < 8; bi++)
-                    INFO("  body[%u]: pos=(%.1f,%.1f,%.1f) bt=%u shape=%u r=%.2f half=(%.2f,%.2f,%.2f)",
-                         bi, g_bpPosX[bi], g_bpPosY[bi], g_bpPosZ[bi],
-                         g_bpBodyType[bi], g_bpShape[bi], g_bpRadius[bi],
-                         g_bpHalfX[bi], g_bpHalfY[bi], g_bpHalfZ[bi]);
-            }
+            if (world->physFrameCounter == 0 && sub == 0)
+                INFO("physWorldStep: first step, %u bodies, %u pairs, cell size %.2f",
+                     g_bodyCount, world->pairCount, g_shCellSize);
 
-            // ── 3. Narrowphase — contact generation ─────────────────────────
-            world->manifoldCount = 0;
-            for (u32 p = 0; p < world->pairCount; p++)
-            {
-                CollisionPair *pair = &world->pairs[p];
-                PhysFieldBinding *bA = &world->bindings[pair->archA];
-                PhysFieldBinding *bB = &world->bindings[pair->archB];
-
-                void **fA = getArchetypeFields(world->bodyArchetypes[pair->archA], pair->chunkA);
-                void **fB = getArchetypeFields(world->bodyArchetypes[pair->archB], pair->chunkB);
-                if (!fA || !fB) continue;
-
-                u32 iA = pair->indexA, iB = pair->indexB;
-                u32 shapeA = pair->shapeA;  // cached from broadphase — no re-inference
-                u32 shapeB = pair->shapeB;
-
-                Vec3 posA = {
-                    ((f32 *)fA[bA->posX])[iA] + (bA->offsetX >= 0 ? ((f32 *)fA[bA->offsetX])[iA] : 0.0f),
-                    ((f32 *)fA[bA->posY])[iA] + (bA->offsetY >= 0 ? ((f32 *)fA[bA->offsetY])[iA] : 0.0f),
-                    ((f32 *)fA[bA->posZ])[iA] + (bA->offsetZ >= 0 ? ((f32 *)fA[bA->offsetZ])[iA] : 0.0f)
-                };
-                Vec3 posB = {
-                    ((f32 *)fB[bB->posX])[iB] + (bB->offsetX >= 0 ? ((f32 *)fB[bB->offsetX])[iB] : 0.0f),
-                    ((f32 *)fB[bB->posY])[iB] + (bB->offsetY >= 0 ? ((f32 *)fB[bB->offsetY])[iB] : 0.0f),
-                    ((f32 *)fB[bB->posZ])[iB] + (bB->offsetZ >= 0 ? ((f32 *)fB[bB->offsetZ])[iB] : 0.0f)
-                };
-
-                if (world->manifoldCount >= MAX_PHYS_MANIFOLDS) break;
-
-                // ── CCD path: swept sphere for fast-moving bodies ──────────
-                b8 ccdA = g_bpCCD[pair->bpIdxA];
-                b8 ccdB = g_bpCCD[pair->bpIdxB];
-                if (ccdA || ccdB)
-                {
-                    b8 ccdIsA = ccdA;
-                    u32 ccdBp = ccdIsA ? pair->bpIdxA : pair->bpIdxB;
-                    u32 tgtBp = ccdIsA ? pair->bpIdxB : pair->bpIdxA;
-                    PhysFieldBinding *bCCD = ccdIsA ? bA : bB;
-                    void **fCCD = ccdIsA ? fA : fB;
-                    u32 iCCD = ccdIsA ? iA : iB;
-
-                    Vec3 p0  = {g_bpPosX[ccdBp], g_bpPosY[ccdBp], g_bpPosZ[ccdBp]};
-                    Vec3 vel = {g_bpVelX[ccdBp], g_bpVelY[ccdBp], g_bpVelZ[ccdBp]};
-                    Vec3 sw  = {vel.x * subDt, vel.y * subDt, vel.z * subDt};
-                    f32  ccdR = effectiveRadius(fCCD, bCCD, iCCD);
-
-                    // Only sweep if the body is actually moving
-                    if (sw.x*sw.x + sw.y*sw.y + sw.z*sw.z > 1e-6f)
-                    {
-                        f32 t = 1.0f;
-                        Vec3 n = {0, 1, 0};
-                        b8 sweptHit = false;
-
-                        if (g_bpShape[tgtBp] == PSHAPE_BOX)
-                        {
-                            Vec3 bc = {g_bpPosX[tgtBp], g_bpPosY[tgtBp], g_bpPosZ[tgtBp]};
-                            Vec3 bh = {g_bpHalfX[tgtBp], g_bpHalfY[tgtBp], g_bpHalfZ[tgtBp]};
-                            sweptHit = sweptSphereVsBox(p0, sw, ccdR, bc, bh, &t, &n);
-                        }
-                        else
-                        {
-                            Vec3 tc = {g_bpPosX[tgtBp], g_bpPosY[tgtBp], g_bpPosZ[tgtBp]};
-                            f32  tr = g_bpShape[tgtBp] == PSHAPE_SPHERE ? g_bpRadius[tgtBp] : 0.5f;
-                            sweptHit = sweptSphereVsSphere(p0, sw, ccdR, tc, tr, &t, &n);
-                        }
-
-                        if (sweptHit)
-                        {
-                            Vec3 hitPos = {p0.x + sw.x*t, p0.y + sw.y*t, p0.z + sw.z*t};
-
-                            // Snap CCD body to contact point and zero its velocity
-                            if (bCCD->posX >= 0) ((f32 *)fCCD[bCCD->posX])[iCCD] = hitPos.x;
-                            if (bCCD->posY >= 0) ((f32 *)fCCD[bCCD->posY])[iCCD] = hitPos.y;
-                            if (bCCD->posZ >= 0) ((f32 *)fCCD[bCCD->posZ])[iCCD] = hitPos.z;
-                            if (bCCD->velX >= 0) ((f32 *)fCCD[bCCD->velX])[iCCD] = 0.0f;
-                            if (bCCD->velY >= 0) ((f32 *)fCCD[bCCD->velY])[iCCD] = 0.0f;
-                            if (bCCD->velZ >= 0) ((f32 *)fCCD[bCCD->velZ])[iCCD] = 0.0f;
-
-                            ContactManifold *m = &world->manifolds[world->manifoldCount++];
-                            m->bodyA = p; m->bodyB = p;
-                            m->pointCount = 1;
-                            // Normal from A toward B per engine convention;
-                            // n is outward from target (B side) so negate when CCD is A
-                            m->points[0].normal = ccdIsA ? (Vec3){-n.x,-n.y,-n.z} : n;
-                            m->points[0].depth  = 0.0f;
-                            m->points[0].point  = hitPos;
-                        }
-                        continue;
-                    }
-                }
-
-                // ── Static narrowphase ─────────────────────────────────────
-                ContactManifold *m = &world->manifolds[world->manifoldCount];
-                m->bodyA = p; m->bodyB = p;
-
-                b8 hit = false;
-                if (shapeA == PSHAPE_SPHERE && shapeB == PSHAPE_SPHERE)
-                {
-                    hit = contactSphereSphere(posA, effectiveRadius(fA, bA, iA),
-                                              posB, effectiveRadius(fB, bB, iB), m);
-                }
-                else if (shapeA == PSHAPE_SPHERE && shapeB == PSHAPE_BOX)
-                {
-                    hit = contactSphereBox(posA, effectiveRadius(fA, bA, iA),
-                                           posB, effectiveHalf(fB, bB, iB), m);
-                }
-                else if (shapeA == PSHAPE_BOX && shapeB == PSHAPE_SPHERE)
-                {
-                    hit = contactSphereBox(posB, effectiveRadius(fB, bB, iB),
-                                           posA, effectiveHalf(fA, bA, iA), m);
-                    // Flip normal so it points from A toward B
-                    if (hit && m->pointCount > 0)
-                    {
-                        m->points[0].normal.x = -m->points[0].normal.x;
-                        m->points[0].normal.y = -m->points[0].normal.y;
-                        m->points[0].normal.z = -m->points[0].normal.z;
-                    }
-                }
-                else // box vs box
-                {
-                    hit = contactBoxBox(posA, effectiveHalf(fA, bA, iA),
-                                        posB, effectiveHalf(fB, bB, iB), m);
-                }
-
-                if (hit) world->manifoldCount++;
-            }
-
-            // ── 4. Sequential impulse solver (velocity) ────────────────────
-            // Trigger pairs skip impulse resolution entirely.
-            #define SLOP      0.005f
-
-            for (u32 iter = 0; iter < world->solverIterations; iter++)
-            {
-                for (u32 mi = 0; mi < world->manifoldCount; mi++)
-                {
-                    ContactManifold *manifold = &world->manifolds[mi];
-                    CollisionPair   *pair     = &world->pairs[manifold->bodyA];
-
-                    Archetype *archA = world->bodyArchetypes[pair->archA];
-                    Archetype *archB = world->bodyArchetypes[pair->archB];
-                    if (archA->isTrigger || archB->isTrigger) continue;
-
-                    PhysFieldBinding *bA = &world->bindings[pair->archA];
-                    PhysFieldBinding *bB = &world->bindings[pair->archB];
-
-                    void **fA = getArchetypeFields(world->bodyArchetypes[pair->archA], pair->chunkA);
-                    void **fB = getArchetypeFields(world->bodyArchetypes[pair->archB], pair->chunkB);
-                    if (!fA || !fB) continue;
-
-                    u32 iA = pair->indexA, iB = pair->indexB;
-
-                    f32 *vxA = (f32 *)fA[bA->velX]; f32 *vyA = (f32 *)fA[bA->velY]; f32 *vzA = (f32 *)fA[bA->velZ];
-                    f32 *vxB = (f32 *)fB[bB->velX]; f32 *vyB = (f32 *)fB[bB->velY]; f32 *vzB = (f32 *)fB[bB->velZ];
-                    if (bA->invMass < 0 || bB->invMass < 0) continue;
-                    void *imAPtr = fA[bA->invMass]; void *imBPtr = fB[bB->invMass];
-                    if (!imAPtr || !imBPtr) continue;
-                    f32 imA  = ((f32 *)imAPtr)[iA];
-                    f32 imB  = ((f32 *)imBPtr)[iB];
-                    f32 eA   = (bA->restitution >= 0) ? ((f32 *)fA[bA->restitution])[iA] : 0.4f;
-                    f32 eB   = (bB->restitution >= 0) ? ((f32 *)fB[bB->restitution])[iB] : 0.4f;
-                    f32 e    = eA < eB ? eA : eB;
-
-                    u32 *btA = (bA->bodyType >= 0) ? (u32 *)fA[bA->bodyType] : NULL;
-                    u32 *btB = (bB->bodyType >= 0) ? (u32 *)fB[bB->bodyType] : NULL;
-                    if (imA == 0.0f && imB == 0.0f) continue;
-                    if (btA && btA[iA] != PHYS_BODY_DYNAMIC) imA = 0.0f;
-                    if (btB && btB[iB] != PHYS_BODY_DYNAMIC) imB = 0.0f;
-                    f32 totalInvMass = imA + imB;
-                    if (totalInvMass == 0.0f) continue;
-
-                    for (u32 ci = 0; ci < manifold->pointCount; ci++)
-                    {
-                        ContactPoint *c = &manifold->points[ci];
-                        Vec3 n = c->normal;
-
-                        f32 rvX = vxB[iB] - vxA[iA];
-                        f32 rvY = vyB[iB] - vyA[iA];
-                        f32 rvZ = vzB[iB] - vzA[iA];
-                        f32 rvn = rvX * n.x + rvY * n.y + rvZ * n.z;
-                        if (rvn > 0.0f) continue;
-
-                        f32 j = -(1.0f + e) * rvn / totalInvMass;
-                        vxA[iA] -= n.x * j * imA; vyA[iA] -= n.y * j * imA; vzA[iA] -= n.z * j * imA;
-                        vxB[iB] += n.x * j * imB; vyB[iB] += n.y * j * imB; vzB[iB] += n.z * j * imB;
-                    }
-                }
-            }
-
-            // ── 4b. Position correction (single pass, after velocity solve) ──
-            for (u32 mi = 0; mi < world->manifoldCount; mi++)
-            {
-                ContactManifold *manifold = &world->manifolds[mi];
-                CollisionPair   *pair     = &world->pairs[manifold->bodyA];
-
-                if (world->bodyArchetypes[pair->archA]->isTrigger ||
-                    world->bodyArchetypes[pair->archB]->isTrigger) continue;
-
-                PhysFieldBinding *bA = &world->bindings[pair->archA];
-                PhysFieldBinding *bB = &world->bindings[pair->archB];
-
-                void **fA = getArchetypeFields(world->bodyArchetypes[pair->archA], pair->chunkA);
-                void **fB = getArchetypeFields(world->bodyArchetypes[pair->archB], pair->chunkB);
-                if (!fA || !fB) continue;
-
-                u32 iA = pair->indexA, iB = pair->indexB;
-                if (bA->invMass < 0 || bB->invMass < 0) continue;
-                void *imAPtr2 = fA[bA->invMass]; void *imBPtr2 = fB[bB->invMass];
-                if (!imAPtr2 || !imBPtr2) continue;
-                f32 imA = ((f32 *)imAPtr2)[iA];
-                f32 imB = ((f32 *)imBPtr2)[iB];
-
-                u32 *btA = (bA->bodyType >= 0) ? (u32 *)fA[bA->bodyType] : NULL;
-                u32 *btB = (bB->bodyType >= 0) ? (u32 *)fB[bB->bodyType] : NULL;
-                if (imA == 0.0f && imB == 0.0f) continue;
-                if (btA && btA[iA] != PHYS_BODY_DYNAMIC) imA = 0.0f;
-                if (btB && btB[iB] != PHYS_BODY_DYNAMIC) imB = 0.0f;
-                f32 totalInvMass = imA + imB;
-                if (totalInvMass == 0.0f) continue;
-
-                for (u32 ci = 0; ci < manifold->pointCount; ci++)
-                {
-                    ContactPoint *c = &manifold->points[ci];
-                    f32 corr = c->depth - SLOP;
-                    if (corr > 0.0f)
-                    {
-                        f32 corrMag = corr / totalInvMass;
-                        Vec3 n = c->normal;
-                        f32 *pxA = (f32 *)fA[bA->posX]; f32 *pyA = (f32 *)fA[bA->posY]; f32 *pzA = (f32 *)fA[bA->posZ];
-                        f32 *pxB = (f32 *)fB[bB->posX]; f32 *pyB = (f32 *)fB[bB->posY]; f32 *pzB = (f32 *)fB[bB->posZ];
-                        pxA[iA] -= n.x * corrMag * imA;
-                        pyA[iA] -= n.y * corrMag * imA;
-                        pzA[iA] -= n.z * corrMag * imA;
-                        pxB[iB] += n.x * corrMag * imB;
-                        pyB[iB] += n.y * corrMag * imB;
-                        pzB[iB] += n.z * corrMag * imB;
-                    }
-                }
-            }
-
-            // ── 5. Position integration (SIMD-optimized) ─────────────────────
-            for (u32 a = 0; a < world->bodyArchetypeCount; a++)
-            {
-                Archetype *arch = world->bodyArchetypes[a];
-                PhysFieldBinding *b = &world->bindings[a];
-                if (b->velX < 0 || b->posX < 0) continue;
-
-                for (u32 c = 0; c < arch->activeChunkCount; c++)
-                {
-                    void **fields = getArchetypeFields(arch, c);
-                    u32 count     = arch->arena[c].count;
-                    f32 *posX  = (f32 *)fields[b->posX];
-                    f32 *posY  = (f32 *)fields[b->posY];
-                    f32 *posZ  = (f32 *)fields[b->posZ];
-                    f32 *velX  = (f32 *)fields[b->velX];
-                    f32 *velY  = (f32 *)fields[b->velY];
-                    f32 *velZ  = (f32 *)fields[b->velZ];
-                    f32 *frcX  = (f32 *)fields[b->forceX];
-                    f32 *frcY  = (f32 *)fields[b->forceY];
-                    f32 *frcZ  = (f32 *)fields[b->forceZ];
-                    u32 *bt    = (b->bodyType >= 0) ? (u32 *)fields[b->bodyType] : NULL;
-                    f32 *invM  = (b->invMass  >= 0) ? (f32 *)fields[b->invMass]  : NULL;
-
-                    // Integrate positions for DYNAMIC bodies only.
-                    // Static/Kinematic bodies must not drift from residual velocity.
-                    for (u32 i = 0; i < count; i++)
-                    {
-                        if (bt && bt[i] != PHYS_BODY_DYNAMIC) continue;
-                        if (!bt && invM && invM[i] == 0.0f) continue;
-                        posX[i] += velX[i] * subDt;
-                        posY[i] += velY[i] * subDt;
-                        posZ[i] += velZ[i] * subDt;
-                    }
-
-                    // Reset forces (simple memset for now, TODO: add simdZero)
-                    memset(frcX, 0, count * sizeof(f32));
-                    memset(frcY, 0, count * sizeof(f32));
-                    memset(frcZ, 0, count * sizeof(f32));
-                }
-            }
-
-            // ── 6. Per-archetype collision/trigger callbacks (enter/exit) ──
-            // Build current frame contact key set from all manifolds.
-            for (u32 mi = 0; mi < world->manifoldCount; mi++)
-            {
-                CollisionPair *pair = &world->pairs[world->manifolds[mi].bodyA];
-                u32 keyA = csEntityKey(pair->archA, pair->chunkA, pair->indexA);
-                u32 keyB = csEntityKey(pair->archB, pair->chunkB, pair->indexB);
-                u64 pairKey = (keyA < keyB)
-                    ? ((u64)keyA << 32) | keyB
-                    : ((u64)keyB << 32) | keyA;
-                if (csInsert(g_csCurr, pairKey)) g_csCurrCount++;
-            }
-
-            // Fire Enter for new pairs, build ContactInfo per manifold.
-            for (u32 mi = 0; mi < world->manifoldCount; mi++)
-            {
-                ContactManifold *manifold = &world->manifolds[mi];
-                CollisionPair   *pair     = &world->pairs[manifold->bodyA];
-
-                Archetype *archA = world->bodyArchetypes[pair->archA];
-                Archetype *archB = world->bodyArchetypes[pair->archB];
-                b8 isTrig = archA->isTrigger || archB->isTrigger;
-
-                u32 keyA = csEntityKey(pair->archA, pair->chunkA, pair->indexA);
-                u32 keyB = csEntityKey(pair->archB, pair->chunkB, pair->indexB);
-                u64 pairKey = (keyA < keyB)
-                    ? ((u64)keyA << 32) | keyB
-                    : ((u64)keyB << 32) | keyA;
-
-                b8 isEnter = !csContains(g_csPrev, pairKey);
-                if (!isEnter) continue;  // Stay — no per-frame event
-
-                ContactInfo info;
-                info.self.arch    = archA;
-                info.self.poolIdx = pair->chunkA * archA->chunkCapacity + pair->indexA;
-                info.other.arch    = archB;
-                info.other.poolIdx = pair->chunkB * archB->chunkCapacity + pair->indexB;
-                if (manifold->pointCount > 0)
-                {
-                    info.normal = manifold->points[0].normal;
-                    info.point  = manifold->points[0].point;
-                    info.depth  = manifold->points[0].depth;
-                }
-                else
-                {
-                    info.normal = (Vec3){0,1,0};
-                    info.point  = (Vec3){0,0,0};
-                    info.depth  = 0.0f;
-                }
-
-                // Fire on archA
-                if (isTrig) { if (archA->cbs.onTriggerEnter) archA->cbs.onTriggerEnter(&info); }
-                else         { if (archA->cbs.onCollideEnter) archA->cbs.onCollideEnter(&info); }
-
-                // Fire on archB with self/other swapped and normal flipped
-                ContactInfo infoB = info;
-                infoB.self  = info.other;
-                infoB.other = info.self;
-                infoB.normal.x = -info.normal.x;
-                infoB.normal.y = -info.normal.y;
-                infoB.normal.z = -info.normal.z;
-                if (isTrig) { if (archB->cbs.onTriggerEnter) archB->cbs.onTriggerEnter(&infoB); }
-                else         { if (archB->cbs.onCollideEnter) archB->cbs.onCollideEnter(&infoB); }
-            }
-
-            // Fire Exit for pairs that were active last step but not this step.
-            for (u32 slot = 0; slot < CS_TABLE_SIZE; slot++)
-            {
-                u64 pairKey = g_csPrev[slot];
-                if (pairKey == CS_SENTINEL) continue;
-                if (csContains(g_csCurr, pairKey)) continue;  // still active
-
-                // Unpack both entity keys
-                u32 ekA = (u32)(pairKey >> 32);
-                u32 ekB = (u32)(pairKey & 0xFFFFFFFFu);
-                u32 aIdxA = (ekA >> 28) & 0xFu;
-                u32 cIdxA = (ekA >> 16) & 0xFFFu;
-                u32 lIdxA = ekA & 0xFFFFu;
-                u32 aIdxB = (ekB >> 28) & 0xFu;
-                u32 cIdxB = (ekB >> 16) & 0xFFFu;
-                u32 lIdxB = ekB & 0xFFFFu;
-
-                if (aIdxA >= world->bodyArchetypeCount || aIdxB >= world->bodyArchetypeCount)
-                    continue;
-
-                Archetype *archA = world->bodyArchetypes[aIdxA];
-                Archetype *archB = world->bodyArchetypes[aIdxB];
-                b8 isTrig = archA->isTrigger || archB->isTrigger;
-
-                // Skip exit if either entity is no longer alive (pool despawned)
-                b8 aAlive = !((archA->flags >> ARCH_BUFFERED) & 1u) ||
-                            archetypePoolIsAlive(archA, cIdxA * archA->chunkCapacity + lIdxA);
-                b8 bAlive = !((archB->flags >> ARCH_BUFFERED) & 1u) ||
-                            archetypePoolIsAlive(archB, cIdxB * archB->chunkCapacity + lIdxB);
-                if (!aAlive || !bAlive) continue;
-
-                ContactInfo info;
-                info.self.arch     = archA;
-                info.self.poolIdx  = cIdxA * archA->chunkCapacity + lIdxA;
-                info.other.arch    = archB;
-                info.other.poolIdx = cIdxB * archB->chunkCapacity + lIdxB;
-                info.normal = (Vec3){0,1,0};
-                info.point  = (Vec3){0,0,0};
-                info.depth  = 0.0f;
-
-                if (isTrig) { if (archA->cbs.onTriggerExit) archA->cbs.onTriggerExit(&info); }
-                else         { if (archA->cbs.onCollideExit) archA->cbs.onCollideExit(&info); }
-
-                ContactInfo infoB = info;
-                infoB.self  = info.other;
-                infoB.other = info.self;
-                if (isTrig) { if (archB->cbs.onTriggerExit) archB->cbs.onTriggerExit(&infoB); }
-                else         { if (archB->cbs.onCollideExit) archB->cbs.onCollideExit(&infoB); }
-            }
-
-            // Legacy global callbacks — kept for backwards compat
-            if (world->onCollision)
-            {
-                for (u32 mi = 0; mi < world->manifoldCount; mi++)
-                {
-                    CollisionPair *pair = &world->pairs[world->manifolds[mi].bodyA];
-                    world->onCollision(pair->indexA, pair->indexB, &world->manifolds[mi]);
-                }
-            }
+            generateContacts(world, subDt);
+            solveVelocities(world);
+            correctPositions(world);
+            integratePositions(subDt);
+            fireContactEvents(world);
 
             csSwapAndClear();
         }
         world->accumulator -= world->fixedTimestep;
         world->physFrameCounter++;
     }
-
-    // Clear frame-scoped visibility (buffer is frame-allocated, will be invalid after frameReset)
-    world->visibility = NULL;
-    world->visCount   = 0;
 }
 
 //=====================================================================================================================
@@ -1391,162 +1148,6 @@ void physWorldStep(PhysicsWorld *world, f32 dt)
 void physWorldSetGravity(PhysicsWorld *world, Vec3 gravity)     { if (world) world->gravity = gravity; }
 void physWorldSetIterations(PhysicsWorld *world, u32 i)         { if (world) world->solverIterations = i; }
 void physWorldSetSubsteps(PhysicsWorld *world, u32 s)           { if (world && s > 0) world->substeps = s; }
-void physWorldSetCollisionCallback(PhysicsWorld *world, CollisionFn fn) { if (world) world->onCollision = fn; }
-void physWorldSetTriggerCallback(PhysicsWorld *world, TriggerFn fn)     { if (world) world->onTrigger = fn; }
-
-void physWorldSetVisibility(PhysicsWorld *world, const b8 *visible, u32 count, u32 lodInterval)
-{
-    if (!world) return;
-    world->visibility   = visible;
-    world->visCount     = count;
-    world->lodInterval  = lodInterval;
-}
-
-//=====================================================================================================================
-// Archetype registration
-
-void physRegisterArchetype(PhysicsWorld *world, Archetype *arch)
-{
-    if (!world || !arch || world->bodyArchetypeCount >= MAX_PHYS_ARCHETYPES) return;
-
-    u32 idx = world->bodyArchetypeCount;
-    FLAG_SET(arch->flags, ARCH_PHYSICS_BODY);
-    world->bodyArchetypes[idx] = arch;
-    world->bindings[idx] = buildBinding(arch->layout);
-    world->bodyArchetypeCount++;
-
-    PhysFieldBinding *b = &world->bindings[idx];
-    INFO("physRegisterArchetype[%u]: '%s' count=%u posX=%d velX=%d bt=%d invMass=%d halfX=%d shape=%d radius=%d scale=%d",
-         idx, arch->layout->name, arch->arena[0].count,
-         b->posX, b->velX, b->bodyType, b->invMass, b->halfX, b->shape, b->radius, b->scaleField);
-    if (b->posX < 0 || b->velX < 0)
-        WARN("physRegisterArchetype: '%s' missing Position or LinearVelocity fields", arch->layout->name);
-    if (b->radius < 0 && b->halfX < 0)
-        WARN("physRegisterArchetype: '%s' has no SphereRadius or ColliderHalfX — will use scale fallback",
-             arch->layout->name);
-}
-
-u32       physGetBodyArchetypeCount(PhysicsWorld *world)        { return world ? world->bodyArchetypeCount : 0; }
-Archetype *physGetBodyArchetype(PhysicsWorld *world, u32 index)
-{
-    if (!world || index >= world->bodyArchetypeCount) return NULL;
-    return world->bodyArchetypes[index];
-}
-
-// Binding accessor functions — expose cached bindings for broadphase/narrowphase queries
-
-PhysFieldBinding *physGetBindingByIndex(PhysicsWorld *world, u32 index)
-{
-    if (!world || index >= world->bodyArchetypeCount) return NULL;
-    return &world->bindings[index];
-}
-
-//=====================================================================================================================
-// Rigidbody operations
-
-// Resolves poolIdx → (binding, fields, localIdx) for a registered archetype.
-// poolIdx is the value returned by archetypeSpawnIn().poolIdx  (chunkIdx * chunkCapacity + localIdx).
-static b8 resolveBody(PhysicsWorld *world, Archetype *arch, u32 poolIdx,
-                      PhysFieldBinding **outB, void ***outFields, u32 *outLocal)
-{
-    if (!world || !arch) return false;
-
-    PhysFieldBinding *binding = NULL;
-    for (u32 a = 0; a < world->bodyArchetypeCount; a++)
-    {
-        if (world->bodyArchetypes[a] == arch) { binding = &world->bindings[a]; break; }
-    }
-    if (!binding) return false;
-
-    u32 chunkIdx = poolIdx / arch->chunkCapacity;
-    u32 localIdx = poolIdx % arch->chunkCapacity;
-    if (chunkIdx >= arch->activeChunkCount) return false;
-
-    void **fields = getArchetypeFields(arch, chunkIdx);
-    if (!fields) return false;
-
-    *outB      = binding;
-    *outFields = fields;
-    *outLocal  = localIdx;
-    return true;
-}
-
-void physBodyApplyForce(PhysicsWorld *world, Archetype *arch, u32 index, Vec3 force)
-{
-    PhysFieldBinding *b; void **fields; u32 i;
-    if (!resolveBody(world, arch, index, &b, &fields, &i)) return;
-    if (b->forceX < 0) return;
-    ((f32 *)fields[b->forceX])[i] += force.x;
-    ((f32 *)fields[b->forceY])[i] += force.y;
-    ((f32 *)fields[b->forceZ])[i] += force.z;
-}
-
-void physBodyApplyTorque(PhysicsWorld *world, Archetype *arch, u32 index, Vec3 torque)
-{
-    // No angular velocity fields in the current SoA layout — stub until added.
-    (void)world; (void)arch; (void)index; (void)torque;
-}
-
-void physBodyApplyImpulse(PhysicsWorld *world, Archetype *arch, u32 index, Vec3 impulse)
-{
-    PhysFieldBinding *b; void **fields; u32 i;
-    if (!resolveBody(world, arch, index, &b, &fields, &i)) return;
-    if (b->velX < 0 || b->invMass < 0) return;
-    f32 im = ((f32 *)fields[b->invMass])[i];
-    if (im == 0.0f) return;
-    ((f32 *)fields[b->velX])[i] += impulse.x * im;
-    ((f32 *)fields[b->velY])[i] += impulse.y * im;
-    ((f32 *)fields[b->velZ])[i] += impulse.z * im;
-}
-
-void physBodyApplyImpulseAt(PhysicsWorld *world, Archetype *arch, u32 index,
-                             Vec3 impulse, Vec3 point)
-{
-    // Angular portion ignored — no angular velocity field yet.
-    (void)point;
-    physBodyApplyImpulse(world, arch, index, impulse);
-}
-
-void physBodySetVelocity(PhysicsWorld *world, Archetype *arch, u32 index, Vec3 vel)
-{
-    PhysFieldBinding *b; void **fields; u32 i;
-    if (!resolveBody(world, arch, index, &b, &fields, &i)) return;
-    if (b->velX < 0) return;
-    ((f32 *)fields[b->velX])[i] = vel.x;
-    ((f32 *)fields[b->velY])[i] = vel.y;
-    ((f32 *)fields[b->velZ])[i] = vel.z;
-}
-
-Vec3 physBodyGetVelocity(PhysicsWorld *world, Archetype *arch, u32 index)
-{
-    PhysFieldBinding *b; void **fields; u32 i;
-    if (!resolveBody(world, arch, index, &b, &fields, &i)) return (Vec3){0};
-    if (b->velX < 0) return (Vec3){0};
-    return (Vec3){
-        ((f32 *)fields[b->velX])[i],
-        ((f32 *)fields[b->velY])[i],
-        ((f32 *)fields[b->velZ])[i]
-    };
-}
-
-Vec3 physBodyGetPosition(PhysicsWorld *world, Archetype *arch, u32 index)
-{
-    PhysFieldBinding *b; void **fields; u32 i;
-    if (!resolveBody(world, arch, index, &b, &fields, &i)) return (Vec3){0};
-    if (b->posX < 0) return (Vec3){0};
-    return (Vec3){
-        ((f32 *)fields[b->posX])[i],
-        ((f32 *)fields[b->posY])[i],
-        ((f32 *)fields[b->posZ])[i]
-    };
-}
-
-// Singleton convenience wrappers — use the global physicsWorld.
-void physApplyForce   (Archetype *arch, u32 index, Vec3 force)   { physBodyApplyForce   (physicsWorld, arch, index, force);   }
-void physApplyImpulse (Archetype *arch, u32 index, Vec3 impulse) { physBodyApplyImpulse (physicsWorld, arch, index, impulse); }
-void physSetVelocity  (Archetype *arch, u32 index, Vec3 vel)     { physBodySetVelocity  (physicsWorld, arch, index, vel);     }
-Vec3 physGetVelocity  (Archetype *arch, u32 index)               { return physBodyGetVelocity (physicsWorld, arch, index);    }
-Vec3 physGetPosition  (Archetype *arch, u32 index)               { return physBodyGetPosition(physicsWorld, arch, index);    }
 
 //=====================================================================================================================
 // Physics DLL loading
@@ -1598,23 +1199,4 @@ void physShutdown(void)
 void physTick(f32 dt)
 {
     if (physicsWorld) physWorldStep(physicsWorld, dt);
-}
-
-DAPI void physWorldDebugDraw(PhysicsWorld *world, PhysDebugBodyFn fn, void *userdata)
-{
-    if (!world || !fn) return;
-    for (u32 i = 0; i < g_bodyCount; i++)
-    {
-        Vec3 center = {g_bpPosX[i], g_bpPosY[i], g_bpPosZ[i]};
-        Vec3 half   = {g_bpHalfX[i], g_bpHalfY[i], g_bpHalfZ[i]};
-        fn(center, half, g_bpRadius[i], g_bpShape[i], userdata);
-    }
-}
-
-void physAutoRegisterScene(SceneData *scene)
-{
-    if (!physicsWorld || !scene) return;
-    for (u32 i = 0; i < scene->archetypeCount; i++)
-        if (FLAG_CHECK(scene->archetypes[i].flags, ARCH_PHYSICS_BODY))
-            physRegisterArchetype(physicsWorld, &scene->archetypes[i]);
 }

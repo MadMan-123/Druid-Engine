@@ -203,9 +203,15 @@ static const c8 *TPL_GAME_H =
 static const c8 *TPL_GAME_CPP =
     "#include \"game.h\"\n"
     "\n"
+    "// Defined in src/archetypes.gen.c, which the editor rewrites whenever an archetype is generated.\n"
+    "extern \"C\" void druidRegisterArchetypes(GameRuntime *rt);\n"
+    "\n"
     "static void gameInit(const c8 *projectDir)\n"
     "{\n"
     "    runtimeCreate(projectDir, runtimeDefaultConfig());\n"
+    "    // Standalone: the runtime fills, updates and draws every archetype.\n"
+    "    // Editor play: does nothing, the editor runs archetypes itself.\n"
+    "    druidRegisterArchetypes(runtime);\n"
     "}\n"
     "\n"
     "static void gameUpdate(f32 dt)\n"
@@ -335,13 +341,22 @@ static const c8 *TPL_SHADER_FRAG =
 
 // ---- template: CMakeLists.txt ----
 static const c8 *TPL_CMAKELISTS =
-    "cmake_minimum_required(VERSION 3.15)\n"
+    "cmake_minimum_required(VERSION 3.26)\n"
     "project(Game C CXX)\n"
     "get_filename_component(DRUID_PROJECT_NAME \"${CMAKE_SOURCE_DIR}\" NAME)\n"
     "\n"
     "set(CMAKE_C_STANDARD 11)\n"
-    "set(CMAKE_CXX_STANDARD 17)\n"
+    // C++26 + reflection lets the generated .cpp check its struct against the field list
+    // at compile time. The generated code itself does not need it (clangd has no
+    // reflection, see .clangd). C files are untouched; the engine itself stays C11.
+    "set(CMAKE_CXX_STANDARD 26)\n"
+    "set(CMAKE_CXX_STANDARD_REQUIRED ON)\n"
+    "if(CMAKE_CXX_COMPILER_ID STREQUAL \"GNU\")\n"
+    "    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-freflection>)\n"
+    "endif()\n"
     "set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS OFF)\n"
+    // build/compile_commands.json is what clangd reads to find include paths and flags.
+    "set(CMAKE_EXPORT_COMPILE_COMMANDS ON)\n"
     "\n"
     "set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin)\n"
     "set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin)\n"
@@ -368,7 +383,13 @@ static const c8 *TPL_CMAKELISTS =
     "list(FILTER GAME_SOURCES EXCLUDE REGEX \"main\\\\.cpp$\")\n"
     "\n"
     "add_library(game SHARED ${GAME_SOURCES})\n"
-    "target_compile_definitions(game PRIVATE GAME_EXPORT)\n"
+    // DRUID_SYSTEM_EXPORT is set for the whole target (not per-file) so DSAPI
+    // resolves to dllexport in every archetype header, regardless of which
+    // .c file includes which other archetype's header first. Without this,
+    // a file that #includes another archetype's .h without having defined
+    // DRUID_SYSTEM_EXPORT itself gets dllimport for symbols that actually
+    // live in this same DLL, which fails to link.
+    "target_compile_definitions(game PRIVATE GAME_EXPORT DRUID_SYSTEM_EXPORT)\n"
     "\n"
     "if(MSVC)\n"
     "    target_link_libraries(game PRIVATE\n"
@@ -397,16 +418,24 @@ static const c8 *TPL_CMAKELISTS =
     "target_compile_definitions(game_standalone PRIVATE DRUID_APP_TITLE=\\\"${DRUID_PROJECT_NAME}\\\")\n"
     "set_target_properties(game_standalone PROPERTIES OUTPUT_NAME \"${DRUID_PROJECT_NAME}\")\n"
     "\n"
+    // Copy the whole deps/bin folder, not a list of names: a named list went
+    // stale and games failed to start with "Entry Point Not Found" because the
+    // compiler runtime DLLs were missing next to the exe.
     "add_custom_command(TARGET game POST_BUILD\n"
-    "    COMMAND ${CMAKE_COMMAND} -E copy_if_different\n"
-    "        ${DEPS_DIR}/bin/libdruid.dll       $<TARGET_FILE_DIR:game>\n"
-    "    COMMAND ${CMAKE_COMMAND} -E copy_if_different\n"
-    "        ${DEPS_DIR}/bin/glew32.dll         $<TARGET_FILE_DIR:game>\n"
-    "    COMMAND ${CMAKE_COMMAND} -E copy_if_different\n"
-    "        ${DEPS_DIR}/bin/SDL3.dll           $<TARGET_FILE_DIR:game>\n"
-    "    COMMAND ${CMAKE_COMMAND} -E copy_if_different\n"
-    "        ${DEPS_DIR}/bin/libassimp-6.dll    $<TARGET_FILE_DIR:game>\n"
+    "    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different\n"
+    "        ${DEPS_DIR}/bin $<TARGET_FILE_DIR:game>\n"
     ")\n";
+
+// ---- template: .clangd ----
+// clangd reads build/compile_commands.json, which holds GCC's -freflection. clang does
+// not know that flag yet, so without this file clangd fails on every C++ file.
+static const c8 *TPL_CLANGD =
+    "# clangd reads build/compile_commands.json (CMake writes it). That file holds GCC's\n"
+    "# C++26 reflection flag, which clang does not know yet, so it is removed here.\n"
+    "# Nothing is lost: generated code does not need reflection. The one reflection check\n"
+    "# in each archetype .cpp sits behind #if defined(__cpp_impl_reflection), which clangd skips.\n"
+    "CompileFlags:\n"
+    "  Remove: -freflection\n";
 
 // ============================================================================
 
@@ -421,12 +450,17 @@ b8 generateProjectFiles(const c8 *projectDir)
     if (!writeTemplate(projectDir, "res/shader.vert", TPL_SHADER_VERT)) return false;
     if (!writeTemplate(projectDir, "res/shader.frag", TPL_SHADER_FRAG)) return false;
     if (!writeTemplate(projectDir, "CMakeLists.txt",  TPL_CMAKELISTS))  return false;
+    if (!writeTemplate(projectDir, ".clangd",         TPL_CLANGD))      return false;
 
     if (!copyEngineFiles(projectDir))
     {
         ERROR("Failed to copy engine files to project");
         return false;
     }
+
+    // game.cpp calls druidRegisterArchetypes, so the file must exist even with no archetypes.
+    if (!generateArchetypeRegistry(projectDir))
+        return false;
 
     INFO("Generated project files in %s", projectDir);
     return true;
@@ -589,10 +623,6 @@ b8 buildStandalone(const c8 *projectDir, const c8 *scenePath, c8 *outLog, u32 lo
     struct { const c8 *src; const c8 *dst; } exeFiles[] = {
 #ifdef _WIN32
         {"bin/libgame.dll",         "export/libgame.dll"},
-        {"deps/bin/libdruid.dll",   "export/libdruid.dll"},
-        {"deps/bin/glew32.dll",     "export/glew32.dll"},
-        {"deps/bin/SDL3.dll",       "export/SDL3.dll"},
-        {"deps/bin/libassimp-6.dll","export/libassimp-6.dll"},
 #else
         {"bin/game_standalone",     "export/game_standalone"},
         {"bin/libgame.so",          "export/libgame.so"},
@@ -629,9 +659,14 @@ b8 buildStandalone(const c8 *projectDir, const c8 *scenePath, c8 *outLog, u32 lo
             copied++;
     }
 
-    // copy res/ and scenes/ directories
+    // copy res/ and scenes/ directories, and every engine/runtime DLL
     {
         c8 src[MAX_PATH_LENGTH], dst[MAX_PATH_LENGTH];
+        // deps/bin holds everything the exe needs at load time (see copyEngineFiles).
+        snprintf(src, sizeof(src), "%s/deps/bin", projectDir);
+        snprintf(dst, sizeof(dst), "%s/export", projectDir);
+        platformDirCopyRecursive(src, dst);
+
         snprintf(src, sizeof(src), "%s/res", projectDir);
         snprintf(dst, sizeof(dst), "%s/export/res", projectDir);
         createDir(dst);
@@ -695,6 +730,16 @@ b8 copyEngineFiles(const c8 *projectDir)
         {"deps/glew32.dll",            "deps/bin/glew32.dll"},
         {"deps/SDL3.dll",              "deps/bin/SDL3.dll"},
         {"deps/assimp-vc143-mt.dll",   "deps/bin/assimp-vc143-mt.dll"},
+        // compiler runtime + Assimp's own dependencies. The engine build copies
+        // these into bin/ (DRUID_RUNTIME_DLLS in the root CMakeLists.txt). Keep
+        // the two lists the same.
+        {"bin/libstdc++-6.dll",        "deps/bin/libstdc++-6.dll"},
+        {"bin/libgcc_s_seh-1.dll",     "deps/bin/libgcc_s_seh-1.dll"},
+        {"bin/libwinpthread-1.dll",    "deps/bin/libwinpthread-1.dll"},
+        {"bin/libgomp-1.dll",          "deps/bin/libgomp-1.dll"},
+        {"bin/libminizip-1.dll",       "deps/bin/libminizip-1.dll"},
+        {"bin/zlib1.dll",              "deps/bin/zlib1.dll"},
+        {"bin/libbz2-1.dll",           "deps/bin/libbz2-1.dll"},
         // mingw import libs
         {"bin/libdruid.dll.a",         "deps/lib/libdruid.dll.a"},
         {"deps/libglew.dll.a",         "deps/lib/libglew.dll.a"},
@@ -720,6 +765,37 @@ b8 copyEngineFiles(const c8 *projectDir)
     }
 
     INFO("Copied engine files to %s (%u/%u files)", projectDir, copied, fileCount);
+
+    // Engine pipeline shaders. The standalone runtime loads these from res/engine/; without them
+    // it cannot draw deferred, so a failed copy fails the whole step. The editor's G-buffer shader
+    // is Editor/res/shader.*, saved as gbuffer.* so it does not clash with the project's shader.*.
+    struct { const c8 *src; const c8 *dst; } shaders[] = {
+        {"Editor/res/shader.vert",            ENGINE_RES_FOLDER "gbuffer.vert"},
+        {"Editor/res/shader.frag",            ENGINE_RES_FOLDER "gbuffer.frag"},
+        {"Editor/res/deferred_lighting.vert", ENGINE_RES_FOLDER "deferred_lighting.vert"},
+        {"Editor/res/deferred_lighting.frag", ENGINE_RES_FOLDER "deferred_lighting.frag"},
+        {"Editor/res/Skybox.vert",            ENGINE_RES_FOLDER "Skybox.vert"},
+        {"Editor/res/Skybox.frag",            ENGINE_RES_FOLDER "Skybox.frag"},
+    };
+    snprintf(dir, sizeof(dir), "%s/" ENGINE_RES_FOLDER, projectDir);
+    if (!createDir(dir))
+    {
+        ERROR("copyEngineFiles: cannot create %s", dir);
+        return false;
+    }
+    u32 shaderCount = sizeof(shaders) / sizeof(shaders[0]);
+    for (u32 i = 0; i < shaderCount; i++)
+    {
+        c8 srcPath[MAX_PATH_LENGTH], dstPath[MAX_PATH_LENGTH];
+        snprintf(srcPath, sizeof(srcPath), "%s/%s", engineRoot, shaders[i].src);
+        snprintf(dstPath, sizeof(dstPath), "%s/%s", projectDir, shaders[i].dst);
+        if (!copyFileSingle(srcPath, dstPath))
+        {
+            ERROR("copyEngineFiles: failed to copy engine shader %s to %s", srcPath, dstPath);
+            return false;
+        }
+    }
+    INFO("Copied %u engine shaders to %s/" ENGINE_RES_FOLDER, shaderCount, projectDir);
     return true;
 }
 
@@ -735,22 +811,40 @@ b8 updateProject(const c8 *projectDir, c8 *outLog, u32 logSize)
     c8 engineRoot[MAX_PATH_LENGTH];
     getEngineRoot(engineRoot, sizeof(engineRoot));
 
-    // Try ninja at the engine root first (preferred), fall back to cmake build dir
+    // Prefer the configured build/ directory (whatever generator it was set up
+    // with — cmake --build dispatches to the right one). A root-level
+    // build.ninja is not reliably in sync with that configured build (it went
+    // stale and silently broke "Update Project" for every project — the
+    // ninja invocation failed with "CMakeFiles/rules.ninja not found" and
+    // nothing downstream ever surfaced that as more than a build failure), so
+    // only fall back to it if there's no real build/ dir to use instead.
     c8 cmd[2048];
-    c8 ninjaCheck[MAX_PATH_LENGTH];
-    snprintf(ninjaCheck, sizeof(ninjaCheck), "%s/build.ninja", engineRoot);
-    FILE *nf = fopen(ninjaCheck, "r");
-    if (nf)
+    c8 buildCacheCheck[MAX_PATH_LENGTH];
+    snprintf(buildCacheCheck, sizeof(buildCacheCheck), "%s/build/CMakeCache.txt", engineRoot);
+    FILE *bf = fopen(buildCacheCheck, "r");
+    if (bf)
     {
-        fclose(nf);
-        // Use full path to ninja in case it's not in PATH
+        fclose(bf);
         snprintf(cmd, sizeof(cmd),
-                 "cd /d \"%s\" && C:\\msys64\\mingw64\\bin\\ninja.exe 2>&1", engineRoot);
+                 "cd /d \"%s/build\" && cmake --build . 2>&1", engineRoot);
     }
     else
     {
-        snprintf(cmd, sizeof(cmd),
-                 "cd /d \"%s/build\" && cmake --build . 2>&1", engineRoot);
+        c8 ninjaCheck[MAX_PATH_LENGTH];
+        snprintf(ninjaCheck, sizeof(ninjaCheck), "%s/build.ninja", engineRoot);
+        FILE *nf = fopen(ninjaCheck, "r");
+        if (nf)
+        {
+            fclose(nf);
+            // Use full path to ninja in case it's not in PATH
+            snprintf(cmd, sizeof(cmd),
+                     "cd /d \"%s\" && C:\\msys64\\mingw64\\bin\\ninja.exe 2>&1", engineRoot);
+        }
+        else
+        {
+            snprintf(cmd, sizeof(cmd),
+                     "cd /d \"%s/build\" && cmake --build . 2>&1", engineRoot);
+        }
     }
 
     FILE *pipe = (FILE *)platformPipeOpen(cmd);

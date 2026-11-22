@@ -186,6 +186,22 @@ void cleanUpResourceManager(ResourceManager *manager)
     dfree(manager, sizeof(ResourceManager), MEM_TAG_RENDERER);
 }
 
+// True when filePath sits in <resDir>/engine/. Those engine shaders are loaded by path in
+// runtime.c; loading them here by bare file name would collide with project shaders that
+// share a name (e.g. a project's own Skybox.vert).
+static b8 isInEngineResFolder(const c8 *filePath, const c8 *resDir)
+{
+    u32 dirLen = (u32)strlen(resDir);
+    if (strncmp(filePath, resDir, dirLen) != 0)
+        return false;
+
+    // listFilesInDirectory can produce "res//engine/..." so skip any extra slashes
+    const c8 *rest = filePath + dirLen;
+    while (*rest == '/')
+        rest++;
+    return strncmp(rest, ENGINE_RES_SUBDIR, strlen(ENGINE_RES_SUBDIR)) == 0;
+}
+
 DAPI void readResources(ResourceManager *manager, const c8 *filename)
 {
     u32 modelExtCount = 3;
@@ -291,6 +307,8 @@ DAPI void readResources(ResourceManager *manager, const c8 *filename)
         for (u32 i = 0; i < outCount; i++)
         {
             const c8 *filePath = (const c8 *)output[i];
+            if (isInEngineResFolder(filePath, resDir))
+                continue;
             c8 copyBuffer[512];
             strcpy(copyBuffer, filePath);
 

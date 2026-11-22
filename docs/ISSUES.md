@@ -11,7 +11,7 @@ Fix the file helpers so they work correctly on Windows and non-Windows builds.
 - Related roadmap: [ROADMAP](ROADMAP.md)
 - Suggested fix: switch read/write paths to binary mode, finish the non-Windows recursion branch, then remove or wire up any declared-only helper that no one uses.
 
-## Issue 02 - Build matrix cleanup
+## Issue 03 - Build matrix cleanup
 
 Make the build scripts less fragile before adding more platform/toolchain support.
 

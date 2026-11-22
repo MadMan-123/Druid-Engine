@@ -115,7 +115,14 @@ STATIC_ASSERT(sizeof(f64) == 8, "Expected f64 to be 8 bytes.");
 #endif
 
 // System DLL export macro — used by generated archetype code.
-// User projects define DRUID_SYSTEM_EXPORT before including druid.h.
+// All archetype .c/.cpp files in a project link into ONE "game" DLL, so
+// DRUID_SYSTEM_EXPORT must be set for the whole game target (CMake:
+// target_compile_definitions(game PRIVATE DRUID_SYSTEM_EXPORT)) rather than
+// per-file — otherwise a system that #includes another archetype's header
+// resolves DSAPI to dllimport for a symbol that actually lives in the same
+// DLL, which fails to link. game_standalone / other binaries that only
+// consume the DLL from outside should leave DRUID_SYSTEM_EXPORT undefined
+// so they correctly dllimport instead.
 #ifdef DRUID_SYSTEM_EXPORT
   #ifdef _WIN32
     #define DSAPI __declspec(dllexport)
@@ -485,6 +492,7 @@ extern "C"
         MEM_TAG_MODEL,
         MEM_TAG_GEOMETRY_BUFFER,
         MEM_TAG_AUDIO,
+        MEM_TAG_APPLICATION,
         MEM_TAG_MAX
     } MemTag;
 
@@ -742,7 +750,10 @@ extern "C"
     // Archetype flags (stored in Archetype.flags as a b8 bitfield)
     #define ARCH_SINGLE       0  // holds exactly one entity (e.g. Player)
     #define ARCH_PERSISTENT   1  // survives scene switches
-    #define ARCH_PHYSICS_BODY 2  // engine tracks this archetype for physics simulation
+    // File / editor flag only: the archetype was generated with a "Body" field. It is
+    // written to DRUID_FLAGS but kept out of <NAME>_FLAGS. At runtime the Body field
+    // itself (Archetype.bodyField) is the truth.
+    #define ARCH_PHYSICS_BODY 2
     #define ARCH_BUFFERED     3  // pool semantics, Alive field at index 0
     #define ARCH_NO_SPLIT     4  // all fields in one contiguous block (no hot/cold separation)
 
@@ -765,8 +776,15 @@ extern "C"
         u32 deadCount;
         u32 cachedEntityCount;
         u8  flags;
-        b8  isTrigger;             // skips impulse resolution; fires onTrigger* callbacks
+        b8  isTrigger;             // its bodies skip impulse resolution; fires onTrigger* callbacks
         CollisionCallbacks cbs;    // per-archetype collision event callbacks
+        // Index of the 4-byte field named exactly "Transform" (a TransformID),
+        // "Render" (a RenderID) and "Body" (a BodyID), or -1. Found once in
+        // createArchetype so nothing else has to look fields up by name. The row
+        // owns all three ids: despawn and destroyArchetype free them.
+        i32 transformField;
+        i32 renderField;
+        i32 bodyField;
     } Archetype;
 
     // EntityRef — stable identity for one entity: archetype pointer + pool index
@@ -777,12 +795,19 @@ extern "C"
         u32        poolIdx;
     } EntityRef;
 
+    // Id of a physics body in the body store (see "Body store" in the physics section).
+    // Declared here because ContactInfo carries two.
+    typedef u32 BodyID;
+
     // ContactInfo — passed to every collision/trigger callback
-    // 'self' is the archetype that owns this callback; 'other' is the counterpart
+    // 'self' is the archetype that owns this callback; 'other' is the counterpart.
+    // A body that belongs to no archetype (a static scene collider) has other.arch == NULL.
     typedef struct ContactInfo_s
     {
         EntityRef self;
         EntityRef other;
+        BodyID    selfBody;
+        BodyID    otherBody;
         Vec3      normal;   // points from other toward self
         Vec3      point;    // world-space contact point
         f32       depth;
@@ -813,6 +838,32 @@ extern "C"
 
     // Get the archetype soa field pointers for the given arena index.
     DAPI void **getArchetypeFields(Archetype *arch, u32 arenaIndex);
+
+    // One column of one chunk, typed. Checks that elemSize matches the field's size in
+    // the layout. Returns NULL (after an ERROR) on a bad archetype, chunk, field or size.
+    DAPI void *archetypeColumn(Archetype *arch, u32 chunkIndex, u32 field, u32 elemSize);
+
+    // ARCH_COLUMN(arch, chunkIndex, PLAYER_HEALTH, f32) -> f32 *, for one column and no struct.
+    // The size check catches a Type that does not match the field. For all columns of a
+    // chunk at once use the generated <name>Chunk(arch, chunkIndex) instead. Not for
+    // array fields such as c8[256]: a pointer-to-array cannot be written as Type *.
+    // Only for archetypes with a <NAME>_FIELDS list (C archetypes and older headers). A C++
+    // archetype has no PLAYER_BODY-style index enum: its chunk struct is the field list,
+    // so use playerChunk(arch, chunkIndex).Body there.
+    #define ARCH_COLUMN(arch, chunkIndex, FIELD_ENUM, Type) \
+        ((Type *)archetypeColumn((arch), (chunkIndex), (u32)(FIELD_ENUM), (u32)sizeof(Type)))
+
+    // Fills a generated <Name>Chunk struct (one column pointer per field, then `u32 count`)
+    // for chunk chunkIndex, with no per-field code: the struct is just the layout's
+    // column pointers in order, followed by the entity count.
+    //   chunkOut / chunkSize: the struct and sizeof(it). chunkSize must equal
+    //   layout->count pointers plus the u32, padded the way the compiler pads the
+    //   struct; anything else means the struct and the layout disagree, so it logs an
+    //   ERROR, zeroes the struct and returns false.
+    //   A chunk that does not exist yet (no entity spawned) is not an error: the struct
+    //   is zeroed (NULL columns, count 0) and the result is false.
+    // Returns true only when the struct was filled from a real chunk.
+    DAPI b8 archetypeFillChunk(Archetype *arch, u32 chunkIndex, void *chunkOut, u32 chunkSize);
 
     // Pool API for buffered archetypes (isBuffered == true).
     // Alive field is always at index 0; indices are stable (no swap-remove).
@@ -859,7 +910,10 @@ extern "C"
     #define MAX_SCENE_NAME 128
     #endif
 
-    typedef void (*ECSSystemInitFn)(void);
+    // Called once when the system starts, before any scene entity is added.
+    // arch is the system's archetype: keep the pointer so Spawn works even
+    // while the archetype is still empty.
+    typedef void (*ECSSystemInitFn)(Archetype *arch);
     typedef void (*ECSSystemUpdateFn)(Archetype *arch, f32 dt);
     typedef struct Renderer Renderer;  // forward declaration
     typedef void (*ECSSystemRenderFn)(Archetype *arch, Renderer *r);
@@ -875,6 +929,135 @@ extern "C"
 
     // the DLL must export this
     typedef void (*GetECSSystemFn)(ECSSystemPlugin *out);
+
+    // DRUID_SYSTEM(Player, player)             uses playerUpdate
+    // DRUID_SYSTEM_WITH_RENDER(Player, player) also uses playerRender
+    //
+    // Writes the plumbing every archetype system needs. Define playerUpdate (and
+    // playerRender) before it; the generated header already declares playerUpdate.
+    // To write your own Init, copy this expansion into your .c / .cpp and edit it:
+    //
+    //   static Archetype *s_arch = NULL;
+    //   void playerInit(Archetype *arch)  { s_arch = arch; }
+    //   void playerDestroy(void)          { s_arch = NULL; }
+    //   Archetype *playerGetArchetype(void) { return s_arch; }
+    //   void druidGetECSSystem_Player(ECSSystemPlugin *out)
+    //   {
+    //       out->init    = playerInit;
+    //       out->update  = playerUpdate;
+    //       out->render  = NULL;          // playerRender for DRUID_SYSTEM_WITH_RENDER
+    //       out->destroy = playerDestroy;
+    //   }
+    //
+    // The runtime and the editor both call init with the archetype before the first
+    // update, so s_arch is set before any Spawn.
+    // DRUID_SYSTEM_BODY is the shared part: use the two macros below it.
+    #define DRUID_SYSTEM_BODY(Name, name, renderFn)                  \
+        static Archetype *s_arch = NULL;                             \
+        void name##Init(Archetype *arch) { s_arch = arch; }          \
+        void name##Destroy(void) { s_arch = NULL; }                  \
+        Archetype *name##GetArchetype(void) { return s_arch; }       \
+        void druidGetECSSystem_##Name(ECSSystemPlugin *out)          \
+        {                                                            \
+            out->init    = name##Init;                               \
+            out->update  = name##Update;                             \
+            out->render  = (renderFn);                               \
+            out->destroy = name##Destroy;                            \
+        }
+
+    #define DRUID_SYSTEM(Name, name)             DRUID_SYSTEM_BODY(Name, name, NULL)
+    #define DRUID_SYSTEM_WITH_RENDER(Name, name) DRUID_SYSTEM_BODY(Name, name, name##Render)
+
+    //=====================================================================================================================
+    // Chunk structs, as the generated archetype headers write them
+    //
+    // A <Name>Chunk is one pointer per field of one chunk, then `u32 count` (the number of
+    // entities in it). playerChunk(arch, i) fills one; in C++ `for (PlayerChunk chunk :
+    // playerChunks(arch))` walks them all.
+
+    // DRUID_HOT / DRUID_COLD mark a C++ archetype's chunk members as hot or cold. With C++26
+    // reflection (GCC -freflection) they are annotations the layout is built from; in C and
+    // everywhere else (clangd) they expand to nothing, so the header stays plain code.
+    #if defined(__cplusplus) && defined(__cpp_impl_reflection)
+    extern "C++"
+    {
+        namespace druid
+        {
+            struct HotTag {};
+            struct ColdTag {};
+            inline constexpr HotTag  hot{};
+            inline constexpr ColdTag cold{};
+        }
+    }
+    #define DRUID_HOT  [[=druid::hot]]
+    #define DRUID_COLD [[=druid::cold]]
+    #else
+    #define DRUID_HOT
+    #define DRUID_COLD
+    #endif
+
+    // DRUID_CHUNK_FN(Player, player): static inline PlayerChunk playerChunk(Archetype *, u32).
+    // Needs the PlayerChunk struct declared first.
+    #define DRUID_CHUNK_FN(Name, name)                                                    \
+        static inline Name##Chunk name##Chunk(Archetype *arch, u32 chunkIndex)            \
+        {                                                                                 \
+            Name##Chunk chunk;                                                            \
+            archetypeFillChunk(arch, chunkIndex, &chunk, (u32)sizeof(chunk));             \
+            return chunk;                                                                 \
+        }
+
+    // DRUID_CHUNK_RANGE(Player, player): C++ only, playerChunks(arch) for the range-for.
+    // extern "C++" because a template cannot have the header's C linkage.
+    #ifdef __cplusplus
+    extern "C++"
+    {
+        namespace druid
+        {
+            template <typename Chunk>
+            struct ChunkRange
+            {
+                Archetype *arch;
+                Chunk    (*chunkAt)(Archetype *arch, u32 chunkIndex);
+
+                struct Iterator
+                {
+                    Archetype *arch;
+                    Chunk    (*chunkAt)(Archetype *arch, u32 chunkIndex);
+                    u32        index;
+
+                    Chunk     operator*() const { return chunkAt(arch, index); }
+                    Iterator &operator++()      { index++; return *this; }
+                    bool      operator!=(const Iterator &other) const { return index != other.index; }
+                };
+
+                Iterator begin() const { return Iterator{arch, chunkAt, 0}; }
+                // Read once when the loop starts: chunks added during the loop are not visited.
+                Iterator end() const   { return Iterator{arch, chunkAt, arch ? arch->activeChunkCount : 0}; }
+            };
+        }
+    }
+    #define DRUID_CHUNK_RANGE(Name, name)                                                 \
+        extern "C++" inline druid::ChunkRange<Name##Chunk> name##Chunks(Archetype *arch)  \
+        {                                                                                 \
+            return druid::ChunkRange<Name##Chunk>{arch, name##Chunk};                     \
+        }
+    #else
+    #define DRUID_CHUNK_RANGE(Name, name)
+    #endif
+
+    // DRUID_ARCHETYPE_DECLARE(Player, player) goes in a C++ archetype's header, after the
+    // PlayerChunk struct. It declares Player_layout (defined in the .cpp by
+    // DRUID_ARCHETYPE_DEFINE(Player), from the struct), the system functions DRUID_SYSTEM
+    // defines, playerChunk() and, in C++, playerChunks().
+    // playerUpdate is yours: declare it in the header after this.
+    #define DRUID_ARCHETYPE_DECLARE(Name, name)                                           \
+        extern DSAPI StructLayout Name##_layout;                                          \
+        DSAPI void name##Init(Archetype *arch);                                           \
+        DSAPI void name##Destroy(void);                                                   \
+        DSAPI Archetype *name##GetArchetype(void);                                        \
+        DSAPI void druidGetECSSystem_##Name(ECSSystemPlugin *out);                        \
+        DRUID_CHUNK_FN(Name, name)                                                        \
+        DRUID_CHUNK_RANGE(Name, name)
 
     typedef struct
     {
@@ -902,10 +1085,11 @@ extern "C"
     // recompile them.
 
     #define MAX_ARCHETYPE_SYSTEMS 32
+    // Capacity written into generated headers (<NAME>_CAPACITY) for archetypes that are not buffered.
+    #define ARCHETYPE_DEFAULT_CAPACITY 256
 
     // ArchetypeFileEntry flags (stored in ArchetypeFileEntry.flags)
     // Reuses ARCH_SINGLE(0), ARCH_PERSISTENT(1), ARCH_PHYSICS_BODY(2), ARCH_BUFFERED(3)
-    #define ARCH_FILE_UNIFORM_SCALE 4  // Scale is f32 instead of Vec3
 
     typedef struct
     {
@@ -914,7 +1098,7 @@ extern "C"
         c8 sourcePath[MAX_PATH_LENGTH];    // project-relative .c path
         StructLayout layout;               // field layout
         u32 poolCapacity;                  // max pool size for buffered archetypes (0 = unlimited)
-        u8  flags;                         // ARCH_SINGLE | ARCH_PERSISTENT | ARCH_BUFFERED | ARCH_PHYSICS_BODY | ARCH_FILE_UNIFORM_SCALE
+        u8  flags;                         // ARCH_SINGLE | ARCH_PERSISTENT | ARCH_BUFFERED | ARCH_PHYSICS_BODY
     } ArchetypeFileEntry;
 
     typedef struct
@@ -925,6 +1109,9 @@ extern "C"
 
     // write the .h / .c (or .cpp) files for a given archetype into the project.
     // typeNames is a parallel array of C type strings (e.g. "Vec3", "f32").
+    // The caller passes every field, including the store id fields: "Transform"
+    // (drawn / simulated position), "Render" (drawn) and "Body" (simulated). A "Body"
+    // field is what makes it a physics body; the generated Spawn then attaches one.
     // When isBuffered is true, an automatic "Alive" field is added for instance pooling.
     // When useCpp is true, generates a .cpp file instead of .c (default is false for C files).
     DAPI b8 generateArchetypeFiles(const c8 *projectDir,
@@ -935,10 +1122,13 @@ extern "C"
                                     b8 isSingle,
                                     b8 isBuffered,
                                     u32 poolCapacity,
-                                    b8 isPhysicsBody,
                                     b8 isPersistent,
-                                    b8 uniformScale,
                                     b8 useCpp);
+
+    // Rewrite <projectDir>/src/archetypes.gen.c: one druidRegisterArchetypes(GameRuntime *)
+    // that calls runtimeAddSystem for every header in src/ holding a DRUID_GEN_BEGIN block.
+    // generateArchetypeFiles calls this itself. Returns false (and logs) on any I/O failure.
+    DAPI b8 generateArchetypeRegistry(const c8 *projectDir);
 
     // compile all archetype system DLLs in the project
     DAPI b8 buildArchetypeSystems(const c8 *projectDir, c8 *outLog, u32 logSize);
@@ -1023,7 +1213,9 @@ extern "C"
 #define MAX_SCENE_ARCHETYPES 32
 #define MAX_FIELD_NAME 64
 #define SCENE_MAGIC 0x43535244 // "DRSC"
-#define SCENE_VERSION 5
+#define SCENE_VERSION 6
+// Texture slots per material in the v6 name block, in this order: albedo, normal, metallic, roughness
+#define SCENE_MATERIAL_TEX_SLOTS 4
 
 // Define an editor-visible name size constant if not present elsewhere
 #ifndef MAX_NAME_SIZE
@@ -1038,6 +1230,13 @@ extern "C"
     // Forward-declared so SceneData can hold a pointer
     typedef struct Material Material;
 
+    // One material texture slot as named in a scene file (v6+).
+    typedef struct
+    {
+        c8  name[MAX_NAME_SIZE]; // texture file name, "" = the file named no texture here
+        u32 loadedHandle;        // the slot's handle right after the last name resolve; not saved
+    } SceneTexRef;
+
     typedef struct
     {
         u32 archetypeCount;
@@ -1050,6 +1249,11 @@ extern "C"
         // Used to remap modelID indices when resource load order differs.
         u32 modelRefCount;
         c8 (*modelRefs)[MAX_NAME_SIZE];
+        // Optional texture names for each material slot (v6+), materialCount * SCENE_MATERIAL_TEX_SLOTS
+        // entries, material-major. GL handles only mean something in the process that made them,
+        // so handles are re-resolved from these names (sceneResolveMaterialTextures).
+        u32 texRefCount;
+        SceneTexRef *texRefs;
     } SceneData;
 
     typedef struct
@@ -1108,6 +1312,7 @@ extern "C"
         b8   *sceneCameraFlags;       // "isSceneCamera"
         u32  *archetypeIDs;           // "archetypeID"
         u32  *ecsSlotIDs;             // "ecsSlotID"
+        u64  *archetypeHashes;        // "archetypeHash" — archetypeHashFromName(name), 0 = none
         u32   entityCount;
         b8    loaded;
     } SceneRuntime;
@@ -1118,6 +1323,9 @@ extern "C"
     // Populates sceneRuntime, applies materials to ResourceManager,
     // and syncs the active renderer camera to the scene-camera entity.
     DAPI b8   sceneRuntimeInit(const c8 *projectDir);
+    // Stable ID of an archetype name, stored per entity in the scene's "archetypeHash" field.
+    // 64-bit FNV-1a over the lower-cased name; 0 for NULL or "". Editor and runtime both use it.
+    DAPI u64  archetypeHashFromName(const c8 *name);
     // Replace the currently loaded scene with the one at filePath.
     // Re-extracts all standard field pointers and applies materials.
     // Call this to switch scenes at runtime (e.g. level transitions).
@@ -1150,6 +1358,10 @@ extern "C"
     // Remap SceneEntity modelID values from saved modelRefs using ResourceManager.modelIDs.
     // Returns number of entities whose modelID changed.
     DAPI u32 sceneRemapModelIDs(SceneData *data);
+    // Set each material texture handle from the name saved for it (data->texRefs, v6+).
+    // A name that is not loaded leaves its handle alone and is named in a WARN.
+    // Call again after more textures load. Returns number of slots whose handle changed.
+    DAPI u32 sceneResolveMaterialTextures(SceneData *data);
     DAPI SceneData bakeScene(Scene *scene);
     //=====================================================================================================================
 
@@ -1235,6 +1447,82 @@ extern "C"
         Vec4 rot;
         Vec3 scale;
     } Transform;
+
+    //=====================================================================================================================
+    // Transform store
+    // One engine-owned SoA of position / rotation / scale (src/systems/ecs/transformstore.c).
+    // An entity stores a TransformID instead of carrying transform fields. Physics
+    // writes the slot, the renderer reads the same slot, nothing is copied.
+    //
+    //   TransformID id = transformCreate(pos, quatIdentity(), v3One);
+    //   transforms->posY[transformIndex(id)] += 1.0f;      // hot loops: index straight in
+    //   Vec3 p = transformGetPosition(id);                 // elsewhere: checked access
+
+    typedef u32 TransformID;    // low 24 bits: slot index, high 8 bits: generation
+
+    #define TRANSFORM_INDEX_BITS       24
+    #define TRANSFORM_INDEX_MASK       0x00FFFFFFu
+    #define TRANSFORM_MAX_CAPACITY     TRANSFORM_INDEX_MASK    // the all-ones index is kept for TRANSFORM_INVALID
+    #define TRANSFORM_INVALID          ((TransformID)0xFFFFFFFFu)
+    #define TRANSFORM_DEFAULT_CAPACITY 65536u                  // about 3 MB
+
+    typedef struct
+    {
+        f32  *posX;         // position, one array per axis (SIMD friendly)
+        f32  *posY;
+        f32  *posZ;
+        Vec4 *rotation;     // quaternion
+        Vec3 *scale;
+        u8   *generation;   // bumped when a slot is freed; an id with an old value is stale
+        b8   *alive;        // slot is in use
+        u32  *freeSlots;    // stack of freed slot indices
+        u32   freeCount;
+        u32   highWater;    // slots [0, highWater) have been handed out at least once
+        u32   liveCount;
+        u32   capacity;     // fixed, so the pointers above never move
+    } TransformStore;
+
+    DAPI extern TransformStore *transforms;     // NULL until transformStoreCreate
+
+    DAPI b8   transformStoreCreate(u32 capacity);
+    DAPI void transformStoreDestroy(void);
+
+    // Returns TRANSFORM_INVALID (and logs an ERROR) if the store is full.
+    DAPI TransformID transformCreate(Vec3 position, Vec4 rotation, Vec3 scale);
+    // Frees the slot. Every copy of the id is stale afterwards.
+    DAPI void transformDestroy(TransformID id);
+    DAPI b8   transformIsValid(TransformID id);
+
+    // Slot index for direct SoA access. Does not check the id: use it in loops
+    // over ids you own, and transformIsValid or the getters everywhere else.
+    static inline u32 transformIndex(TransformID id) { return id & TRANSFORM_INDEX_MASK; }
+
+    // Checked access. A stale id logs an ERROR and reads as zero / identity.
+    DAPI Vec3      transformGetPosition(TransformID id);
+    DAPI void      transformSetPosition(TransformID id, Vec3 position);
+    DAPI Transform transformGet(TransformID id);
+    // A stale id logs an ERROR; getters read identity rotation / unit scale.
+    DAPI Vec4      transformGetRotation(TransformID id);
+    DAPI void      transformSetRotation(TransformID id, Vec4 rotation);
+    DAPI Vec3      transformGetScale(TransformID id);
+    DAPI void      transformSetScale(TransformID id, Vec3 scale);
+    DAPI void      transformSet(TransformID id, Transform transform);   // position, rotation and scale at once
+
+    // Bulk loops. Both arrays come from the per-frame allocator (frameAlloc): valid until
+    // the end of the frame, never freed by the caller. One Vec3 per id, same order.
+    // An invalid id gives v3Zero. NULL (after an ERROR) if out of frame memory or ids is
+    // NULL; NULL without an error for count 0. One ERROR per call, not per id, says how
+    // many ids were invalid.
+    DAPI Vec3 *transformsGatherPositions(const TransformID *ids, u32 count);
+    // Writes the positions back, one per id. Invalid ids are skipped (one ERROR per call).
+    DAPI void  transformsScatterPositions(const TransformID *ids, const Vec3 *positions, u32 count);
+
+    // Give archetype row `row` (pool index: chunk * chunkCapacity + local index) a new
+    // transform and store its id in the row's Transform field. ERROR and
+    // TRANSFORM_INVALID if the archetype has no Transform field or the row already
+    // has one. The row owns it: despawn / remove / destroyArchetype free it.
+    DAPI TransformID archetypeAttachTransform(Archetype *arch, u32 row, Vec3 position,
+                                              Vec4 rotation, Vec3 scale);
 
     DAPI Mat4 getModel(const Transform *transform);
 
@@ -1421,10 +1709,6 @@ extern "C"
 
         // 1-byte fields
         b8  useDeferredRendering;
-
-        // per-entity visibility from last frustum cull, frame-allocated
-        b8     *frameVisible;
-        u32     frameVisibleCount;
     } Renderer;
 
     DAPI extern Renderer *renderer;
@@ -1439,11 +1723,6 @@ extern "C"
     DAPI void rendererFlushInstances(Renderer *r, u32 ibufferIndex, u32 shaderProgram);
     DAPI void destroyRenderer(Renderer *r);
 
-    // Default forward-pass render for ECS archetypes whose ECSSystemPlugin.render is NULL.
-    // Looks up Position (Vec3), Rotation (Vec4), Scale (Vec3), ModelID (u32) fields by name;
-    // optionally skips dead entities via an Alive (b8) field.
-    DAPI void rendererDefaultArchetypeRender(Archetype *arch, Renderer *r);
-
     // Direct instanced mesh submission — use for models you know will be drawn many times
     // (particles, asteroids, foliage, etc.) without needing a full archetype.
     //
@@ -1454,6 +1733,67 @@ extern "C"
     // per unique model, so order of submission doesn't matter.
     DAPI void rendererSubmitInstance(Renderer *r, u32 modelID, const Transform *t);
     DAPI void rendererFlushInstancedModels(Renderer *r);
+
+    // Renderable store
+    // One engine-owned SoA of "draw this model at this transform"
+    // (src/systems/Rendering/renderables.c). An entity stores a RenderID instead of
+    // carrying ModelID / transform fields; rendererDrawRenderables draws them all.
+    // Same id scheme as TransformID: low 24 bits slot, high 8 bits generation.
+    //
+    //   RenderID r = renderableCreate(transformID, modelID);
+    //   renderableSetVisible(r, false);
+
+    typedef u32 RenderID;
+
+    #define RENDER_INDEX_MASK          TRANSFORM_INDEX_MASK
+    #define RENDER_MAX_CAPACITY        TRANSFORM_MAX_CAPACITY
+    #define RENDER_INVALID             ((RenderID)0xFFFFFFFFu)
+    #define RENDER_DEFAULT_CAPACITY    65536u          // about 1 MB
+    #define RENDER_MATERIAL_FROM_MODEL ((u32)0xFFFFFFFFu) // materialID meaning "use the model's own materials"
+
+    typedef struct
+    {
+        TransformID *transform;   // where to draw
+        u32  *modelID;            // index into resources->modelBuffer
+        u32  *materialID;         // RENDER_MATERIAL_FROM_MODEL, or one material for every mesh
+        b8   *visible;
+        u8   *generation;         // bumped when a slot is freed; an id with an old value is stale
+        b8   *alive;
+        u32  *freeSlots;          // stack of freed slot indices
+        u32   freeCount;
+        u32   highWater;          // slots [0, highWater) have been handed out at least once
+        u32   liveCount;
+        u32   capacity;           // fixed, so the pointers above never move
+    } RenderableStore;
+
+    DAPI extern RenderableStore *renderables;   // NULL until renderableStoreCreate
+
+    DAPI b8   renderableStoreCreate(u32 capacity);
+    DAPI void renderableStoreDestroy(void);
+
+    // ERROR and RENDER_INVALID if the transform is not valid or the store is full.
+    // Starts visible, with the model's own materials.
+    DAPI RenderID renderableCreate(TransformID transform, u32 modelID);
+    DAPI void     renderableDestroy(RenderID id);
+    DAPI b8       renderableIsValid(RenderID id);
+    DAPI void     renderableSetModel(RenderID id, u32 modelID);
+    DAPI void     renderableSetMaterial(RenderID id, u32 materialID);   // RENDER_MATERIAL_FROM_MODEL to reset
+    DAPI void     renderableSetVisible(RenderID id, b8 visible);
+    // A stale id logs an ERROR and reads as model 0 / TRANSFORM_INVALID.
+    DAPI u32         renderableGetModel(RenderID id);
+    DAPI TransformID renderableGetTransform(RenderID id);
+
+    static inline u32 renderableIndex(RenderID id) { return id & RENDER_INDEX_MASK; }
+
+    // Give archetype row `row` a renderable using the row's transform, stored in the
+    // row's Render field. ERROR and RENDER_INVALID if the archetype has no Render
+    // field, the row has no valid transform, or the row already has a renderable.
+    DAPI RenderID archetypeAttachRenderable(Archetype *arch, u32 row, u32 modelID);
+
+    // Draws every live, visible renderable with r->defaultShader, culled against the
+    // frustum and instanced per (model, material). Call once per frame inside the
+    // scene pass.
+    DAPI void rendererDrawRenderables(Renderer *r);
 
     // convenience acquire / release wrappers
     // Each returns an index into the buffer, or (u32)-1 on failure.
@@ -1575,6 +1915,10 @@ extern "C"
     //====================================================================================================================
     // Materials
     #define RES_FOLDER "res/"
+    // Engine pipeline shaders (G-buffer, deferred lighting, skybox) copied into every project
+    // by the editor's copyEngineFiles. readResources skips this folder; runtime.c loads it by path.
+    #define ENGINE_RES_SUBDIR "engine/"
+    #define ENGINE_RES_FOLDER RES_FOLDER ENGINE_RES_SUBDIR
     #define MODEL_FOLDER "res/models/"
     #define TEXTURE_FOLDER "res/textures/"
 
@@ -1903,6 +2247,9 @@ extern "C"
                                   const c8 *filename);
     DAPI void resRegisterPrimitive(ResourceManager *manager,
                                    const c8 *name, Mesh *mesh);
+    // Register the built-in "Box", "Plane" and "Sphere" models. Scenes refer to them by
+    // these names. Safe to call twice: names already registered are skipped.
+    DAPI void resRegisterBuiltinPrimitives(ResourceManager *manager);
 
     // audio lookup helpers
     DAPI i32       resFindAudio(const c8 *name);
@@ -2314,6 +2661,11 @@ extern "C"
         void (*update)(f32);
         void (*render)(f32);
         void (*destroy)();
+        // Each app is expected to pump SDL itself (SDL_PumpEvents + SDL_PollEvent
+        // loop) inside its own inputProcess — see hubProcessInput / editorProcessInput.
+        // Don't route this through druid.dll's processInput() via a callback; that
+        // was found to trigger an NVIDIA-driver-level hang. See inputUpdate() in
+        // application.c for details.
         void (*inputProcess)(void *);
         c8   title[MAX_PATH_LENGTH];
         enum ApplicationState state;
@@ -2349,13 +2701,28 @@ extern "C"
     //
     // Editor-play flow (editor owns renderer/physics/scene):
     //   runtimeCreate(projectDir, cfg)  → no-op for physics/scene/renderer (editor owns them)
-    //   runtimeUpdate                   → defers archetype physics registration until physicsWorld ready
     //   runtimeBeginScenePass / EndScenePass → no-ops (editor handles scene render)
     //
-    // Archetype registration (both modes):
-    //   runtimeRegisterArchetype(rt, &myArch) in gameInit — runtime auto-wires to physicsWorld when ready
+    // Archetype systems (standalone only):
+    //   druidRegisterArchetypes(rt) in the generated src/archetypes.gen.c calls runtimeAddSystem
+    //   once per archetype. The runtime then owns each archetype: fills it from scene entities
+    //   (transform, renderable and body ids), calls the system's update in runtimeUpdate and its
+    //   render, if it has one, in the scene pass. Renderables draw in one pass after that.
+    //
+    // Scene colliders (standalone): every scene entity with a collider that no running archetype
+    // claims becomes a static body owned by the runtime (sceneBodiesCreate). They are made just
+    // before the first physics step after a scene load (so every runtimeAddSystem has claimed its
+    // entities by then), remade when the claims change, and freed in runtimeDestroy.
 
-#define RUNTIME_MAX_PENDING_ARCHETYPES 32
+#define RUNTIME_MAX_SYSTEMS MAX_ARCHETYPE_SYSTEMS
+
+    // One archetype system owned by the runtime in standalone mode.
+    typedef struct
+    {
+        Archetype       arch;      // created and filled by runtimeAddSystem
+        ECSSystemPlugin plugin;    // init/update/render/destroy from the game code
+        u64             nameHash;  // archetypeHashFromName(layout->name), matches scene "archetypeHash"
+    } RuntimeSystem;
 
     typedef struct
     {
@@ -2388,22 +2755,35 @@ extern "C"
         // Deferred pipeline shaders (standalone)
         u32   gbufferShader;
         u32   lightingShader;
+        u32   forwardShader;       // the "default" shader (res/shader.*), used when deferred is off
 
-        // Deferred archetype registration (editor: physicsWorld NULL at plugin.init time)
-        Archetype *pendingArchetypes[RUNTIME_MAX_PENDING_ARCHETYPES];
-        u32        pendingCount;
-        b8         physRegistered;
+        // Archetype systems added with runtimeAddSystem (standalone only)
+        RuntimeSystem systems[RUNTIME_MAX_SYSTEMS];
+        u32           systemCount;
+
+        // The scene's static collider bodies need rebuilding: the scene or the set of
+        // archetypes claiming its entities changed since they were made.
+        b8            sceneBodiesDirty;
     } GameRuntime;
 
     DAPI extern GameRuntime *runtime;
 
     DAPI RuntimeConfig  runtimeDefaultConfig(void);
-    // Create the runtime. In standalone mode ("." projectDir): inits physics, loads scene,
-    // loads deferred shaders, auto-loads skybox. In editor mode: only sets up deferred archetype queue.
+    // Create the runtime. In standalone mode ("." projectDir): inits physics, loads scene
+    // (its colliders become static bodies before the first physics step), loads deferred
+    // shaders, auto-loads skybox.
+    // In editor mode: tracks the editor's renderer and scene only.
     DAPI GameRuntime   *runtimeCreate(const c8 *projectDir, RuntimeConfig cfg);
-    // Queue a gameplay archetype for physics registration (fires on first frame physicsWorld is ready).
-    DAPI void           runtimeRegisterArchetype(GameRuntime *rt, Archetype *arch);
-    // Per-frame: deferred physics registration + physWorldStep + rendererBeginFrame (standalone only).
+    // Standalone: create an archetype from layout with these flags (ARCH_* bits, e.g. ENEMY_FLAGS),
+    // fill it with the scene entities assigned to an archetype of the same name (a Transform,
+    // Render and Body field each get their id from the scene entity), and run its system
+    // (getSystem) every frame.
+    // capacity is the pool size for buffered archetypes, else a minimum (scene count wins if larger).
+    // Editor play mode: does nothing and returns NULL — the editor drives archetypes itself.
+    // Returns the runtime-owned archetype, or NULL on failure (logged).
+    DAPI Archetype     *runtimeAddSystem(GameRuntime *rt, StructLayout *layout, u32 capacity,
+                                         u8 flags, GetECSSystemFn getSystem);
+    // Per-frame: archetype system updates + physWorldStep + rendererBeginFrame (standalone only).
     // Call at the END of your gameUpdate so the camera is already moved before the UBO upload.
     DAPI void           runtimeUpdate(GameRuntime *rt, f32 dt);
     // Begin the scene geometry pass: standalone binds G-buffer and draws sceneRuntime entities.
@@ -2414,7 +2794,7 @@ extern "C"
     // Free all owned resources (physics, scene data, shaders, skybox mesh/tex).
     DAPI void           runtimeDestroy(GameRuntime *rt);
     // Load a scene by name (e.g. "level2.drsc") — resolves to projectDir/scenes/<name>.
-    // Re-registers scene archetypes with physics. Safe to call mid-game.
+    // Replaces the scene's static collider bodies with the new scene's. Safe to call mid-game.
     DAPI b8             changeScene(GameRuntime *rt, const c8 *sceneName);
     // Refresh rt->camera after the renderer's active camera slot changes.
     DAPI Camera        *getActiveCamera(GameRuntime *rt);
@@ -2435,6 +2815,9 @@ extern "C"
     DAPI b8 isMouseDown(u32 button);
 
     DAPI void getMouseDelta(f32 *x, f32 *y);
+
+    // Absolute mouse position in window pixel coordinates (top-left origin, Y-down).
+    DAPI Vec2 getMousePosition(void);
 
 #define GAMEPAD_MAX 4
     DAPI extern SDL_Gamepad *gamepads[GAMEPAD_MAX];
@@ -2532,44 +2915,169 @@ extern "C"
     // Physics Engine
 
     typedef enum { PHYS_BODY_STATIC = 0, PHYS_BODY_DYNAMIC = 1, PHYS_BODY_KINEMATIC = 2 } PhysBodyType;
-    typedef enum { PHYS_SHAPE_SPHERE, PHYS_SHAPE_BOX, PHYS_SHAPE_CYLINDER, PHYS_SHAPE_MESH, PHYS_SHAPE_COUNT } PhysShapeType;
 
-    typedef struct { f32 friction; f32 restitution; f32 density; } PhysMaterial;
-    typedef struct { Vec3 point; Vec3 normal; f32 depth; } ContactPoint;
+    // Collider shapes (same numbers as the scene entity "colliderShape" field: 0 = none)
+    #define PSHAPE_SPHERE 1u
+    #define PSHAPE_BOX    2u
+
+    // normalImpulse/tangentImpulse are solver scratch: the running accumulated
+    // impulse across solver iterations, clamped so a contact can only ever push
+    // (never pull). Without accumulation the solver re-derives the impulse from
+    // scratch each iteration and never converges for stacks/racks.
+    typedef struct { Vec3 point; Vec3 normal; f32 depth; f32 normalImpulse; f32 tangentImpulse; } ContactPoint;
 
 #define MAX_CONTACT_POINTS 4
 
     typedef struct
     {
-        u32          bodyA;
+        u32          bodyA;     // index of the collision pair this manifold came from
         u32          bodyB;
         ContactPoint points[MAX_CONTACT_POINTS];
         u32          pointCount;
     } ContactManifold;
 
-    typedef void (*CollisionFn)(u32 self, u32 other, const ContactManifold *manifold);
-    typedef void (*TriggerFn)(u32 self, u32 other);
+    //=====================================================================================================================
+    // Body store
+    // One engine-owned SoA of physics bodies (src/systems/Physics/bodies.c). An entity
+    // stores a BodyID; the body points at the entity's TransformID, and physics writes
+    // the position straight into that transform slot. The renderer reads the same slot.
+    // Same id scheme as TransformID: low 24 bits slot, high 8 bits generation.
+    //
+    //   BodyDesc desc = bodyDescDefault();       // dynamic, 1 kg, box sized from the scale
+    //   desc.shape = PSHAPE_SPHERE;
+    //   BodyID b = bodyCreate(transformID, &desc);
+    //   bodyApplyImpulse(b, (Vec3){0.0f, 5.0f, 0.0f});
 
-    typedef struct { Vec3 origin; Vec3 direction; f32 maxDistance; u32 layerMask; } PhysRay;
-    typedef struct { Vec3 point; Vec3 normal; f32 distance; u32 bodyIndex; b8 hit; } PhysRayHit;
+    #define BODY_INDEX_MASK       TRANSFORM_INDEX_MASK
+    #define BODY_INVALID          ((BodyID)0xFFFFFFFFu)
+    #define BODY_DEFAULT_CAPACITY 65536u     // about 6 MB
+    // The step keeps per-body scratch arrays of this size, so it is a compile-time limit.
+    #define BODY_MAX_CAPACITY     1048576u
 
-    // Opaque — defined in physics.c (PhysicsWorld forward-declared before Archetype)
-    typedef struct SpatialHashGrid SpatialHashGrid;
+    typedef struct
+    {
+        TransformID *transform;   // where the body is; physics moves it
+        Vec3 *velocity;           // linear velocity, m/s
+        Vec3 *force;              // summed this step, cleared after integration
+        u8   *type;               // PhysBodyType
+        f32  *mass;
+        f32  *invMass;            // 1 / mass for dynamic bodies with mass > 0, else 0
+        f32  *restitution;        // bounciness 0..1; a contact uses the lower of the two
+        f32  *damping;            // linear damping per second
+        u8   *shape;              // PSHAPE_SPHERE or PSHAPE_BOX
+        f32  *radius;             // sphere radius
+        Vec3 *halfExtents;        // box half extents (axis aligned, rotation is ignored)
+        Vec3 *offset;             // collider centre minus transform position
+        b8   *ccd;                // swept test so a fast body cannot pass through a thin one
+        EntityRef *owner;         // archetype row that owns it; arch == NULL for none
+        u8   *generation;         // bumped when a slot is freed; an id with an old value is stale
+        b8   *alive;
+        u32  *freeSlots;          // stack of freed slot indices
+        u32   freeCount;
+        u32   highWater;          // slots [0, highWater) have been handed out at least once
+        u32   liveCount;
+        u32   capacity;           // fixed, so the pointers above never move
+    } BodyStore;
 
-    // Include in any archetype definition to make it a physics body
-#define PHYSICS_BODY_FIELDS                \
-    FIELD(u32, PhysicsBodyType),           \
-    FIELD(u32, ColliderHandle),            \
-    VEC3_FIELDS(LinearVelocity),           \
-    VEC3_FIELDS(AngularVelocity),          \
-    VEC3_FIELDS(Force),                    \
-    VEC3_FIELDS(Torque),                   \
-    FIELD(f32, Mass),                      \
-    FIELD(f32, InvMass),                   \
-    FIELD(f32, LinearDamping),             \
-    FIELD(f32, AngularDamping),            \
-    FIELD(u32, CollisionLayer),            \
-    FIELD(u32, CollisionMask)
+    // What a new body looks like. Start from bodyDescDefault() and change what you need.
+    typedef struct
+    {
+        PhysBodyType type;        // dynamic falls and is pushed; static and kinematic never move by physics
+        f32  mass;                // kg, dynamic only; 0 means it never moves (logged)
+        u32  shape;               // PSHAPE_SPHERE or PSHAPE_BOX
+        // A size of 0 is taken from the transform's scale, matching the built-in Box /
+        // Sphere / Plane meshes, which span -1..1.
+        f32  radius;              // sphere; 0 = the largest axis of the transform's scale
+        Vec3 halfExtents;         // box; all 0 = the transform's scale
+        Vec3 offset;              // collider centre relative to the transform position
+        f32  restitution;
+        f32  linearDamping;
+        b8   ccd;
+    } BodyDesc;
+
+    DAPI extern BodyStore *bodies;          // NULL until bodyStoreCreate
+
+    DAPI b8   bodyStoreCreate(u32 capacity);
+    DAPI void bodyStoreDestroy(void);
+
+    // Dynamic, 1 kg, box sized from the transform's scale, restitution 0.3, damping 0.01.
+    DAPI BodyDesc bodyDescDefault(void);
+    // ERROR and BODY_INVALID if the transform is not valid, the description is bad or
+    // the store is full. The body does not own the transform: free the body first.
+    DAPI BodyID bodyCreate(TransformID transform, const BodyDesc *desc);
+    DAPI void   bodyDestroy(BodyID id);
+    DAPI b8     bodyIsValid(BodyID id);
+
+    static inline u32 bodyIndex(BodyID id) { return id & BODY_INDEX_MASK; }
+    // The current id of a live slot, for loops over the store's arrays.
+    static inline BodyID bodyIDFromSlot(u32 slot)
+    {
+        return ((u32)bodies->generation[slot] << TRANSFORM_INDEX_BITS) | slot;
+    }
+
+    // Checked access. A stale id logs an ERROR and does nothing (or reads as zero).
+    DAPI void bodySetVelocity(BodyID id, Vec3 velocity);
+    DAPI Vec3 bodyGetVelocity(BodyID id);
+    DAPI void bodyApplyImpulse(BodyID id, Vec3 impulse);   // velocity += impulse / mass, now
+    DAPI void bodyApplyForce(BodyID id, Vec3 force);       // added up and applied in the next step
+
+    // bodySetMass keeps invMass in step, by the rule bodyCreate uses: a dynamic body with
+    // mass <= 0 gets 1 kg (and a warning); other body types keep the mass and invMass 0.
+    // On a stale id every function logs an ERROR; getters read 0 (TRANSFORM_INVALID for
+    // bodyGetTransform). Set functions given a negative or NaN size also log an ERROR
+    // and change nothing.
+    DAPI f32         bodyGetMass(BodyID id);
+    DAPI void        bodySetMass(BodyID id, f32 mass);
+    DAPI TransformID bodyGetTransform(BodyID id);
+    DAPI Vec3        bodyGetHalfExtents(BodyID id);
+    DAPI void        bodySetHalfExtents(BodyID id, Vec3 halfExtents);
+    DAPI f32         bodyGetRadius(BodyID id);
+    DAPI void        bodySetRadius(BodyID id, f32 radius);
+
+    // Bulk loops, same rules as transformsGatherPositions: the array comes from frameAlloc
+    // (valid until the end of the frame, never freed), invalid ids give v3Zero, scatter
+    // skips invalid ids.
+    DAPI Vec3 *bodiesGatherVelocities(const BodyID *ids, u32 count);
+    DAPI void  bodiesScatterVelocities(const BodyID *ids, const Vec3 *velocities, u32 count);
+
+    // Give archetype row `row` a body on the row's transform, stored in the row's Body
+    // field, with the row as the body's owner (so collision callbacks report it). ERROR
+    // and BODY_INVALID if the archetype has no Body field, the row has no valid
+    // transform, or the row already has a body.
+    DAPI BodyID archetypeAttachBody(Archetype *arch, u32 row, const BodyDesc *desc);
+
+    #define ARCHETYPE_NO_ROW ((u32)-1)
+    // Creates one entity and attaches a transform, then a renderable if the archetype has a
+    // Render field, then a body if it has a Body field and bodyDesc is not NULL.
+    // Returns the entity's row, or ARCHETYPE_NO_ROW (after logging an ERROR) on failure.
+    // On a failure part way through, the row is removed again: nothing half-made is left.
+    DAPI u32 archetypeSpawn(Archetype *arch, Vec3 position, u32 modelID, const BodyDesc *bodyDesc);
+
+    // The body a scene entity describes: physicsBodyType, mass, colliderShape, sphereRadius,
+    // colliderHalfX/Y/Z and ColliderOffsetX/Y/Z, with bodyDescDefault() for what the scene
+    // does not set. *outHasCollider says whether the entity has a collider (a shape, a
+    // radius or half extents). sceneEntities is the scene's entity archetype.
+    DAPI BodyDesc sceneEntityBodyDesc(Archetype *sceneEntities, u32 entity, b8 *outHasCollider);
+
+    // Make a static body (and its transform) for every active scene entity with a collider
+    // that is not claimed[entity] by a running archetype (claimed may be NULL: none are).
+    // Replaces the bodies of the previous call. Returns how many were made.
+    DAPI u32  sceneBodiesCreate(Archetype *sceneEntities, const b8 *claimed);
+    // Free the bodies and transforms sceneBodiesCreate made.
+    DAPI void sceneBodiesDestroy(void);
+
+    typedef struct { Vec3 origin; Vec3 direction; f32 maxDistance; } PhysRay;
+    // body is the hit body and owner the archetype row it belongs to (owner.arch is
+    // NULL for a static scene collider), ready for bodyApplyImpulse or a lookup.
+    typedef struct { Vec3 point; Vec3 normal; f32 distance; BodyID body; EntityRef owner; b8 hit; } PhysRayHit;
+
+    // Build a world-space ray from a camera through a screen-space point
+    // (pixels, origin top-left, Y-down — e.g. straight from an SDL mouse
+    // event) for mouse picking / raycasting against the scene. Ray origin
+    // sits on the camera's near plane; maxDistance covers the camera's full
+    // near..far range.
+    DAPI PhysRay cameraScreenPointToRay(const Camera *camera, Vec2 screenPos,
+                                        f32 screenWidth, f32 screenHeight);
 
     // Physics DLL plugin
     typedef void (*PhysicsInitFn)(PhysicsWorld *world);
@@ -2592,14 +3100,13 @@ extern "C"
         b8            loaded;
     } PhysicsDLL;
 
-    // World
-    #define PSHAPE_SPHERE 1u
-    #define PSHAPE_BOX    2u
+    // World: gravity, fixed timestep and the solver. It simulates every live body in
+    // the body store; there is nothing to register.
 
-    // Callback receives the world-space AABB center, half-extents, bounding radius,
-    // and shape type (PSHAPE_SPHERE or PSHAPE_BOX) for every body in the last step.
+    // Calls fn once per live body with its world-space collider centre, half extents
+    // (box), bounding radius and shape (PSHAPE_SPHERE or PSHAPE_BOX).
     typedef void (*PhysDebugBodyFn)(Vec3 center, Vec3 half, f32 radius, u32 shape, void *userdata);
-    DAPI void          physWorldDebugDraw(PhysicsWorld *world, PhysDebugBodyFn fn, void *userdata);
+    DAPI void          bodyDebugDraw(PhysDebugBodyFn fn, void *userdata);
 
     DAPI PhysicsWorld *physWorldCreate(Vec3 gravity, f32 timestep);
     DAPI void          physWorldDestroy(PhysicsWorld *world);
@@ -2607,59 +3114,11 @@ extern "C"
     DAPI void          physWorldSetGravity(PhysicsWorld *world, Vec3 gravity);
     DAPI void          physWorldSetIterations(PhysicsWorld *world, u32 iterations);
     DAPI void          physWorldSetSubsteps(PhysicsWorld *world, u32 substeps);
-    DAPI void          physWorldSetCollisionCallback(PhysicsWorld *world, CollisionFn fn);
-    DAPI void          physWorldSetTriggerCallback(PhysicsWorld *world, TriggerFn fn);
 
-    // feed frustum cull results to physics for LOD skipping
-    DAPI void          physWorldSetVisibility(PhysicsWorld *world, const b8 *visible,
-                                              u32 count, u32 lodInterval);
-
-    // Entity management — engine tracks physics archetypes
-    DAPI void          physRegisterArchetype(PhysicsWorld *world, Archetype *arch);
-    DAPI u32           physGetBodyArchetypeCount(PhysicsWorld *world);
-    DAPI Archetype    *physGetBodyArchetype(PhysicsWorld *world, u32 index);
-
-    // Colliders (handle-based)
-    DAPI u32  physColliderCreateSphere(PhysicsWorld *world, f32 radius);
-    DAPI u32  physColliderCreateBox(PhysicsWorld *world, Vec3 halfExtents);
-    DAPI u32  physColliderCreateCylinder(PhysicsWorld *world, f32 radius, f32 halfHeight);
-    DAPI u32  physColliderCreateMesh(PhysicsWorld *world, const Vec3 *verts, const u32 *indices,
-                                     u32 vertCount, u32 idxCount);
-    DAPI void physColliderDestroy(PhysicsWorld *world, u32 handle);
-    DAPI void physColliderSetOffset(PhysicsWorld *world, u32 handle, Vec3 offset);
-    DAPI void physColliderSetTrigger(PhysicsWorld *world, u32 handle, b8 isTrigger);
-    DAPI void physColliderSetMaterial(PhysicsWorld *world, u32 handle, PhysMaterial mat);
-    DAPI AABB physColliderComputeAABB(PhysicsWorld *world, u32 handle, Vec3 pos, Vec4 rot);
-
-    // Rigidbody — full form takes explicit world pointer
-    DAPI void physBodyApplyForce    (PhysicsWorld *world, Archetype *arch, u32 index, Vec3 force);
-    DAPI void physBodyApplyTorque   (PhysicsWorld *world, Archetype *arch, u32 index, Vec3 torque);
-    DAPI void physBodyApplyImpulse  (PhysicsWorld *world, Archetype *arch, u32 index, Vec3 impulse);
-    DAPI void physBodyApplyImpulseAt(PhysicsWorld *world, Archetype *arch, u32 index, Vec3 impulse, Vec3 point);
-    DAPI void physBodySetVelocity   (PhysicsWorld *world, Archetype *arch, u32 index, Vec3 vel);
-    DAPI Vec3 physBodyGetVelocity   (PhysicsWorld *world, Archetype *arch, u32 index);
-    DAPI Vec3 physBodyGetPosition   (PhysicsWorld *world, Archetype *arch, u32 index);
-
-    // Rigidbody — singleton wrappers that use the global physicsWorld
-    DAPI void physApplyForce  (Archetype *arch, u32 index, Vec3 force);
-    DAPI void physApplyImpulse(Archetype *arch, u32 index, Vec3 impulse);
-    DAPI void physSetVelocity (Archetype *arch, u32 index, Vec3 vel);
-    DAPI Vec3 physGetVelocity (Archetype *arch, u32 index);
-    DAPI Vec3 physGetPosition (Archetype *arch, u32 index);
-
-    // Broadphase
-    DAPI void physBroadphaseRebuild(PhysicsWorld *world);
-    DAPI u32  physBroadphaseQuery(PhysicsWorld *world, AABB query, u32 *outBodies, u32 maxBodies);
-
-    // Raycasting
-    DAPI PhysRayHit physRaycast(PhysicsWorld *world, PhysRay ray);
-    DAPI u32        physRaycastAll(PhysicsWorld *world, PhysRay ray, PhysRayHit *hits, u32 maxHits);
-
-    // Overlap queries
-    DAPI u32 physOverlapSphere(PhysicsWorld *world, Vec3 center, f32 radius,
-                               u32 *outBodies, u32 maxBodies);
-    DAPI u32 physOverlapBox(PhysicsWorld *world, Vec3 center, Vec3 halfExtents,
-                            u32 *outBodies, u32 maxBodies);
+    // Raycasting against every live body. physRaycast returns the nearest hit in front of
+    // the origin; physRaycastAll returns up to maxHits hits in no particular order.
+    DAPI PhysRayHit physRaycast(PhysRay ray);
+    DAPI u32        physRaycastAll(PhysRay ray, PhysRayHit *hits, u32 maxHits);
 
     // Physics DLL
     DAPI b8   loadPhysicsDLL(const c8 *dllPath, PhysicsDLL *out);
@@ -2672,9 +3131,6 @@ extern "C"
     DAPI PhysicsWorld *physInit(Vec3 gravity, f32 timestep);
     DAPI void          physShutdown(void);
     DAPI void          physTick(f32 dt);
-
-    // Auto-registers all archetypes with isPhysicsBody == true from a scene
-    DAPI void physAutoRegisterScene(SceneData *scene);
 
     //=====================================================================================================================
     // Debug Gizmos — immediate-mode debug drawing

@@ -5,6 +5,7 @@
 #include "editor.h"
 #include "hub.h"
 #include "project_builder.h"
+#include "archetype_header.h"
 #include "../deps/imgui/imgui.h"
 #include "../deps/imgui/imgui_impl_opengl3.h"
 #include "../deps/imgui/imgui_impl_sdl3.h"
@@ -91,20 +92,8 @@ StructLayout SceneEntity = { "SceneEntity", SceneEntity_fields,
 // Editor-side registry of user-created archetypes
 static ArchetypeRegistry g_archRegistry = {0};
 
-static u64 archetypeHashFromName(const c8 *name)
-{
-    // 64-bit FNV-1a over lowercase ASCII for stable, case-insensitive IDs.
-    if (!name || name[0] == '\0') return 0ull;
-    u64 hash = 1469598103934665603ull;
-    while (*name)
-    {
-        c8 c = *name++;
-        if (c >= 'A' && c <= 'Z') c = (c8)(c + 32);
-        hash ^= (u8)c;
-        hash *= 1099511628211ull;
-    }
-    return hash;
-}
+// archetypeHashFromName lives in the engine (scene.c) so the standalone runtime
+// matches scene entities to archetypes with the exact same hash.
 
 void syncSceneArchetypeHashesFromIDs()
 {
@@ -167,14 +156,20 @@ c8 scenePathBuffer[512] = "";
 static b8 showSaveModal = false;
 static b8 showLoadModal = false;
 static b8 showNewSceneModal = false;
-static b8 showProfiler = false;
+static b8 showProfiler = true;    // the panel the user opens every session
+static b8 showDebug = false;      // rarely wanted; View > Debug turns it on
 static b8 showScenesPanel = true;
 b8 showSkyboxSettings = false;
 static b8 showCameraSettings = false;
 b8 showColliders = true;
 static b8 showLightGizmos = true;
 static b8 showGizmosInPlayMode = false;
-static b8 showLoadedEntities = false;
+
+// The Entities panel has a "Scene" tab and a "Runtime" tab. Setting the request
+// makes the panel switch to that tab on its next draw (Play and Stop use this).
+enum EntitiesTab { ENTITIES_TAB_NONE = 0, ENTITIES_TAB_SCENE, ENTITIES_TAB_RUNTIME };
+static EntitiesTab g_entitiesTabRequest = ENTITIES_TAB_NONE;
+static void drawRuntimeEntitiesTab(void);
 
 // Editor camera clip/fov settings — adjusted via Camera Settings panel
 static f32 g_editorFov  = 70.0f;
@@ -346,52 +341,12 @@ static Archetype g_ecsArchetypes[MAX_ARCHETYPE_SYSTEMS] = {0};
 static u32      *g_ecsSceneMap[MAX_ARCHETYPE_SYSTEMS]    = {0}; // per-sys idx → scene entity id
 static u32       g_ecsArchEntityCount[MAX_ARCHETYPE_SYSTEMS] = {0};
 static i32       g_ecsFieldMap[MAX_ARCHETYPE_SYSTEMS][PREFAB_UI_MAX_FIELDS]; // [sys][field] → scene field idx (-1 = no match)
-static i32       g_ecsUniformScaleIdx[MAX_ARCHETYPE_SYSTEMS];            // system field idx for f32 Scale (-1 = none)
-static b8        g_archPhysRegistered[MAX_ARCHETYPE_SYSTEMS] = {0};      // cached physics registration state
-
-// Cached collider field indices per archetype (avoid strcmp every frame)
-struct ColliderFieldCache { i32 posX, posY, posZ, radius, halfX, halfY, halfZ, offsetX, offsetY, offsetZ; b8 resolved; };
-static ColliderFieldCache g_colliderCache[MAX_ARCHETYPE_SYSTEMS] = {0};
 
 // Scanned field storage — populated by scanProjectArchetypes so the registry
 // has valid layout.fields pointers even before the DLL is loaded.
 static FieldInfo g_scannedFields[MAX_ARCHETYPE_SYSTEMS][PREFAB_UI_MAX_FIELDS];
 static c8        g_scannedFieldNames[MAX_ARCHETYPE_SYSTEMS][PREFAB_UI_MAX_FIELDS][EDITOR_FIELD_NAME_MAX];
 
-// Physics archetype for scene entities that aren't part of any ECS archetype
-// but still need collision (e.g. static floor, walls).  Built at play-start
-// from scene entities whose colliderShape != 0 and archetypeID == (u32)-1.
-static FieldInfo g_scenePhysFields[] = {
-    { "PositionX",       sizeof(f32), FIELD_TEMP_HOT },
-    { "PositionY",       sizeof(f32), FIELD_TEMP_HOT },
-    { "PositionZ",       sizeof(f32), FIELD_TEMP_HOT },
-    { "LinearVelocityX", sizeof(f32), FIELD_TEMP_COLD },
-    { "LinearVelocityY", sizeof(f32), FIELD_TEMP_COLD },
-    { "LinearVelocityZ", sizeof(f32), FIELD_TEMP_COLD },
-    { "ForceX",          sizeof(f32), FIELD_TEMP_COLD },
-    { "ForceY",          sizeof(f32), FIELD_TEMP_COLD },
-    { "ForceZ",          sizeof(f32), FIELD_TEMP_COLD },
-    { "PhysicsBodyType", sizeof(u32), FIELD_TEMP_COLD },
-    { "Mass",            sizeof(f32), FIELD_TEMP_COLD },
-    { "InvMass",         sizeof(f32), FIELD_TEMP_COLD },
-    { "Restitution",     sizeof(f32), FIELD_TEMP_COLD },
-    { "LinearDamping",   sizeof(f32), FIELD_TEMP_COLD },
-    { "SphereRadius",    sizeof(f32), FIELD_TEMP_COLD },
-    { "ColliderHalfX",   sizeof(f32), FIELD_TEMP_COLD },
-    { "ColliderHalfY",   sizeof(f32), FIELD_TEMP_COLD },
-    { "ColliderHalfZ",   sizeof(f32), FIELD_TEMP_COLD },
-    { "ColliderOffsetX", sizeof(f32), FIELD_TEMP_COLD },
-    { "ColliderOffsetY", sizeof(f32), FIELD_TEMP_COLD },
-    { "ColliderOffsetZ", sizeof(f32), FIELD_TEMP_COLD },
-    { "ColliderShape",   sizeof(u32), FIELD_TEMP_COLD },
-    { "Scale",           sizeof(Vec3), FIELD_TEMP_COLD },
-};
-static StructLayout g_scenePhysLayout = {
-    "ScenePhysics", g_scenePhysFields,
-    sizeof(g_scenePhysFields) / sizeof(FieldInfo)
-};
-static Archetype g_scenePhysArch = {0};
-static b8        g_scenePhysCreated = false;
 
 // ---- Resource Manager state (hosts Materials, Textures, Shaders, Models tabs) ----
 static b8          showResourceManager   = false;
@@ -1039,16 +994,11 @@ static int fieldNameCmp(const char *a, const char *b)
     return (unsigned char)*a - (unsigned char)*b;
 }
 
-// Look up a known type size by name (mirrors the Archetype Designer table).
+// Look up a known type size by name (mirrors the Archetype Designer table, which now
+// lives in archetype_header.cpp so the chunk struct parser shares it).
 static u32 knownTypeSize(const char *typeName)
 {
-    struct { const char *n; u32 s; } tbl[] = {
-        {"f32",4},{"i32",4},{"u32",4},{"b8",1},{"Vec2",8},
-        {"Vec3",12},{"Vec4",16},{"Mat4",64},{"u64",8},{"c8[256]",256}
-    };
-    for (u32 i = 0; i < sizeof(tbl)/sizeof(tbl[0]); i++)
-        if (strcmp(typeName, tbl[i].n) == 0) return tbl[i].s;
-    return 0;
+    return headerTypeSize(typeName);
 }
 
 // Populate per-system Archetype instances from the scene archetype.
@@ -1168,6 +1118,40 @@ static void drawSceneCameraMarker(const Transform &t)
     glUniform3f(colourLocation, 1.0f, 0.85f, 0.2f);
     drawMesh(cubeMesh);
 }
+// The row's store ids from the scene entity, same as the standalone runtime: a transform
+// (Transform field), a renderable from its model and material (Render field) and a body
+// from its physics fields (Body field). An archetype without a Transform field is
+// data-only and gets none. The attach calls log their own errors; the row then stays
+// without that id.
+static void attachStoreIdsFromScene(Archetype *arch, u32 row, u32 sceneID)
+{
+    if (arch->transformField < 0) return;
+    if (archetypeAttachTransform(arch, row, positions[sceneID], rotations[sceneID], scales[sceneID]) == TRANSFORM_INVALID)
+        return;
+
+    if (arch->renderField >= 0)
+    {
+        RenderID render = archetypeAttachRenderable(arch, row, modelIDs[sceneID]);
+        if (render != RENDER_INVALID && entityMaterialIDs && entityMaterialIDs[sceneID] != (u32)-1)
+            renderableSetMaterial(render, entityMaterialIDs[sceneID]);
+    }
+
+    if (arch->bodyField >= 0)
+    {
+        BodyDesc desc = sceneEntityBodyDesc(&sceneArchetype, sceneID, nullptr);
+        archetypeAttachBody(arch, row, &desc);
+    }
+}
+
+// Flags a registry entry hands to the runtime Archetype. ARCH_PHYSICS_BODY is a file
+// flag (the Body field is the truth), and old headers may carry bit 4, which was the
+// file-only uniform-scale flag but means ARCH_NO_SPLIT at runtime.
+static u8 runtimeArchetypeFlags(u8 fileFlags)
+{
+    u8 keep = (u8)((1u << ARCH_SINGLE) | (1u << ARCH_PERSISTENT) | (1u << ARCH_BUFFERED));
+    return fileFlags & keep;
+}
+
 // Call after ECS system discovery in doBuildAndRun().
 static void populateEcsArchetypes()
 {
@@ -1180,7 +1164,6 @@ static void populateEcsArchetypes()
         g_ecsSceneMap[a] = nullptr;
         g_ecsArchEntityCount[a] = 0;
         memset(g_ecsFieldMap[a], -1, sizeof(g_ecsFieldMap[a]));
-        g_ecsUniformScaleIdx[a] = -1;
     }
 
     void **scnFields = getArchetypeFields(&sceneArchetype, 0);
@@ -1209,10 +1192,15 @@ static void populateEcsArchetypes()
         // (e.g. Bullet — entities are spawned at runtime via createEntityInArchetype).
         // Use a minimum capacity of 256 for dynamic archetypes so spawning works.
         u32 archCapacity = matchCount > 0 ? matchCount : 256;
+        // A buffered pool needs storage for its whole Pool Size, not just for
+        // the entities already placed in the scene, or spawns run out of room.
+        const u32 registryPoolSize = g_archRegistry.entries[a].poolCapacity;
+        if (FLAG_CHECK(g_archRegistry.entries[a].flags, ARCH_BUFFERED) && registryPoolSize > archCapacity)
+            archCapacity = registryPoolSize;
 
         // Create per-system archetype using the DLL layout
         Archetype *sysArch = &g_ecsArchetypes[a];
-        sysArch->flags         = g_archRegistry.entries[a].flags;
+        sysArch->flags         = runtimeArchetypeFlags(g_archRegistry.entries[a].flags);
         sysArch->poolCapacity  = g_archRegistry.entries[a].poolCapacity;
         if (!createArchetype(dllLayout, archCapacity, sysArch))
         {
@@ -1223,58 +1211,51 @@ static void populateEcsArchetypes()
         g_ecsSceneMap[a] = matchCount > 0 ? (u32 *)calloc(matchCount, sizeof(u32)) : nullptr;
 
         // Build field mapping: for each system field, find a scene field with
-        // the same name (case-insensitive) AND the same byte size.
-        // Special case: f32 Scale <-> Vec3 scale (uniform scale).
-        g_ecsUniformScaleIdx[a] = -1;
+        // the same name (case-insensitive) AND the same byte size. Store id fields
+        // never match: the scene has no "Transform", "Render" or "Body" field.
         u32 mappedCount = 0;
         for (u32 f = 0; f < dllLayout->count && f < PREFAB_UI_MAX_FIELDS; f++)
         {
             g_ecsFieldMap[a][f] = -1;
             for (u32 sf = 0; sf < sceneArchetype.layout->count; sf++)
             {
-                if (fieldNameCmp(dllLayout->fields[f].name,
-                                 sceneArchetype.layout->fields[sf].name) == 0)
+                if (fieldNameCmp(dllLayout->fields[f].name, sceneArchetype.layout->fields[sf].name) != 0)
+                    continue;
+                if (dllLayout->fields[f].size == sceneArchetype.layout->fields[sf].size)
                 {
-                    if (dllLayout->fields[f].size == sceneArchetype.layout->fields[sf].size)
-                    {
-                        g_ecsFieldMap[a][f] = (i32)sf;
-                        mappedCount++;
-                        break;
-                    }
-                    // f32 Scale in system vs Vec3 scale in scene
-                    if (dllLayout->fields[f].size == sizeof(f32)
-                        && sceneArchetype.layout->fields[sf].size == sizeof(Vec3)
-                        && fieldNameCmp(dllLayout->fields[f].name, "scale") == 0)
-                    {
-                        g_ecsUniformScaleIdx[a] = (i32)f;
-                        // Don't put it in g_ecsFieldMap — handled separately
-                        mappedCount++;
-                        break;
-                    }
+                    g_ecsFieldMap[a][f] = (i32)sf;
+                    mappedCount++;
                 }
+                break;
             }
         }
 
-        // All archetypes now use SoA positions (PositionX/Y/Z as separate f32 fields).
-        // Find these indices so we can decompose the scene Vec3 position into them.
-        // Also find InvMass for physics bodies (computed from mass at play-start).
-        i32 posXIdx = -1, posYIdx = -1, posZIdx = -1;
-        i32 invMassIdx = -1;
-        for (u32 f = 0; f < dllLayout->count; f++)
-        {
-            const c8 *n = dllLayout->fields[f].name;
-            if      (strcmp(n, "PositionX") == 0) posXIdx    = (i32)f;
-            else if (strcmp(n, "PositionY") == 0) posYIdx    = (i32)f;
-            else if (strcmp(n, "PositionZ") == 0) posZIdx    = (i32)f;
-            else if (strcmp(n, "InvMass")   == 0) invMassIdx = (i32)f;
-        }
-
         // Populate the per-system archetype with matching scene entities
+        const b8 isBufferedArch = FLAG_CHECK(sysArch->flags, ARCH_BUFFERED);
         void **sysFields = getArchetypeFields(sysArch, 0);
         u32 idx = 0;
+        u32 ignoredColliders = 0;   // scene colliders on entities of an archetype with no Body field
         for (u32 id = 0; id < entityCount; id++)
         {
             if (!archetypeIDs || archetypeIDs[id] != a) continue;
+
+            // Buffered (pooled) archetypes must get their slot from the pool.
+            // Writing the row directly leaves Alive false, so the entity never
+            // updates or draws, and leaves the slot on the free list, so a later
+            // spawn overwrites it. A fresh pool hands out 0, 1, 2, ... which is
+            // the same order as idx.
+            if (isBufferedArch)
+            {
+                u32 poolIdx = archetypePoolSpawn(sysArch);
+                if (poolIdx != idx)
+                {
+                    ERROR("ECS archetype '%s': pool gave slot %u for scene entity %u (expected %u). "
+                          "Pool Size is probably smaller than the %u scene entities assigned to it.",
+                          g_archRegistry.entries[a].name, poolIdx, id, idx, matchCount);
+                    break;
+                }
+            }
+
             if (g_ecsSceneMap[a]) g_ecsSceneMap[a][idx] = id;
 
             // Record the ECS slot index back into the scene entity so game code
@@ -1290,60 +1271,28 @@ static void populateEcsArchetypes()
                 memcpy((u8 *)sysFields[f] + sz * idx,
                        (u8 *)scnFields[sf] + sz * id, sz);
             }
-            // Uniform scale: scene Vec3 → system f32 (take x component)
-            if (g_ecsUniformScaleIdx[a] >= 0)
+            // The pool already counted this row for buffered archetypes.
+            if (!isBufferedArch) sysArch->arena[0].count++;
+            // After the count, so the attach calls see a spawned row.
+            attachStoreIdsFromScene(sysArch, idx, id);
+            if (sysArch->bodyField < 0)
             {
-                i32 sF = g_ecsUniformScaleIdx[a];
-                Vec3 *scnScale = (Vec3 *)((u8 *)scnFields[2] + sizeof(Vec3) * id);
-                f32  *sysScale = (f32  *)((u8 *)sysFields[sF] + sizeof(f32) * idx);
-                *sysScale = scnScale->x;
+                b8 hasCollider = false;
+                sceneEntityBodyDesc(&sceneArchetype, id, &hasCollider);
+                if (hasCollider) ignoredColliders++;
             }
-            // Decompose scene Vec3 position → SoA PositionX/Y/Z (all archetypes).
-            if (posXIdx >= 0 && posYIdx >= 0 && posZIdx >= 0)
-            {
-                Vec3 pos = positions[id];
-                ((f32 *)sysFields[posXIdx])[idx] = pos.x;
-                ((f32 *)sysFields[posYIdx])[idx] = pos.y;
-                ((f32 *)sysFields[posZIdx])[idx] = pos.z;
-            }
-            // Derive InvMass from the scene mass field (physics bodies only).
-            if (invMassIdx >= 0 && masses)
-            {
-                f32 m = masses[id];
-                ((f32 *)sysFields[invMassIdx])[idx] = (m > 0.0001f) ? (1.0f / m) : 0.0f;
-            }
-
-            sysArch->arena[0].count++;
             idx++;
         }
-        g_ecsArchEntityCount[a] = matchCount;
+        g_ecsArchEntityCount[a] = idx;   // idx, not matchCount: the loop can stop early
 
         // Set activeChunkCount so save/iteration sees the entities
         if (matchCount > 0 && sysArch->activeChunkCount == 0)
             sysArch->activeChunkCount = 1;
 
-        // For physics archetypes, default Restitution and LinearDamping since
-        // they have no scene entity counterpart (all other physics fields are
-        // now populated from scene entity fields via name matching).
-        if (FLAG_CHECK(g_archRegistry.entries[a].flags, ARCH_PHYSICS_BODY) && matchCount > 0)
-        {
-            for (u32 f = 0; f < dllLayout->count; f++)
-            {
-                if (g_ecsFieldMap[a][f] >= 0) continue;  // already mapped from scene
-                const c8 *n = dllLayout->fields[f].name;
-                if (!n) continue;
-                if (strcmp(n, "Restitution") == 0 && dllLayout->fields[f].size == sizeof(f32))
-                {
-                    f32 *arr = (f32 *)sysFields[f];
-                    for (u32 e = 0; e < matchCount; e++) if (arr[e] == 0.0f) arr[e] = 0.3f;
-                }
-                else if (strcmp(n, "LinearDamping") == 0 && dllLayout->fields[f].size == sizeof(f32))
-                {
-                    f32 *arr = (f32 *)sysFields[f];
-                    for (u32 e = 0; e < matchCount; e++) if (arr[e] == 0.0f) arr[e] = 0.01f;
-                }
-            }
-        }
+        if (ignoredColliders > 0)
+            WARN("ECS archetype '%s': %u of its scene entities have a collider, but it has no Body "
+                 "field, so they do not collide. Tick isPhysicsBody and regenerate it to simulate them.",
+                 g_archRegistry.entries[a].name, ignoredColliders);
 
         INFO("ECS archetype '%s': %u entities (%u capacity), %u/%u fields mapped to scene",
              g_archRegistry.entries[a].name, matchCount, archCapacity, mappedCount, dllLayout->count);
@@ -1360,175 +1309,30 @@ static void cleanupEcsArchetypes()
         free(g_ecsSceneMap[a]);
         g_ecsSceneMap[a] = nullptr;
         g_ecsArchEntityCount[a] = 0;
-        g_ecsUniformScaleIdx[a] = -1;
     }
 }
 
-// Build a physics-only archetype for scene entities that have colliders but
-// are not part of any ECS archetype (e.g. static floor, walls, obstacles).
-// These entities need to exist in the physics broadphase so dynamic bodies
-// (like the Player) can collide with them.
-static void setupScenePhysicsArchetype()
+// Static bodies for scene entities with a collider that no running ECS archetype
+// claims (a plain floor, walls). Same rule as the standalone runtime, but built from
+// the editor's live scene. Freed with sceneBodiesDestroy at play stop.
+static void createSceneColliderBodies()
 {
-    if (g_scenePhysCreated) return;
-
-    void **scnFields = getArchetypeFields(&sceneArchetype, 0);
-    if (!scnFields) return;
-    u32 total = sceneArchetype.arena[0].count;
-
-    Vec3 *positions      = (Vec3 *)scnFields[0];
-    Vec3 *scales         = (Vec3 *)scnFields[2];
-    b8   *isActive       = (b8   *)scnFields[3];
-    u32  *archetypeIDs   = (u32  *)scnFields[8];
-    u32  *physBodyTypes  = (u32  *)scnFields[13];
-    f32  *masses         = (f32  *)scnFields[14];
-    u32  *colliderShapes = (u32  *)scnFields[15];
-    f32  *sphereRadii    = (f32  *)scnFields[16];
-    f32  *halfXs         = (f32  *)scnFields[17];
-    f32  *halfYs         = (f32  *)scnFields[18];
-    f32  *halfZs         = (f32  *)scnFields[19];
-
-    // Count eligible scene entities: active, has a collider or physics body type,
-    // and either not assigned to an ECS archetype or assigned to one that has no
-    // physics fields (e.g. built-in StaticObject which only has position/scale).
-    u32 physCount = 0;
-    for (u32 i = 0; i < total; i++)
+    if (entityCount == 0) return;
+    b8 *claimed = (b8 *)calloc(entityCount, sizeof(b8));
+    if (!claimed)
     {
-        if (!isActive[i]) continue;
-        // Skip entities whose ECS archetype is already registered with physics
-        // and has proper physics fields (velocity, mass, collider).
-        u32 aid = archetypeIDs[i];
-        if (aid != (u32)-1 && aid < MAX_ARCHETYPE_SYSTEMS && g_ecsArchetypes[aid].arena)
-        {
-            // Check if this archetype actually has physics collision fields
-            StructLayout *lay = g_ecsArchetypes[aid].layout;
-            b8 hasPhysFields = false;
-            if (lay)
-            {
-                for (u32 f = 0; f < lay->count; f++)
-                {
-                    if (strcmp(lay->fields[f].name, "ColliderHalfX") == 0 ||
-                        strcmp(lay->fields[f].name, "SphereRadius") == 0)
-                    { hasPhysFields = true; break; }
-                }
-            }
-            if (hasPhysFields) continue;  // archetype handles its own physics
-        }
-        b8 hasCollider = colliderShapes[i] != 0;
-        b8 hasHalfExtents = halfXs[i] > 0.0f || halfYs[i] > 0.0f || halfZs[i] > 0.0f;
-        b8 hasRadius = sphereRadii[i] > 0.0f;
-        if (!hasCollider && !hasHalfExtents && !hasRadius) continue;
-        physCount++;
+        ERROR("createSceneColliderBodies: out of memory; the scene has no colliders this run");
+        return;
     }
-
-    INFO("setupScenePhysicsArchetype: %u scene entities, %u eligible for physics", total, physCount);
-    if (physCount == 0) { INFO("  No scene physics entities found — skipping"); return; }
-
-    g_scenePhysArch.flags = 0;
-    FLAG_SET(g_scenePhysArch.flags, ARCH_PHYSICS_BODY);
-    if (!createArchetype(&g_scenePhysLayout, physCount, &g_scenePhysArch))
-    { ERROR("Failed to create scene physics archetype"); return; }
-    g_scenePhysCreated = true;
-
-    void **pf = getArchetypeFields(&g_scenePhysArch, 0);
-    if (!pf) return;
-
-    // ScenePhysics field indices (must match g_scenePhysFields order):
-    f32  *spPosX   = (f32  *)pf[0];
-    f32  *spPosY   = (f32  *)pf[1];
-    f32  *spPosZ   = (f32  *)pf[2];
-    // 3-5: LinearVelocityX/Y/Z (zeroed by default)
-    // 6-8: ForceX/Y/Z (zeroed by default)
-    u32  *spBT     = (u32  *)pf[9];
-    f32  *spMass   = (f32  *)pf[10];
-    f32  *spInvM   = (f32  *)pf[11];
-    f32  *spRest   = (f32  *)pf[12];
-    f32  *spDamp   = (f32  *)pf[13];
-    f32  *spRad    = (f32  *)pf[14];
-    f32  *spHX     = (f32  *)pf[15];
-    f32  *spHY     = (f32  *)pf[16];
-    f32  *spHZ     = (f32  *)pf[17];
-    f32  *spOffX   = (f32  *)pf[18];
-    f32  *spOffY   = (f32  *)pf[19];
-    f32  *spOffZ   = (f32  *)pf[20];
-    u32  *spShape  = (u32  *)pf[21];
-    Vec3 *spScale  = (Vec3 *)pf[22];
-
-    u32 idx = 0;
-    for (u32 i = 0; i < total; i++)
+    for (u32 id = 0; id < entityCount; id++)
     {
-        if (!isActive[i]) continue;
-        // Same eligibility check as counting pass above
-        u32 aid = archetypeIDs[i];
-        if (aid != (u32)-1 && aid < MAX_ARCHETYPE_SYSTEMS && g_ecsArchetypes[aid].arena)
-        {
-            StructLayout *lay = g_ecsArchetypes[aid].layout;
-            b8 hasPhysFields = false;
-            if (lay)
-            {
-                for (u32 f = 0; f < lay->count; f++)
-                {
-                    if (strcmp(lay->fields[f].name, "ColliderHalfX") == 0 ||
-                        strcmp(lay->fields[f].name, "SphereRadius") == 0)
-                    { hasPhysFields = true; break; }
-                }
-            }
-            if (hasPhysFields) continue;
-        }
-        b8 hasCollider = colliderShapes[i] != 0;
-        b8 hasHalfExtents = halfXs[i] > 0.0f || halfYs[i] > 0.0f || halfZs[i] > 0.0f;
-        b8 hasRadius = sphereRadii[i] > 0.0f;
-        if (!hasCollider && !hasHalfExtents && !hasRadius) continue;
-
-        spPosX[idx]  = positions[i].x;
-        spPosY[idx]  = positions[i].y;
-        spPosZ[idx]  = positions[i].z;
-        spBT[idx]    = physBodyTypes[i];
-        spMass[idx]  = masses[i];
-        spInvM[idx]  = (masses[i] > 0.0001f) ? (1.0f / masses[i]) : 0.0f;
-        spRest[idx]  = 0.3f;
-        spDamp[idx]  = 0.01f;
-        spRad[idx]   = sphereRadii[i];
-        spScale[idx] = scales[i];
-
-        spOffX[idx]  = colliderOffsetXs ? colliderOffsetXs[i] : 0.0f;
-        spOffY[idx]  = colliderOffsetYs ? colliderOffsetYs[i] : 0.0f;
-        spOffZ[idx]  = colliderOffsetZs ? colliderOffsetZs[i] : 0.0f;
-
-        // Infer box collider from half-extents or scale if colliderShape not set
-        u32 shape = colliderShapes[i];
-        f32 hx = halfXs[i], hy = halfYs[i], hz = halfZs[i];
-        if (shape == 0 && (hx > 0.0f || hy > 0.0f || hz > 0.0f))
-            shape = 2; // Box
-        if (shape == 0 && hasRadius)
-            shape = 1; // Sphere
-        if (shape == 2 && hx == 0.0f && hy == 0.0f && hz == 0.0f)
-        {
-            // Use half the scale as box extents
-            hx = scales[i].x * 0.5f;
-            hy = scales[i].y * 0.5f;
-            hz = scales[i].z * 0.5f;
-        }
-        spHX[idx]    = hx;
-        spHY[idx]    = hy;
-        spHZ[idx]    = hz;
-        spShape[idx] = shape;
-        idx++;
+        u32 aid = archetypeIDs ? archetypeIDs[id] : (u32)-1;
+        claimed[id] = aid < MAX_ARCHETYPE_SYSTEMS && g_ecsSystemLoaded[aid] && g_ecsArchetypes[aid].arena;
     }
-    g_scenePhysArch.arena[0].count = idx;
-    if (idx > 0) g_scenePhysArch.activeChunkCount = 1;
-
-    INFO("Scene physics: %u static colliders registered", idx);
-}
-
-static void cleanupScenePhysicsArchetype()
-{
-    if (g_scenePhysCreated)
-    {
-        destroyArchetype(&g_scenePhysArch);
-        memset(&g_scenePhysArch, 0, sizeof(Archetype));
-        g_scenePhysCreated = false;
-    }
+    // sceneBodiesCreate reads arena[0].count; the editor keeps the real count in entityCount.
+    sceneArchetype.arena[0].count = entityCount;
+    sceneBodiesCreate(&sceneArchetype, claimed);
+    free(claimed);
 }
 
 // Sync per-system archetype data back to the scene archetype so the editor
@@ -1547,16 +1351,21 @@ static void syncEcsToScene()
 
         StructLayout *sysLayout = g_ecsArchetypes[a].layout;
 
-        // Cache PositionX/Y/Z field indices. These are f32 SoA fields that
-        // don't match the scene Vec3 position by name+size, so the generic
-        // field-copy loop below skips them — handle them explicitly here.
-        i32 pxI = -1, pyI = -1, pzI = -1;
-        for (u32 f = 0; f < sysLayout->count; f++)
+        // Store-based: position / rotation / scale live in the transform store.
+        // Rows without a valid transform (failed attach) are left alone.
+        const i32 transformField = g_ecsArchetypes[a].transformField;
+        if (transformField >= 0)
         {
-            const c8 *n = sysLayout->fields[f].name;
-            if      (strcmp(n, "PositionX") == 0) pxI = (i32)f;
-            else if (strcmp(n, "PositionY") == 0) pyI = (i32)f;
-            else if (strcmp(n, "PositionZ") == 0) pzI = (i32)f;
+            TransformID *ids = (TransformID *)sysFields[transformField];
+            for (u32 idx = 0; idx < g_ecsArchEntityCount[a]; idx++)
+            {
+                if (!transformIsValid(ids[idx])) continue;
+                u32 sceneID = g_ecsSceneMap[a][idx];
+                Transform t = transformGet(ids[idx]);
+                positions[sceneID] = t.pos;
+                rotations[sceneID] = t.rot;
+                scales[sceneID]    = t.scale;
+            }
         }
 
         for (u32 idx = 0; idx < g_ecsArchEntityCount[a]; idx++)
@@ -1569,24 +1378,6 @@ static void syncEcsToScene()
                 u32 sz = sysLayout->fields[f].size;
                 memcpy((u8 *)scnFields[sf] + sz * sceneID,
                        (u8 *)sysFields[f]  + sz * idx, sz);
-            }
-            // Uniform scale: system f32 → scene Vec3 (broadcast to all 3)
-            if (g_ecsUniformScaleIdx[a] >= 0)
-            {
-                i32 sF = g_ecsUniformScaleIdx[a];
-                f32  *sysScale = (f32  *)((u8 *)sysFields[sF] + sizeof(f32) * idx);
-                Vec3 *scnScale = (Vec3 *)((u8 *)scnFields[2]  + sizeof(Vec3) * sceneID);
-                scnScale->x = *sysScale;
-                scnScale->y = *sysScale;
-                scnScale->z = *sysScale;
-            }
-            // Physics readback: PositionX/Y/Z (f32 SoA) → scene position (Vec3)
-            if (pxI >= 0 && pyI >= 0 && pzI >= 0)
-            {
-                Vec3 *scnPos = (Vec3 *)scnFields[0] + sceneID;
-                scnPos->x = ((f32 *)sysFields[pxI])[idx];
-                scnPos->y = ((f32 *)sysFields[pyI])[idx];
-                scnPos->z = ((f32 *)sysFields[pzI])[idx];
             }
         }
     }
@@ -1811,6 +1602,20 @@ static void uploadSceneLights()
     rendererUploadLights(renderer, lights, count);
 }
 
+void resetEditorCamera()
+{
+    const Vec3 START_POSITION   = {0.0f, 3.0f, 10.0f};  // above and behind the origin
+    const f32  START_PITCH_DEG  = -15.0f;               // looking slightly down at it
+
+    yaw          = 0.0f;
+    currentPitch = radians(START_PITCH_DEG);
+    Vec4 yawQuat   = quatFromAxisAngle(v3Up, yaw);
+    Vec4 pitchQuat = quatFromAxisAngle(v3Right, currentPitch);
+
+    sceneCam.pos         = START_POSITION;
+    sceneCam.orientation = quatNormalize(quatMul(yawQuat, pitchQuat));
+}
+
 static void renderGameScene()
 {
     // Ensure framebuffer exists before rendering
@@ -1944,9 +1749,9 @@ static void renderGameScene()
         }
         } // PROFILE_SCOPE("Scene Render")
 
-        // Run ECS system render callbacks (custom rendering per archetype)
-        // If the archetype has no custom render, fall back to the default forward pass.
-        // All geometry goes to the same render target (GBuffer if deferred, viewport FBO if forward).
+        // Run ECS system render callbacks (custom rendering per archetype). Renderables
+        // draw below in one pass. All geometry goes to the same render target (GBuffer
+        // if deferred, viewport FBO if forward).
         {
         PROFILE_SCOPE("ECS Render");
         for (u32 a = 0; a < g_archRegistry.count && a < MAX_ARCHETYPE_SYSTEMS; a++)
@@ -1954,9 +1759,10 @@ static void renderGameScene()
             if (g_ecsArchEntityCount[a] == 0 && !FLAG_CHECK(g_ecsArchetypes[a].flags, ARCH_BUFFERED)) continue;
             if (g_ecsSystemLoaded[a] && g_ecsSystems[a].render)
                 g_ecsSystems[a].render(&g_ecsArchetypes[a], renderer);
-            else
-                rendererDefaultArchetypeRender(&g_ecsArchetypes[a], renderer);
         }
+        // Every renderable (store-based archetypes) in one pass.
+        if (renderer)
+            rendererDrawRenderables(renderer);
         // Game plugin render — called here so it writes into the correct FBO / GBuffer,
         // not before the FBO bind where its output would be cleared immediately.
         if (g_gameDLL.loaded)
@@ -1988,84 +1794,16 @@ static void renderGameScene()
             glDepthFunc(GL_LESS);
         }
 
-        // Draw collider gizmos — edit mode uses archetype scan, play mode uses physics body list
-        if (showColliders && g_gameRunning && showGizmosInPlayMode && physicsWorld)
+        // Collider gizmos in play mode: every live body, read from the body store.
+        if (showColliders && showGizmosInPlayMode)
         {
-            physWorldDebugDraw(physicsWorld, [](Vec3 center, Vec3 half, f32 radius, u32 shape, void *)
+            bodyDebugDraw([](Vec3 center, Vec3 half, f32 radius, u32 shape, void *)
             {
                 if (shape == PSHAPE_BOX)
                     gizmoDrawBox(center, half, makeGizmoColor(0.0f, 1.0f, 0.0f, 1.0f));
                 else
                     gizmoDrawSphere(center, radius, makeGizmoColor(0.0f, 1.0f, 0.0f, 1.0f));
             }, nullptr);
-        }
-        else if (showColliders && !g_gameRunning)
-        {
-            for (u32 a = 0; a < g_archRegistry.count && a < MAX_ARCHETYPE_SYSTEMS; a++)
-            {
-                if (!FLAG_CHECK(g_archRegistry.entries[a].flags, ARCH_PHYSICS_BODY)) continue;
-
-                Archetype *physArch = &g_ecsArchetypes[a];
-                if (!physArch->layout) continue;
-
-                ColliderFieldCache &fc = g_colliderCache[a];
-                if (!fc.resolved)
-                {
-                    fc.posX = fc.posY = fc.posZ = -1;
-                    fc.radius = fc.halfX = fc.halfY = fc.halfZ = -1;
-                    fc.offsetX = fc.offsetY = fc.offsetZ = -1;
-                    StructLayout *layout = physArch->layout;
-                    for (u32 f = 0; f < layout->count; f++)
-                    {
-                        const c8 *n = layout->fields[f].name;
-                        if      (strcmp(n, "PositionX")       == 0) fc.posX    = (i32)f;
-                        else if (strcmp(n, "PositionY")       == 0) fc.posY    = (i32)f;
-                        else if (strcmp(n, "PositionZ")       == 0) fc.posZ    = (i32)f;
-                        else if (strcmp(n, "SphereRadius")    == 0) fc.radius  = (i32)f;
-                        else if (strcmp(n, "ColliderHalfX")   == 0) fc.halfX   = (i32)f;
-                        else if (strcmp(n, "ColliderHalfY")   == 0) fc.halfY   = (i32)f;
-                        else if (strcmp(n, "ColliderHalfZ")   == 0) fc.halfZ   = (i32)f;
-                        else if (strcmp(n, "ColliderOffsetX") == 0) fc.offsetX = (i32)f;
-                        else if (strcmp(n, "ColliderOffsetY") == 0) fc.offsetY = (i32)f;
-                        else if (strcmp(n, "ColliderOffsetZ") == 0) fc.offsetZ = (i32)f;
-                    }
-                    fc.resolved = true;
-                }
-                if (fc.posX < 0 || fc.posY < 0 || fc.posZ < 0) continue;
-
-                for (u32 c = 0; c < physArch->activeChunkCount; c++)
-                {
-                    void **fields = getArchetypeFields(physArch, c);
-                    if (!fields) continue;
-                    u32 count = physArch->arena[c].count;
-                    f32 *posX   = (f32 *)fields[fc.posX];
-                    f32 *posY   = (f32 *)fields[fc.posY];
-                    f32 *posZ   = (f32 *)fields[fc.posZ];
-                    f32 *radii  = (fc.radius  >= 0) ? (f32 *)fields[fc.radius]  : NULL;
-                    f32 *halfX  = (fc.halfX   >= 0) ? (f32 *)fields[fc.halfX]   : NULL;
-                    f32 *halfY  = (fc.halfY   >= 0) ? (f32 *)fields[fc.halfY]   : NULL;
-                    f32 *halfZ  = (fc.halfZ   >= 0) ? (f32 *)fields[fc.halfZ]   : NULL;
-                    f32 *offX   = (fc.offsetX >= 0) ? (f32 *)fields[fc.offsetX] : NULL;
-                    f32 *offY   = (fc.offsetY >= 0) ? (f32 *)fields[fc.offsetY] : NULL;
-                    f32 *offZ   = (fc.offsetZ >= 0) ? (f32 *)fields[fc.offsetZ] : NULL;
-
-                    for (u32 e = 0; e < count; e++)
-                    {
-                        Vec3 pos = {posX[e] + (offX ? offX[e] : 0.0f),
-                                    posY[e] + (offY ? offY[e] : 0.0f),
-                                    posZ[e] + (offZ ? offZ[e] : 0.0f)};
-                        if (radii && radii[e] > 0.0f)
-                            gizmoDrawSphere(pos, radii[e], makeGizmoColor(0.0f, 1.0f, 0.0f, 1.0f));
-                        if (halfX && halfX[e] > 0.0f)
-                        {
-                            Vec3 half = {halfX[e],
-                                         halfY ? halfY[e] : 0.5f,
-                                         halfZ ? halfZ[e] : 0.5f};
-                            gizmoDrawBox(pos, half, makeGizmoColor(0.0f, 1.0f, 0.0f, 1.0f));
-                        }
-                    }
-                }
-            }
         }
 
         // Flush gizmo overlay (draws on top with depth test disabled)
@@ -2214,15 +1952,24 @@ static void renderGameScene()
 
             if (colliderShapes[id] == 1 && sphereRadii) // Sphere
             {
-                f32 r = sphereRadii[id] > 0.0f ? sphereRadii[id] : 0.5f;
+                // Size 0 means "from the scale", the same rule bodyCreate uses.
+                f32 r = sphereRadii[id];
+                if (r <= 0.0f)
+                {
+                    Vec3 sc = scales[id];
+                    r = fabsf(sc.x);
+                    if (fabsf(sc.y) > r) r = fabsf(sc.y);
+                    if (fabsf(sc.z) > r) r = fabsf(sc.z);
+                }
                 gizmoDrawSphere(pos, r, col);
             }
             else if (colliderShapes[id] == 2 && colliderHalfXs) // Box
             {
-                f32 hx = colliderHalfXs[id] > 0.0f ? colliderHalfXs[id] : 0.5f;
-                f32 hy = colliderHalfYs[id] > 0.0f ? colliderHalfYs[id] : 0.5f;
-                f32 hz = colliderHalfZs[id] > 0.0f ? colliderHalfZs[id] : 0.5f;
-                Vec3 half = {hx, hy, hz};
+                // All three 0 means "from the scale", the same rule bodyCreate uses.
+                // The built-in meshes span -1..1, so the half size is the scale itself.
+                Vec3 half = {colliderHalfXs[id], colliderHalfYs[id], colliderHalfZs[id]};
+                if (half.x <= 0.0f && half.y <= 0.0f && half.z <= 0.0f)
+                    half = {fabsf(scales[id].x), fabsf(scales[id].y), fabsf(scales[id].z)};
                 gizmoDrawBox(pos, half, col);
             }
         }
@@ -2336,24 +2083,75 @@ static void renderGameScene()
 ImVec2 g_viewportScreenPos = ImVec2(0, 0);
 ImVec2 g_viewportSize = ImVec2(0, 0);
 
+// Shows the camera speed for a moment after it changes, so the mouse wheel
+// gives feedback. Drawn on top of the Viewport picture, top-left corner.
+static void drawCameraSpeedOverlay(ImVec2 pictureTopLeft)
+{
+    const f64 SHOW_SECONDS = 1.2;
+    const f64 FADE_SECONDS = 0.3;
+    const ImVec2 MARGIN  = ImVec2(12.0f, 12.0f);
+    const ImVec2 PADDING = ImVec2(8.0f, 5.0f);
+
+    static f32 lastSpeed = -1.0f;
+    static f64 hideAt    = 0.0;
+
+    if (lastSpeed < 0.0f)
+        lastSpeed = camMoveSpeed;   // first frame: nothing has changed yet
+    f64 now = ImGui::GetTime();
+    if (camMoveSpeed != lastSpeed)
+    {
+        lastSpeed = camMoveSpeed;
+        hideAt    = now + SHOW_SECONDS;
+    }
+    if (now >= hideAt) return;
+
+    f32 alpha = 1.0f;
+    f64 secondsLeft = hideAt - now;
+    if (secondsLeft < FADE_SECONDS)
+        alpha = (f32)(secondsLeft / FADE_SECONDS);
+
+    c8 text[64];
+    snprintf(text, sizeof(text), "Camera speed  %.2f units/s", camMoveSpeed);
+    ImVec2 textSize = ImGui::CalcTextSize(text);
+    ImVec2 boxMin   = ImVec2(pictureTopLeft.x + MARGIN.x, pictureTopLeft.y + MARGIN.y);
+    ImVec2 boxMax   = ImVec2(boxMin.x + textSize.x + PADDING.x * 2.0f, boxMin.y + textSize.y + PADDING.y * 2.0f);
+
+    ImDrawList *draw = ImGui::GetWindowDrawList();
+    draw->AddRectFilled(boxMin, boxMax, IM_COL32(11, 13, 16, (int)(210.0f * alpha)), 4.0f);
+    draw->AddText(ImVec2(boxMin.x + PADDING.x, boxMin.y + PADDING.y),
+                  IM_COL32(108, 194, 138, (int)(255.0f * alpha)), text);
+}
+
+// Self-test only: pretends the mouse is over the Viewport. The ImGui backend
+// re-reads the real pointer every frame, so a fake pointer position cannot be
+// held; the test drives the wheel through the camera code with this instead.
+static b8 g_selfTestForceViewportHover = false;
+
 static void drawViewportWindow()
 {
-    ImGui::Begin("Viewport");
+    // No scrolling: the mouse wheel over this panel belongs to the camera speed.
+    ImGui::Begin("Viewport", NULL, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
     ImVec2 viewportWindowPos =
         ImGui::GetWindowPos();
     ImVec2 avail = ImGui::GetContentRegionAvail();
     canMoveViewPort =
-        ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+        ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)
+        || g_selfTestForceViewportHover;
 
-    const f32 targetAspect = 16.0f / 9.0f;
-    f32 targetW = avail.x;
-    f32 targetH = avail.x / targetAspect;
-    if (targetH > avail.y)
-    {
-        targetH = avail.y;
-        targetW = targetH * targetAspect;
-    }
+    // The mouse wheel over the Viewport sets the camera speed. It is read here,
+    // inside the frame: ImGui clears the wheel when the frame ends, so update()
+    // in main.cpp would never see it. The window does not scroll (see the flags
+    // above), so no other panel reacts. In play mode the wheel belongs to the game.
+    if (canMoveViewPort && !g_gameRunning && ImGui::GetIO().MouseWheel != 0.0f)
+        cameraSpeedFromWheel(ImGui::GetIO().MouseWheel);
+
+    // The picture fills the panel, and the camera's aspect follows the panel's
+    // shape. (It used to be a fixed 16:9 box, which left empty bars.)
+    const f32 MIN_VIEWPORT_SIDE = 16.0f;    // a collapsed panel must not give a 0-sized target
+    f32 targetW = (avail.x > MIN_VIEWPORT_SIDE) ? avail.x : MIN_VIEWPORT_SIDE;
+    f32 targetH = (avail.y > MIN_VIEWPORT_SIDE) ? avail.y : MIN_VIEWPORT_SIDE;
+    const f32 targetAspect = targetW / targetH;
 
     // Only resize FBOs when dimensions actually change
     static i32 s_lastFBOW = 0, s_lastFBOH = 0;
@@ -2429,12 +2227,16 @@ static void drawViewportWindow()
         }
     }
 
+    drawCameraSpeedOverlay(g_viewportScreenPos);
+
     ImGui::End();
 
 }
 
 static void drawDebugWindow()
 {
+    if (!showDebug) return;
+
     const c8 *inspectorStateName = "UNKNOWN";
     switch (currentInspectorState)
     {
@@ -2443,7 +2245,7 @@ static void drawDebugWindow()
     case SKYBOX_VIEW: inspectorStateName = "SKYBOX_VIEW"; break;
     default: break;
     }
-    ImGui::Begin("Debug");
+    ImGui::Begin("Debug", &showDebug);
 
     // VSync toggle
     {
@@ -2562,13 +2364,17 @@ static void drawConsoleWindow()
                 const c8 *line = consoleLines[i];
                 if (!line) break;
 
-                ImVec4 col = ImVec4(1, 1, 1, 1);
+                // The terminal's colours (src/core/logging.c): red for errors,
+                // yellow warnings, green info, cyan debug, plain trace.
+                ImVec4 col = ImGui::GetStyleColorVec4(ImGuiCol_Text);
                 if (strstr(line, "[ERROR]") || strstr(line, "[FATAL]"))
-                    col = ImVec4(1.0f, 0.3f, 0.3f, 1.0f);
+                    col = ImVec4(0.96f, 0.38f, 0.36f, 1.0f);
                 else if (strstr(line, "[WARNING]"))
-                    col = ImVec4(1.0f, 0.8f, 0.2f, 1.0f);
-                else if (strstr(line, "[DEBUG]") || strstr(line, "[TRACE]"))
-                    col = ImVec4(0.6f, 0.6f, 0.6f, 1.0f);
+                    col = ImVec4(0.90f, 0.76f, 0.35f, 1.0f);
+                else if (strstr(line, "[INFO]"))
+                    col = ImVec4(0.50f, 0.80f, 0.52f, 1.0f);
+                else if (strstr(line, "[DEBUG]"))
+                    col = ImVec4(0.42f, 0.74f, 0.80f, 1.0f);
 
                 ImGui::PushStyleColor(ImGuiCol_Text, col);
                 ImGui::TextUnformatted(line);
@@ -2705,15 +2511,22 @@ void scanProjectArchetypes(const c8 *projectDir)
         }
         else
         {
-            // New format — look for DEFINE_ARCHETYPE(Name, ...)
+            // New format — look for DEFINE_ARCHETYPE(Name, ...) (C), or
+            // DRUID_ARCHETYPE_DEFINE(Name) (C++, layout built from the chunk struct)
             const c8 *da = strstr(buf, "DEFINE_ARCHETYPE(");
+            u32 defineLen = (u32)strlen("DEFINE_ARCHETYPE(");
+            if (!da)
+            {
+                da = strstr(buf, "DRUID_ARCHETYPE_DEFINE(");
+                defineLen = (u32)strlen("DRUID_ARCHETYPE_DEFINE(");
+            }
             if (!da)
             {
                 free(buf);
                 free(files[fi]);
                 continue;
             }
-            da += strlen("DEFINE_ARCHETYPE(");
+            da += defineLen;
             // skip whitespace
             while (*da == ' ' || *da == '\t') da++;
             const c8 *daEnd = da;
@@ -2758,7 +2571,8 @@ void scanProjectArchetypes(const c8 *projectDir)
         memset(entry, 0, sizeof(ArchetypeFileEntry));
         strncpy(entry->name, archName, MAX_SCENE_NAME - 1);
         snprintf(entry->headerPath, MAX_PATH_LENGTH, "src/%s.h", archName);
-        snprintf(entry->sourcePath, MAX_PATH_LENGTH, "src/%s.c", archName);
+        // The real extension: Edit reads this file back, and a C++ archetype has no .c.
+        snprintf(entry->sourcePath, MAX_PATH_LENGTH, "src/%s.%s", archName, isCppFile ? "cpp" : "c");
         entry->layout.name = entry->name;
 
         u32 regIdx = g_archRegistry.count;
@@ -2768,6 +2582,7 @@ void scanProjectArchetypes(const c8 *projectDir)
         // New format: FIELD(ENUM, "name", type, HOT|COLD) entries in the .h file's FIELDS macro.
         u32 fieldCount        = 0;
         b8  foundFlagsInHeader = false;
+        b8  headerUnreadable   = false;   // a chunk struct that does not parse: skip, do not list 0 fields
 
         if (!isNewFormat)
         {
@@ -2914,8 +2729,31 @@ void scanProjectArchetypes(const c8 *projectDir)
                             hScan = ne + 1;
                         }
                     }
+                    else
+                    {
+                        // No <NAME>_FIELDS macro: a C++ archetype, whose <Name>Chunk struct is the
+                        // field list (what DRUID_ARCHETYPE_DEFINE builds the layout from).
+                        HeaderField parsed[ARCH_HEADER_MAX_FIELDS];
+                        u32 parsedCount = 0;
+                        ChunkStructResult result = parseChunkStruct(hbuf, hPath, archName, parsed,
+                                                                    PREFAB_UI_MAX_FIELDS, &parsedCount);
+                        if (result == CHUNK_STRUCT_NOT_FOUND)
+                            ERROR("%s: neither %s nor 'typedef struct %sChunk' found, so the fields of '%s' "
+                                  "cannot be read", hPath, fieldsMacroToken, archName, archName);
+                        if (result != CHUNK_STRUCT_OK)
+                            headerUnreadable = true;     // the ERROR is already in the Console
+                        for (u32 pi = 0; pi < parsedCount; pi++)
+                        {
+                            memset(g_scannedFieldNames[regIdx][pi], 0, EDITOR_FIELD_NAME_MAX);
+                            strncpy(g_scannedFieldNames[regIdx][pi], parsed[pi].name, EDITOR_FIELD_NAME_MAX - 1);
+                            g_scannedFields[regIdx][pi].name        = g_scannedFieldNames[regIdx][pi];
+                            g_scannedFields[regIdx][pi].size        = parsed[pi].size;
+                            g_scannedFields[regIdx][pi].temperature = parsed[pi].temperature;
+                        }
+                        fieldCount = parsedCount;
+                    }
 
-                    // New-format headers carry DRUID_FLAGS and POOL_CAPACITY inside
+                    // New-format headers carry DRUID_FLAGS and the capacity inside
                     // the sentinel block — read them here before freeing hbuf.
                     {
                         const c8 *hfm = strstr(hbuf, "// DRUID_FLAGS ");
@@ -2928,8 +2766,16 @@ void scanProjectArchetypes(const c8 *projectDir)
                                 foundFlagsInHeader = true;
                             }
                         }
-                        const c8 *hpc = strstr(hbuf, "#define POOL_CAPACITY ");
-                        if (hpc) entry->poolCapacity = (u32)atoi(hpc + 22);
+                        // Current headers: #define <UPPER>_CAPACITY n (written for every archetype,
+                        // but only a pool size when buffered). Older headers: #define POOL_CAPACITY n.
+                        c8 capacityDefine[MAX_SCENE_NAME * 2 + 32];
+                        snprintf(capacityDefine, sizeof(capacityDefine), "#define %s_CAPACITY ", upperName);
+                        const c8 *hcap = strstr(hbuf, capacityDefine);
+                        const c8 *hpc  = strstr(hbuf, "#define POOL_CAPACITY ");
+                        if (hcap && FLAG_CHECK(entry->flags, ARCH_BUFFERED))
+                            entry->poolCapacity = (u32)atoi(hcap + strlen(capacityDefine));
+                        else if (hpc)
+                            entry->poolCapacity = (u32)atoi(hpc + 22);
                     }
 
                     free(hbuf);
@@ -2939,6 +2785,14 @@ void scanProjectArchetypes(const c8 *projectDir)
                     fclose(hf);
                 }
             }
+        }
+
+        if (headerUnreadable)
+        {
+            ERROR("Archetype '%s' is not listed: its header could not be read (see above)", archName);
+            free(buf);
+            free(files[fi]);
+            continue;
         }
 
         entry->layout.count  = fieldCount;
@@ -2986,11 +2840,19 @@ void scanProjectArchetypes(const c8 *projectDir)
             if (pcDef) entry->poolCapacity = (u32)atoi(pcDef + 22);
         }
 
-        // Detect uniform scale: field named "Scale" with sizeof(f32)
-        if (fieldCount >= 3
-            && strcmp(g_scannedFieldNames[regIdx][2], "Scale") == 0
-            && g_scannedFields[regIdx][2].size == sizeof(f32))
-            FLAG_SET(entry->flags, ARCH_FILE_UNIFORM_SCALE);
+        // A header generated before the stores (PositionX/Y/Z, no Transform field) still
+        // scans, but nothing draws or simulates it any more, so say so once here.
+        b8 hasTransformField = false;
+        b8 hasLegacyPosition = false;
+        for (u32 f = 0; f < fieldCount; f++)
+        {
+            if (strcmp(g_scannedFieldNames[regIdx][f], "Transform") == 0) hasTransformField = true;
+            if (strcmp(g_scannedFieldNames[regIdx][f], "PositionX") == 0) hasLegacyPosition = true;
+        }
+        if (hasLegacyPosition && !hasTransformField)
+            WARN("Archetype '%s' (%s) has the legacy layout (PositionX/Y/Z, no Transform field). "
+                 "It will not be drawn or simulated. Click Edit, then Regenerate, to convert it.",
+                 archName, path);
 
         g_archRegistry.count++;
         INFO("Scanned archetype: %s (%u fields) from %s", archName, fieldCount, path);
@@ -3019,20 +2881,16 @@ void scanProjectArchetypes(const c8 *projectDir)
             FLAG_SET(entry->flags, ARCH_PHYSICS_BODY);
             entry->poolCapacity = 0;
 
-            static const c8 *soFieldNames[] = {
-                "PositionX", "PositionY", "PositionZ", "Rotation", "Scale", "ModelID"
-            };
-            static const u32 soFieldSizes[] = {
-                sizeof(f32), sizeof(f32), sizeof(f32), sizeof(Vec4), sizeof(Vec3), sizeof(u32)
-            };
-            u32 soCount = 6;
+            // Same layout "Create StaticObject" generates: the three store ids.
+            static const c8 *soFieldNames[] = { "Transform", "Render", "Body" };
+            const u32 soCount = 3;
 
             for (u32 f = 0; f < soCount; f++)
             {
                 strncpy(g_scannedFieldNames[idx][f], soFieldNames[f], EDITOR_FIELD_NAME_MAX - 1);
                 g_scannedFields[idx][f].name = g_scannedFieldNames[idx][f];
-                g_scannedFields[idx][f].size = soFieldSizes[f];
-                g_scannedFields[idx][f].temperature = (f < 5) ? FIELD_TEMP_HOT : FIELD_TEMP_COLD;
+                g_scannedFields[idx][f].size = sizeof(u32);     // TransformID, RenderID, BodyID
+                g_scannedFields[idx][f].temperature = FIELD_TEMP_HOT;
             }
             entry->layout.name   = entry->name;
             entry->layout.fields = g_scannedFields[idx];
@@ -3046,6 +2904,38 @@ void scanProjectArchetypes(const c8 *projectDir)
     // Archetype registry order can change after scanning; rebuild numeric IDs
     // from persisted stable hashes so entities don't drift between archetypes.
     remapSceneArchetypeIDsFromHashes();
+}
+
+// The fields the Archetype Designer puts in front of the user's fields: the store ids.
+// Transform (TransformID) and Render (RenderID) always; Body (BodyID) for a physics
+// body. The engine stores own position / rotation / scale, the model and the body.
+// Returns how many fields it wrote (at most ARCH_AUTO_FIELD_MAX).
+#define ARCH_AUTO_FIELD_MAX 3
+static u32 buildAutoFields(bool isPhysicsBody, FieldInfo *outFields, const c8 **outTypes)
+{
+    outFields[0] = { "Transform", sizeof(TransformID), FIELD_TEMP_HOT }; outTypes[0] = "TransformID";
+    outFields[1] = { "Render",    sizeof(RenderID),    FIELD_TEMP_HOT }; outTypes[1] = "RenderID";
+    if (!isPhysicsBody) return 2;
+    outFields[2] = { "Body",      sizeof(BodyID),      FIELD_TEMP_HOT }; outTypes[2] = "BodyID";
+    return 3;
+}
+
+// Field names an archetype header from before the stores carried. Edit drops them from
+// the designer so Regenerate converts the header to the store layout.
+static bool isLegacyLayoutField(const c8 *name)
+{
+    static const c8 *legacyNames[] = {
+        "PositionX", "PositionY", "PositionZ", "Rotation", "Scale", "ModelID",
+        "LinearVelocityX", "LinearVelocityY", "LinearVelocityZ", "ForceX", "ForceY", "ForceZ",
+        "PhysicsBodyType", "Mass", "InvMass", "Restitution", "LinearDamping", "SphereRadius",
+        "ColliderHalfX", "ColliderHalfY", "ColliderHalfZ",
+        "ColliderOffsetX", "ColliderOffsetY", "ColliderOffsetZ",
+    };
+    for (u32 i = 0; i < sizeof(legacyNames) / sizeof(legacyNames[0]); i++)
+    {
+        if (strcmp(name, legacyNames[i]) == 0) return true;
+    }
+    return false;
 }
 
 static void drawArchetypesWindow()
@@ -3070,11 +2960,14 @@ static void drawArchetypesWindow()
         memset(fieldNames, 0, sizeof(fieldNames));
         memset(fieldTypeIndex, 0, sizeof(fieldTypeIndex));
         firstInit = false;
+
+        // No default rows: the auto Transform / Render (/ Body) fields cover drawing and physics.
+        fieldCount = 0;
     }
 
     // built-in type list — maps to sizeof used by generateArchetypeFiles
-    static const c8 *typeNames[]  = { "f32", "i32", "u32", "b8", "Vec2", "Vec3", "Vec4", "Mat4", "u64", "c8[256]" };
-    static const u32 typeSizes[]  = { 4,      4,     4,     1,    8,      12,     16,     64,     8,     256      };
+    static const c8 *typeNames[]  = { "f32", "i32", "u32", "b8", "Vec2", "Vec3", "Vec4", "Mat4", "u64", "c8[256]", "TransformID", "RenderID", "BodyID" };
+    static const u32 typeSizes[]  = { 4,      4,     4,     1,    8,      12,     16,     64,     8,     256,       4,             4,          4        };
     static const u32 typeCount    = sizeof(typeSizes) / sizeof(typeSizes[0]);
 
     // result message
@@ -3082,399 +2975,12 @@ static void drawArchetypesWindow()
 
     ImGui::Begin("Archetypes");
 
-    ImGui::Text("Archetype Designer");
-    ImGui::Separator();
-
-    ImGui::InputText("Name", archName, sizeof(archName));
-
-    // isBuffered locks out isSingle (buffered pools are always multi-entity)
-    const bool singleLockedByBuffered = archIsBuffered;
-    if (singleLockedByBuffered && archIsSingle)
-        archIsSingle = false;
-
-    if (singleLockedByBuffered)
-        ImGui::BeginDisabled();
-    ImGui::Checkbox("isSingle", &archIsSingle);
-    if (singleLockedByBuffered)
-    {
-        ImGui::EndDisabled();
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Buffered archetypes cannot be single-instance.");
-    }
-    ImGui::SameLine();
-    ImGui::Checkbox("isPhysicsBody", &archIsPhysicsBody);
-    ImGui::SameLine();
-    ImGui::Checkbox("isPersistent", &archIsPersistent);
-    ImGui::SameLine();
-    if (ImGui::Checkbox("isBuffered", &archIsBuffered) && archIsBuffered)
-        archIsSingle = false;
-
-    if (archIsBuffered)
-    {
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(100);
-        ImGui::SliderInt("Pool Size", &archBufferSize, 10, 1000);
-        ImGui::TextDisabled("Buffered archetypes create a pool with hidden instances (Alive flag)");
-    }
-
-    // Transform is always included; offer uniform scale option
-    static bool archUniformScale = false;
-    static bool archUseCpp = false;
-    ImGui::Checkbox("Uniform Scale (f32)", &archUniformScale);
-    ImGui::Checkbox("Generate C++ (.cpp)", &archUseCpp);
-    ImGui::TextDisabled("Auto-included: PositionX/Y/Z(f32), Rotation(Vec4), Scale(%s)",
-                        archUniformScale ? "f32" : "Vec3");
-
-    ImGui::Separator();
-    ImGui::Text("Extra Fields (%u / %u)", fieldCount, (u32)ARCH_MAX_FIELDS);
-
-    // field table
-    if (ImGui::BeginTable("##fields", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg))
-    {
-        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 120.0f);
-        ImGui::TableSetupColumn("##del", ImGuiTableColumnFlags_WidthFixed, 24.0f);
-        ImGui::TableHeadersRow();
-
-        u32 removeIdx = (u32)-1;
-        for (u32 i = 0; i < fieldCount; i++)
-        {
-            ImGui::TableNextRow();
-            ImGui::PushID((int)i);
-
-            ImGui::TableSetColumnIndex(0);
-            ImGui::SetNextItemWidth(-1);
-            ImGui::InputText("##fn", fieldNames[i], sizeof(fieldNames[i]));
-
-            ImGui::TableSetColumnIndex(1);
-            ImGui::SetNextItemWidth(-1);
-            ImGui::Combo("##ft", &fieldTypeIndex[i], typeNames, (int)typeCount);
-
-            ImGui::TableSetColumnIndex(2);
-            if (ImGui::SmallButton("X"))
-                removeIdx = i;
-
-            ImGui::PopID();
-        }
-        ImGui::EndTable();
-
-        // deferred remove to avoid iterator invalidation
-        if (removeIdx != (u32)-1 && removeIdx < fieldCount)
-        {
-            for (u32 j = removeIdx; j < fieldCount - 1; j++)
-            {
-                memcpy(fieldNames[j], fieldNames[j + 1], sizeof(fieldNames[j]));
-                fieldTypeIndex[j] = fieldTypeIndex[j + 1];
-            }
-            fieldCount--;
-        }
-    }
-
-    if (fieldCount < ARCH_MAX_FIELDS)
-    {
-        if (ImGui::Button("+ Add Field"))
-        {
-            memset(fieldNames[fieldCount], 0, sizeof(fieldNames[fieldCount]));
-            fieldTypeIndex[fieldCount] = 0;
-            fieldCount++;
-        }
-    }
-
-    ImGui::Separator();
-
-    // Generate button — transform-only archetypes are valid (fieldCount may be 0)
-    bool canGenerate = (archName[0] != '\0' && hubProjectDir[0] != '\0');
-    if (!canGenerate) ImGui::BeginDisabled();
-
-    if (ImGui::Button("Generate Archetype Files"))
-    {
-        // Prepend transform fields: PositionX/Y/Z(f32), Rotation(Vec4), Scale(Vec3|f32)
-        static c8 tfNames[5][128] = {"PositionX", "PositionY", "PositionZ", "Rotation", "Scale"};
-        const u32 tfCount = 5;
-        const u32 totalFields = tfCount + fieldCount;
-
-        FieldInfo allFields[ARCH_MAX_FIELDS + 5];
-        const c8 *allTypes[ARCH_MAX_FIELDS + 5];
-
-        allFields[0] = { tfNames[0], sizeof(f32), FIELD_TEMP_HOT }; allTypes[0] = "f32";
-        allFields[1] = { tfNames[1], sizeof(f32), FIELD_TEMP_HOT }; allTypes[1] = "f32";
-        allFields[2] = { tfNames[2], sizeof(f32), FIELD_TEMP_HOT }; allTypes[2] = "f32";
-        allFields[3] = { tfNames[3], sizeof(Vec4), FIELD_TEMP_HOT }; allTypes[3] = "Vec4";
-        if (archUniformScale) {
-            allFields[4] = { tfNames[4], sizeof(f32), FIELD_TEMP_HOT }; allTypes[4] = "f32";
-        } else {
-            allFields[4] = { tfNames[4], sizeof(Vec3), FIELD_TEMP_HOT }; allTypes[4] = "Vec3";
-        }
-
-        for (u32 i = 0; i < fieldCount; i++)
-        {
-            allFields[tfCount + i].name = fieldNames[i];
-            allFields[tfCount + i].size = typeSizes[fieldTypeIndex[i]];
-            allFields[tfCount + i].temperature = FIELD_TEMP_COLD;
-            allTypes[tfCount + i]       = typeNames[fieldTypeIndex[i]];
-        }
-
-        // Ensure header has a DRUID_GEN sentinel with complete block so the generator can update it.
-        {
-            c8 hPath[MAX_PATH_LENGTH];
-            snprintf(hPath, sizeof(hPath), "%s/src/%s.h", hubProjectDir, archName);
-            FILE *hf = fopen(hPath, "r");
-            if (hf)
-            {
-                fseek(hf, 0, SEEK_END);
-                long hsz = ftell(hf);
-                fseek(hf, 0, SEEK_SET);
-                if (hsz > 0 && hsz <= 65536)
-                {
-                    c8 *hbuf = (c8 *)malloc((u32)hsz + 1);
-                    if (hbuf)
-                    {
-                        fread(hbuf, 1, (u32)hsz, hf);
-                        hbuf[hsz] = '\0';
-                        c8 beginTag[256];
-                        snprintf(beginTag, sizeof(beginTag), "// <DRUID_GEN_BEGIN %s>", archName);
-                        if (!strstr(hbuf, beginTag))
-                        {
-                            fclose(hf);
-                            hf = fopen(hPath, "a");
-                            if (hf)
-                            {
-                                c8 upperName[256];
-                                for (u32 i = 0; archName[i] != '\0' && i + 1 < sizeof(upperName); i++)
-                                    upperName[i] = (c8)toupper((unsigned char)archName[i]);
-                                upperName[strlen(archName)] = '\0';
-
-                                u8 genFlags = 0;
-                                if (archIsSingle) FLAG_SET(genFlags, ARCH_SINGLE);
-                                if (archIsBuffered) FLAG_SET(genFlags, ARCH_BUFFERED);
-                                if (archIsPhysicsBody) FLAG_SET(genFlags, ARCH_PHYSICS_BODY);
-
-                                fprintf(hf, "\n// <DRUID_GEN_BEGIN %s>\n", archName);
-                                fprintf(hf, "// DRUID_FLAGS 0x%02X\n", (unsigned int)genFlags);
-                                if (archIsBuffered) fprintf(hf, "// isBuffered\n");
-                                if (archIsSingle) fprintf(hf, "// isSingle\n");
-                                if (archIsPhysicsBody) fprintf(hf, "// isPhysicsBody\n");
-                                if (archIsBuffered && archBufferSize > 0) fprintf(hf, "#define POOL_CAPACITY %u\n", (u32)archBufferSize);
-                                fprintf(hf, "\n#define %s_FIELDS(FIELD) \\\n", upperName);
-                                
-                                // Add Alive field if buffered, then user fields, then physics fields
-                                if (archIsBuffered)
-                                    fprintf(hf, "    FIELD(%s_ALIVE, \"Alive\", b8, COLD) \\\n", upperName);
-                                
-                                // User fields (from the designer)
-                                for (u32 i = 0; i < fieldCount; i++)
-                                {
-                                    c8 snake[256], enumName[256];
-                                    const c8 *fname = fieldNames[i];
-                                    u32 si = 0;
-                                    for (u32 j = 0; fname[j] != '\0' && si + 1 < sizeof(snake); j++)
-                                    {
-                                        if (j > 0 && (unsigned char)fname[j] >= 'A' && (unsigned char)fname[j] <= 'Z')
-                                            snake[si++] = '_';
-                                        snake[si++] = (c8)toupper((unsigned char)fname[j]);
-                                    }
-                                    snake[si] = '\0';
-                                    snprintf(enumName, sizeof(enumName), "%s_%s", upperName, snake);
-                                    b8 isLast = (i == fieldCount - 1) && !archIsPhysicsBody;
-                                    fprintf(hf, "    FIELD(%s, \"%s\", %s, %s)%s\n",
-                                        enumName, fieldNames[i], typeNames[fieldTypeIndex[i]],
-                                        (typeSizes[fieldTypeIndex[i]] == sizeof(f32) || typeSizes[fieldTypeIndex[i]] == sizeof(Vec3) || typeSizes[fieldTypeIndex[i]] == sizeof(Vec4)) ? "HOT" : "COLD",
-                                        isLast ? "" : " \\");
-                                }
-
-                                // Physics fields (if physics body)
-                                if (archIsPhysicsBody)
-                                {
-                                    static const c8 *physNames[] = {
-                                        "LinearVelocityX", "LinearVelocityY", "LinearVelocityZ",
-                                        "ForceX", "ForceY", "ForceZ", "PhysicsBodyType",
-                                        "Mass", "InvMass", "Restitution", "LinearDamping",
-                                        "SphereRadius",
-                                        "ColliderHalfX", "ColliderHalfY", "ColliderHalfZ",
-                                        "ColliderOffsetX", "ColliderOffsetY", "ColliderOffsetZ"
-                                    };
-                                    u32 physCount = sizeof(physNames) / sizeof(physNames[0]);
-                                    for (u32 p = 0; p < physCount; p++)
-                                    {
-                                        c8 snake[256], enumName[256];
-                                        const c8 *pname = physNames[p];
-                                        u32 si = 0;
-                                        for (u32 j = 0; pname[j] != '\0' && si + 1 < sizeof(snake); j++)
-                                        {
-                                            if (j > 0 && (unsigned char)pname[j] >= 'A' && (unsigned char)pname[j] <= 'Z')
-                                                snake[si++] = '_';
-                                            snake[si++] = (c8)toupper((unsigned char)pname[j]);
-                                        }
-                                        snake[si] = '\0';
-                                        snprintf(enumName, sizeof(enumName), "%s_%s", upperName, snake);
-                                        b8 isLast = (p == physCount - 1);
-                                        fprintf(hf, "    FIELD(%s, \"%s\", f32, HOT)%s\n",
-                                            enumName, physNames[p], isLast ? "" : " \\");
-                                    }
-                                }
-
-                                fprintf(hf, "\nDECLARE_ARCHETYPE(%s, %s_FIELDS)\n", archName, upperName);
-                                fprintf(hf, "// <DRUID_GEN_END %s>\n", archName);
-                                fclose(hf);
-                            }
-                        }
-                        else
-                            fclose(hf);
-                        free(hbuf);
-                    }
-                    else
-                        fclose(hf);
-                }
-                else
-                    fclose(hf);
-            }
-            else
-            {
-                // Header doesn't exist; generator will create it.
-            }
-        }
-        if (generateArchetypeFiles(hubProjectDir, archName, allFields, allTypes, totalFields, archIsSingle, archIsBuffered, (u32)archBufferSize, archIsPhysicsBody, archIsPersistent, archUniformScale, archUseCpp))
-        {
-            snprintf(resultMsg, sizeof(resultMsg), "Generated %s archetype files.", archName);
-
-            // Register in the editor-side archetype registry
-            if (g_archRegistry.count < MAX_ARCHETYPE_SYSTEMS)
-            {
-                u32 regIdx = g_archRegistry.count;
-                for (u32 r = 0; r < g_archRegistry.count; r++)
-                {
-                    if (strcmp(g_archRegistry.entries[r].name, archName) == 0)
-                    { regIdx = r; break; }
-                }
-                ArchetypeFileEntry *entry = &g_archRegistry.entries[regIdx];
-                strncpy(entry->name, archName, MAX_SCENE_NAME - 1);
-                snprintf(entry->headerPath, MAX_PATH_LENGTH, "src/%s.h", archName);
-                snprintf(entry->sourcePath, MAX_PATH_LENGTH, "src/%s.%s", archName, archUseCpp ? "cpp" : "c");
-                entry->flags = 0;
-                if (archIsSingle && !archIsBuffered) FLAG_SET(entry->flags, ARCH_SINGLE);
-                if (archIsPersistent)  FLAG_SET(entry->flags, ARCH_PERSISTENT);
-                if (archUniformScale)  FLAG_SET(entry->flags, ARCH_FILE_UNIFORM_SCALE);
-                if (archIsBuffered)    FLAG_SET(entry->flags, ARCH_BUFFERED);
-                if (archIsPhysicsBody) FLAG_SET(entry->flags, ARCH_PHYSICS_BODY);
-                entry->poolCapacity  = (u32)archBufferSize;
-                entry->layout.name  = entry->name;
-                entry->layout.count = totalFields;
-                // Copy user/prototype fields into the registry slot
-                u32 nextIdx = 0;
-                for (u32 i = 0; i < totalFields && i < PREFAB_UI_MAX_FIELDS; i++)
-                {
-                    strncpy(g_scannedFieldNames[regIdx][i], allFields[i].name, EDITOR_FIELD_NAME_MAX - 1);
-                    g_scannedFields[regIdx][i].name = g_scannedFieldNames[regIdx][i];
-                    g_scannedFields[regIdx][i].size = allFields[i].size;
-                    nextIdx++;
-                }
-
-                // If this archetype is a physics body, append the default physics fields
-                // (only those not already present) so the editor shows them immediately
-                // after generation. Match the order used by the generator.
-                if (archIsPhysicsBody && nextIdx < PREFAB_UI_MAX_FIELDS)
-                {
-                    static const c8 *physNames[] = {
-                        "LinearVelocityX", "LinearVelocityY", "LinearVelocityZ",
-                        "ForceX", "ForceY", "ForceZ",
-                        "PhysicsBodyType",
-                        "Mass", "InvMass", "Restitution", "LinearDamping",
-                        "SphereRadius",
-                        "ColliderHalfX", "ColliderHalfY", "ColliderHalfZ",
-                        "ColliderOffsetX", "ColliderOffsetY", "ColliderOffsetZ"
-                    };
-                    static const u32 physSizes[] = {
-                        sizeof(f32), sizeof(f32), sizeof(f32),
-                        sizeof(f32), sizeof(f32), sizeof(f32),
-                        sizeof(u32),
-                        sizeof(f32), sizeof(f32), sizeof(f32), sizeof(f32),
-                        sizeof(f32),
-                        sizeof(f32), sizeof(f32), sizeof(f32),
-                        sizeof(f32), sizeof(f32), sizeof(f32)
-                    };
-                    const u32 physCount = sizeof(physNames) / sizeof(physNames[0]);
-
-                    for (u32 p = 0; p < physCount && nextIdx < PREFAB_UI_MAX_FIELDS; p++)
-                    {
-                        // Skip if already included in the user fields
-                        b8 dup = false;
-                        for (u32 u = 0; u < totalFields; u++)
-                            if (strcmp(allFields[u].name, physNames[p]) == 0) { dup = true; break; }
-                        if (dup) continue;
-
-                        strncpy(g_scannedFieldNames[regIdx][nextIdx], physNames[p], EDITOR_FIELD_NAME_MAX - 1);
-                        g_scannedFields[regIdx][nextIdx].name = g_scannedFieldNames[regIdx][nextIdx];
-                        g_scannedFields[regIdx][nextIdx].size = physSizes[p];
-                        nextIdx++;
-                    }
-                }
-
-                entry->layout.fields = g_scannedFields[regIdx];
-                entry->layout.count = nextIdx;
-                if (regIdx == g_archRegistry.count)
-                    g_archRegistry.count++;
-            }
-        }
-        else
-            snprintf(resultMsg, sizeof(resultMsg), "Failed to generate archetype files!");
-    }
-
-    if (!canGenerate) ImGui::EndDisabled();
-
-    if (resultMsg[0] != '\0')
-    {
-        ImGui::SameLine();
-        ImGui::TextWrapped("%s", resultMsg);
-    }
-
-    // ---- Quick-create templates ----
-    ImGui::Separator();
-    ImGui::Text("Templates");
-    if (ImGui::Button("Create StaticObject") && hubProjectDir[0] != '\0')
-    {
-        // Check if StaticObject already exists
-        b8 exists = false;
-        for (u32 a = 0; a < g_archRegistry.count; a++)
-            if (strcmp(g_archRegistry.entries[a].name, "StaticObject") == 0)
-            { exists = true; break; }
-
-        if (exists)
-        {
-            snprintf(resultMsg, sizeof(resultMsg), "StaticObject archetype already exists.");
-        }
-        else
-        {
-            FieldInfo soFields[] = {
-                { "PositionX",      sizeof(f32),  FIELD_TEMP_HOT },
-                { "PositionY",      sizeof(f32),  FIELD_TEMP_HOT },
-                { "PositionZ",      sizeof(f32),  FIELD_TEMP_HOT },
-                { "Rotation",       sizeof(Vec4), FIELD_TEMP_HOT },
-                { "Scale",          sizeof(Vec3), FIELD_TEMP_HOT },
-                { "ModelID",        sizeof(u32),  FIELD_TEMP_HOT },
-            };
-            const c8 *soTypes[] = { "f32", "f32", "f32", "Vec4", "Vec3", "u32" };
-            u32 soCount = sizeof(soFields) / sizeof(soFields[0]);
-
-            if (generateArchetypeFiles(hubProjectDir, "StaticObject",
-                    soFields, soTypes, soCount,
-                    false, false, 0, true, false, false, false))
-            {
-                snprintf(resultMsg, sizeof(resultMsg), "Generated StaticObject archetype.");
-                scanProjectArchetypes(hubProjectDir);
-            }
-            else
-                snprintf(resultMsg, sizeof(resultMsg), "Failed to generate StaticObject archetype.");
-        }
-    }
-    ImGui::SameLine();
-    ImGui::TextDisabled("(isPhysicsBody, static collider, no code needed)");
-
     // ---- Registered Archetypes list ----
-    ImGui::Separator();
-    ImGui::Text("Registered Archetypes (%u)", g_archRegistry.count);
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Rescan") && hubProjectDir[0] != '\0')
+    ImGui::SeparatorText("Your archetypes");
+    if (ImGui::SmallButton("Rescan project") && hubProjectDir[0] != '\0')
         scanProjectArchetypes(hubProjectDir);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Read the archetype headers in the project's src folder again.");
 
     if (g_archRegistry.count > 0)
     {
@@ -3544,8 +3050,9 @@ static void drawArchetypesWindow()
                 archIsPersistent  = FLAG_CHECK(entry->flags, ARCH_PERSISTENT)  != 0;
                 archIsBuffered    = FLAG_CHECK(entry->flags, ARCH_BUFFERED)     != 0;
                 archIsPhysicsBody = FLAG_CHECK(entry->flags, ARCH_PHYSICS_BODY) != 0;
-                archUniformScale  = FLAG_CHECK(entry->flags, ARCH_FILE_UNIFORM_SCALE) != 0;
                 archBufferSize    = entry->poolCapacity > 0 ? (i32)entry->poolCapacity : 100;
+                b8 loadedLegacy   = false;
+                b8 headerUnreadable = false;   // chunk struct did not parse: leave the designer empty
 
                 // We need to re-parse the actual field data from the .c file
                 // to populate fieldNames and fieldTypeIndex
@@ -3573,10 +3080,12 @@ static void drawArchetypesWindow()
                         memset(allFieldNames, 0, sizeof(allFieldNames));
                         memset(allFieldTypeIdx, 0, sizeof(allFieldTypeIdx));
 
-                        // New format first — look for DEFINE_ARCHETYPE in the .c
-                        // then parse FIELD(...) from the sibling .h file.
+                        // New format first — look for DEFINE_ARCHETYPE (C) or
+                        // DRUID_ARCHETYPE_DEFINE (C++) in the source, then parse FIELD(...)
+                        // or the chunk struct from the sibling .h file.
                         b8 parsedNewFormat = false;
-                        if (strstr(ebuf, "DEFINE_ARCHETYPE(") != NULL)
+                        if (strstr(ebuf, "DEFINE_ARCHETYPE(") != NULL ||
+                            strstr(ebuf, "DRUID_ARCHETYPE_DEFINE(") != NULL)
                         {
                             c8 hPath[MAX_PATH_LENGTH] = {0};
                             strncpy(hPath, srcPath, MAX_PATH_LENGTH - 1);
@@ -3607,6 +3116,30 @@ static void drawArchetypesWindow()
                                     snprintf(macroToken, sizeof(macroToken), "%s_FIELDS(", upperName);
 
                                     const c8 *hScan = strstr(hbuf, macroToken);
+                                    if (!hScan)
+                                    {
+                                        // No FIELDS macro: a C++ archetype, the chunk struct is the field list.
+                                        HeaderField parsed[ARCH_HEADER_MAX_FIELDS];
+                                        u32 parsedCount = 0;
+                                        ChunkStructResult result = parseChunkStruct(hbuf, hPath, entry->name,
+                                                                                    parsed, ARCH_HEADER_MAX_FIELDS, &parsedCount);
+                                        if (result == CHUNK_STRUCT_NOT_FOUND)
+                                            ERROR("%s: neither %s nor 'typedef struct %sChunk' found, so the "
+                                                  "fields of '%s' cannot be read", hPath, macroToken, entry->name, entry->name);
+                                        if (result != CHUNK_STRUCT_OK)
+                                            headerUnreadable = true;     // the ERROR is already in the Console
+                                        for (u32 pi = 0; pi < parsedCount && allFieldCount < ARCH_MAX_FIELDS + 3; pi++)
+                                        {
+                                            memcpy(allFieldNames[allFieldCount], parsed[pi].name, sizeof(allFieldNames[0]));
+                                            allFieldTypeIdx[allFieldCount] = 0;
+                                            for (u32 t = 0; t < typeCount; t++)
+                                            {
+                                                if (strcmp(parsed[pi].typeName, typeNames[t]) == 0)
+                                                { allFieldTypeIdx[allFieldCount] = (i32)t; break; }
+                                            }
+                                            allFieldCount++;
+                                        }
+                                    }
                                     while (hScan && allFieldCount < ARCH_MAX_FIELDS + 3)
                                     {
                                         const c8 *fe = strstr(hScan, "FIELD(");
@@ -3666,7 +3199,6 @@ static void drawArchetypesWindow()
                                             archIsPersistent  = FLAG_CHECK(pf, ARCH_PERSISTENT)          != 0;
                                             archIsBuffered    = FLAG_CHECK(pf, ARCH_BUFFERED)             != 0;
                                             archIsPhysicsBody = FLAG_CHECK(pf, ARCH_PHYSICS_BODY)        != 0;
-                                            archUniformScale  = FLAG_CHECK(pf, ARCH_FILE_UNIFORM_SCALE)  != 0;
                                         }
                                     }
 
@@ -3727,52 +3259,56 @@ static void drawArchetypesWindow()
                             }
                         }
 
-                        // Strip the auto-prepended transform fields (and the
-                        // leading Alive field for buffered archetypes) so the
-                        // designer only shows the user-defined extra fields.
-                        archUniformScale = false;
-                        u32 skipCount = 0;
-                        u32 tfStart   = 0;
-
-                        // Buffered archetypes have Alive as field[0]
-                        if (allFieldCount >= 1 && strcmp(allFieldNames[0], "Alive") == 0)
-                            tfStart = 1;
-
-                        if (allFieldCount >= tfStart + 5
-                            && strcmp(allFieldNames[tfStart + 0], "PositionX") == 0
-                            && strcmp(allFieldNames[tfStart + 1], "PositionY") == 0
-                            && strcmp(allFieldNames[tfStart + 2], "PositionZ") == 0
-                            && strcmp(allFieldNames[tfStart + 3], "Rotation")  == 0
-                            && strcmp(allFieldNames[tfStart + 4], "Scale")     == 0)
+                        // The designer only shows the user's own fields: drop the
+                        // leading Alive (buffered), the auto store ids (Transform,
+                        // Render, Body) and, for a header from before the stores, its
+                        // legacy transform / ModelID / physics fields, so Regenerate
+                        // converts it to the store layout.
+                        b8 hasTransformField = false;
+                        b8 hasBodyField      = false;
+                        for (u32 j = 0; j < allFieldCount; j++)
                         {
-                            skipCount    = tfStart + 5;
-                            // f32 is index 0 in typeNames[]
-                            archUniformScale = (allFieldTypeIdx[tfStart + 4] == 0);
+                            if (strcmp(allFieldNames[j], "Transform") == 0) hasTransformField = true;
+                            if (strcmp(allFieldNames[j], "Body") == 0)      hasBodyField = true;
                         }
-                        else if (tfStart > 0)
-                        {
-                            // Buffered but transform block not found — skip Alive only
-                            skipCount = tfStart;
-                        }
+                        loadedLegacy = !hasTransformField;
 
                         fieldCount = 0;
-                        for (u32 j = skipCount; j < allFieldCount && fieldCount < ARCH_MAX_FIELDS; j++)
+                        for (u32 j = 0; j < allFieldCount && fieldCount < ARCH_MAX_FIELDS; j++)
                         {
-                            memcpy(fieldNames[fieldCount], allFieldNames[j], 128);
+                            const c8 *n = allFieldNames[j];
+                            if (j == 0 && strcmp(n, "Alive") == 0) continue;
+                            if (strcmp(n, "Transform") == 0 || strcmp(n, "Render") == 0 || strcmp(n, "Body") == 0) continue;
+                            if (loadedLegacy && isLegacyLayoutField(n)) continue;
+                            memcpy(fieldNames[fieldCount], n, 128);
                             fieldTypeIndex[fieldCount] = allFieldTypeIdx[j];
                             fieldCount++;
                         }
 
-                        // If header didn't indicate physics, check the source for
-                        // the legacy marker comment "// isPhysicsBody" and
-                        // update the designer checkbox so Edit shows the flag.
+                        // The Body field is the truth; the legacy "// isPhysicsBody"
+                        // marker covers headers written before DRUID_FLAGS.
+                        if (hasBodyField) archIsPhysicsBody = true;
                         if (!archIsPhysicsBody && hasArchetypeMarkerLine(ebuf, "isPhysicsBody"))
                             archIsPhysicsBody = true;
 
                         free(ebuf);
                     }
                     fclose(ef);
-                    snprintf(resultMsg, sizeof(resultMsg), "Loaded %s into designer.", entry->name);
+                    if (headerUnreadable)
+                    {
+                        // Clearing the name makes Regenerate refuse ("Click Edit first"), so an
+                        // empty designer can never overwrite the header's real fields.
+                        archName[0] = '\0';
+                        fieldCount  = 0;
+                        snprintf(resultMsg, sizeof(resultMsg), "Could not read the fields of %s from its header "
+                                 "(see the Console). Fix the header, then click Edit again.", entry->name);
+                    }
+                    else if (loadedLegacy)
+                        snprintf(resultMsg, sizeof(resultMsg), "Loaded %s: legacy layout. Regenerate converts it to "
+                                 "Transform / Render%s. Its .c is kept and still uses the old fields: "
+                                 "fix it, or delete it to get a new one.", entry->name, archIsPhysicsBody ? " / Body" : "");
+                    else
+                        snprintf(resultMsg, sizeof(resultMsg), "Loaded %s into designer.", entry->name);
                 }
                 else
                 {
@@ -3785,23 +3321,11 @@ static void drawArchetypesWindow()
             {
                 if (strcmp(archName, entry->name) == 0)
                 {
-                    // Prepend transform fields before user fields
-                    static c8 rgTfNames[5][128] = {"PositionX", "PositionY", "PositionZ", "Rotation", "Scale"};
-                    const u32 rgTfCount = 5;
+                    // Auto fields first, then the user's fields (same as Generate).
+                    FieldInfo rFields[ARCH_MAX_FIELDS + ARCH_AUTO_FIELD_MAX];
+                    const c8 *rTypes[ARCH_MAX_FIELDS + ARCH_AUTO_FIELD_MAX];
+                    const u32 rgTfCount = buildAutoFields(archIsPhysicsBody, rFields, rTypes);
                     const u32 rgTotal = rgTfCount + fieldCount;
-
-                    FieldInfo rFields[ARCH_MAX_FIELDS + 5];
-                    const c8 *rTypes[ARCH_MAX_FIELDS + 5];
-
-                    rFields[0] = { rgTfNames[0], sizeof(f32), FIELD_TEMP_HOT }; rTypes[0] = "f32";
-                    rFields[1] = { rgTfNames[1], sizeof(f32), FIELD_TEMP_HOT }; rTypes[1] = "f32";
-                    rFields[2] = { rgTfNames[2], sizeof(f32), FIELD_TEMP_HOT }; rTypes[2] = "f32";
-                    rFields[3] = { rgTfNames[3], sizeof(Vec4), FIELD_TEMP_HOT }; rTypes[3] = "Vec4";
-                    if (archUniformScale) {
-                        rFields[4] = { rgTfNames[4], sizeof(f32), FIELD_TEMP_HOT }; rTypes[4] = "f32";
-                    } else {
-                        rFields[4] = { rgTfNames[4], sizeof(Vec3), FIELD_TEMP_HOT }; rTypes[4] = "Vec3";
-                    }
                     for (u32 i = 0; i < fieldCount; i++)
                     {
                         rFields[rgTfCount + i].name = fieldNames[i];
@@ -3844,17 +3368,19 @@ static void drawArchetypesWindow()
                                             if (archIsPersistent)  FLAG_SET(genFlags, ARCH_PERSISTENT);
                                             if (archIsPhysicsBody) FLAG_SET(genFlags, ARCH_PHYSICS_BODY);
                                             if (archIsBuffered)    FLAG_SET(genFlags, ARCH_BUFFERED);
-                                            if (archUniformScale)  FLAG_SET(genFlags, ARCH_FILE_UNIFORM_SCALE);
 
                                             fprintf(hf, "\n// <DRUID_GEN_BEGIN %s>\n", archName);
                                             fprintf(hf, "// DRUID_FLAGS 0x%02X\n", (unsigned int)genFlags);
                                             if (archIsBuffered) fprintf(hf, "// isBuffered\n");
                                             if (archIsSingle) fprintf(hf, "// isSingle\n");
                                             if (archIsPhysicsBody) fprintf(hf, "// isPhysicsBody\n");
-                                            if (archIsBuffered && archBufferSize > 0) fprintf(hf, "#define POOL_CAPACITY %u\n", (u32)archBufferSize);
+                                            // Same capacity/flags lines generateArchetypeFiles writes (ecssystem.c buildGenBlock)
+                                            fprintf(hf, "#define %s_CAPACITY %u\n", upperName,
+                                                    (archIsBuffered && archBufferSize > 0) ? (u32)archBufferSize : (u32)ARCHETYPE_DEFAULT_CAPACITY);
+                                            fprintf(hf, "#define %s_FLAGS 0x%02X\n", upperName, (unsigned int)genFlags);
                                             fprintf(hf, "\n#define %s_FIELDS(FIELD) \\\n", upperName);
                                             
-                                            // Add Alive field if buffered, then user fields, then physics fields
+                                            // Placeholder block for the generator to replace: Alive if buffered, then user fields
                                             if (archIsBuffered)
                                                 fprintf(hf, "    FIELD(%s_ALIVE, \"Alive\", b8, COLD) \\\n", upperName);
                                             
@@ -3872,42 +3398,11 @@ static void drawArchetypesWindow()
                                                 }
                                                 snake[si] = '\0';
                                                 snprintf(enumName, sizeof(enumName), "%s_%s", upperName, snake);
-                                                b8 isLast = (i == fieldCount - 1) && !archIsPhysicsBody;
+                                                b8 isLast = (i == fieldCount - 1);
                                                 fprintf(hf, "    FIELD(%s, \"%s\", %s, %s)%s\n",
                                                     enumName, fieldNames[i], typeNames[fieldTypeIndex[i]],
                                                     (typeSizes[fieldTypeIndex[i]] == sizeof(f32) || typeSizes[fieldTypeIndex[i]] == sizeof(Vec3) || typeSizes[fieldTypeIndex[i]] == sizeof(Vec4)) ? "HOT" : "COLD",
                                                     isLast ? "" : " \\");
-                                            }
-
-                                            // Physics fields (if physics body)
-                                            if (archIsPhysicsBody)
-                                            {
-                                                static const c8 *physNames[] = {
-                                                    "LinearVelocityX", "LinearVelocityY", "LinearVelocityZ",
-                                                    "ForceX", "ForceY", "ForceZ", "PhysicsBodyType",
-                                                    "Mass", "InvMass", "Restitution", "LinearDamping",
-                                                    "SphereRadius",
-                                                    "ColliderHalfX", "ColliderHalfY", "ColliderHalfZ",
-                                                    "ColliderOffsetX", "ColliderOffsetY", "ColliderOffsetZ"
-                                                };
-                                                u32 physCount = sizeof(physNames) / sizeof(physNames[0]);
-                                                for (u32 p = 0; p < physCount; p++)
-                                                {
-                                                    c8 snake[256], enumName[256];
-                                                    const c8 *pname = physNames[p];
-                                                    u32 si = 0;
-                                                    for (u32 j = 0; pname[j] != '\0' && si + 1 < sizeof(snake); j++)
-                                                    {
-                                                        if (j > 0 && (unsigned char)pname[j] >= 'A' && (unsigned char)pname[j] <= 'Z')
-                                                            snake[si++] = '_';
-                                                        snake[si++] = (c8)toupper((unsigned char)pname[j]);
-                                                    }
-                                                    snake[si] = '\0';
-                                                    snprintf(enumName, sizeof(enumName), "%s_%s", upperName, snake);
-                                                    b8 isLast = (p == physCount - 1);
-                                                    fprintf(hf, "    FIELD(%s, \"%s\", f32, HOT)%s\n",
-                                                        enumName, physNames[p], isLast ? "" : " \\");
-                                                }
                                             }
 
                                             fprintf(hf, "\nDECLARE_ARCHETYPE(%s, %s_FIELDS)\n", archName, upperName);
@@ -3928,7 +3423,7 @@ static void drawArchetypesWindow()
                         else
                             fclose(hf);
                     }
-                    if (generateArchetypeFiles(hubProjectDir, archName, rFields, rTypes, rgTotal, archIsSingle, archIsBuffered, (u32)archBufferSize, archIsPhysicsBody, archIsPersistent, archUniformScale, false))
+                    if (generateArchetypeFiles(hubProjectDir, archName, rFields, rTypes, rgTotal, archIsSingle, archIsBuffered, (u32)archBufferSize, archIsPersistent, false))
                     {
                         // Update registry fields to match regenerated set (cap at 32 for UI)
                         u32 nextIdx = 0;
@@ -3937,47 +3432,14 @@ static void drawArchetypesWindow()
                             strncpy(g_scannedFieldNames[a][i], rFields[i].name, EDITOR_FIELD_NAME_MAX - 1);
                             g_scannedFields[a][i].name = g_scannedFieldNames[a][i];
                             g_scannedFields[a][i].size = rFields[i].size;
+                            g_scannedFields[a][i].temperature = rFields[i].temperature;
                             nextIdx++;
-                        }
-                        if (archIsPhysicsBody && nextIdx < PREFAB_UI_MAX_FIELDS)
-                        {
-                            static const c8 *physNames[] = {
-                                "LinearVelocityX", "LinearVelocityY", "LinearVelocityZ",
-                                "ForceX", "ForceY", "ForceZ",
-                                "PhysicsBodyType",
-                                "Mass", "InvMass", "Restitution", "LinearDamping",
-                                "SphereRadius",
-                                "ColliderHalfX", "ColliderHalfY", "ColliderHalfZ",
-                                "ColliderOffsetX", "ColliderOffsetY", "ColliderOffsetZ"
-                            };
-                            static const u32 physSizes[] = {
-                                sizeof(f32), sizeof(f32), sizeof(f32),
-                                sizeof(f32), sizeof(f32), sizeof(f32),
-                                sizeof(u32),
-                                sizeof(f32), sizeof(f32), sizeof(f32), sizeof(f32),
-                                sizeof(f32),
-                                sizeof(f32), sizeof(f32), sizeof(f32),
-                                sizeof(f32), sizeof(f32), sizeof(f32)
-                            };
-                            const u32 physCount = sizeof(physNames) / sizeof(physNames[0]);
-                            for (u32 p = 0; p < physCount && nextIdx < PREFAB_UI_MAX_FIELDS; p++)
-                            {
-                                b8 dup = false;
-                                for (u32 u = 0; u < rgTotal; u++)
-                                    if (strcmp(rFields[u].name, physNames[p]) == 0) { dup = true; break; }
-                                if (dup) continue;
-                                strncpy(g_scannedFieldNames[a][nextIdx], physNames[p], EDITOR_FIELD_NAME_MAX - 1);
-                                g_scannedFields[a][nextIdx].name = g_scannedFieldNames[a][nextIdx];
-                                g_scannedFields[a][nextIdx].size = physSizes[p];
-                                nextIdx++;
-                            }
                         }
                         entry->layout.fields = g_scannedFields[a];
                         entry->layout.count  = nextIdx;
                         entry->flags = 0;
                         if (archIsSingle && !archIsBuffered) FLAG_SET(entry->flags, ARCH_SINGLE);
                         if (archIsPersistent)  FLAG_SET(entry->flags, ARCH_PERSISTENT);
-                        if (archUniformScale)  FLAG_SET(entry->flags, ARCH_FILE_UNIFORM_SCALE);
                         if (archIsBuffered)    FLAG_SET(entry->flags, ARCH_BUFFERED);
                         if (archIsPhysicsBody) FLAG_SET(entry->flags, ARCH_PHYSICS_BODY);
                         entry->poolCapacity  = (u32)archBufferSize;
@@ -3998,12 +3460,326 @@ static void drawArchetypesWindow()
     }
     else
     {
-        ImGui::TextDisabled("No archetypes registered yet.");
+        ImGui::TextDisabled("None yet. Fill in the form below and press Generate.");
     }
 
-    // ---- Hot / Cold Field Separation ----
+
+    // ---- New / edit form ----
+    ImGui::Spacing();
+    ImGui::SeparatorText("New archetype");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputTextWithHint("##archName", "Name, for example Enemy", archName, sizeof(archName));
+
+    // isBuffered locks out isSingle (buffered pools are always multi-entity)
+    const bool singleLockedByBuffered = archIsBuffered;
+    if (singleLockedByBuffered && archIsSingle)
+        archIsSingle = false;
+
+    static bool archUseCpp = false;
+    const f32 secondColumnX = ImGui::GetContentRegionAvail().x * 0.5f;
+
+    if (singleLockedByBuffered)
+        ImGui::BeginDisabled();
+    ImGui::Checkbox("Only one exists", &archIsSingle);
+    if (singleLockedByBuffered)
+        ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("isSingle. For things like the player.\nNot allowed together with Pooled.");
+
+    ImGui::SameLine(secondColumnX);
+    ImGui::Checkbox("Has physics", &archIsPhysicsBody);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("isPhysicsBody. Adds a Body field, so each entity gets a rigid body.");
+
+    ImGui::Checkbox("Keep between scenes", &archIsPersistent);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("isPersistent. Entities survive a scene switch.");
+
+    ImGui::SameLine(secondColumnX);
+    if (ImGui::Checkbox("Pooled", &archIsBuffered) && archIsBuffered)
+        archIsSingle = false;
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("isBuffered. A fixed pool you spawn from at run time (bullets, enemies).\nAdds an Alive field.");
+
+    ImGui::Checkbox("Write C++ (.cpp) instead of C", &archUseCpp);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Only matters the first time. An existing source file keeps its language.");
+
+    if (archIsBuffered)
+    {
+        ImGui::SetNextItemWidth(160);
+        ImGui::SliderInt("Pool size", &archBufferSize, 10, 1000);
+    }
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Fields");
+    // The store ids are added for you (buildAutoFields).
+    if (archIsPhysicsBody)
+        ImGui::TextDisabled("Added for you: Transform, Render, Body");
+    else
+        ImGui::TextDisabled("Added for you: Transform, Render");
+    ImGui::Text("Your fields (%u / %u)", fieldCount, (u32)ARCH_MAX_FIELDS);
+
+    // field table
+    if (ImGui::BeginTable("##fields", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg))
+    {
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 120.0f);
+        ImGui::TableSetupColumn("##del", ImGuiTableColumnFlags_WidthFixed, 24.0f);
+        ImGui::TableHeadersRow();
+
+        u32 removeIdx = (u32)-1;
+        for (u32 i = 0; i < fieldCount; i++)
+        {
+            ImGui::TableNextRow();
+            ImGui::PushID((int)i);
+
+            ImGui::TableSetColumnIndex(0);
+            ImGui::SetNextItemWidth(-1);
+            ImGui::InputText("##fn", fieldNames[i], sizeof(fieldNames[i]));
+
+            ImGui::TableSetColumnIndex(1);
+            ImGui::SetNextItemWidth(-1);
+            ImGui::Combo("##ft", &fieldTypeIndex[i], typeNames, (int)typeCount);
+
+            ImGui::TableSetColumnIndex(2);
+            if (ImGui::SmallButton("X"))
+                removeIdx = i;
+
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+
+        // deferred remove to avoid iterator invalidation
+        if (removeIdx != (u32)-1 && removeIdx < fieldCount)
+        {
+            for (u32 j = removeIdx; j < fieldCount - 1; j++)
+            {
+                memcpy(fieldNames[j], fieldNames[j + 1], sizeof(fieldNames[j]));
+                fieldTypeIndex[j] = fieldTypeIndex[j + 1];
+            }
+            fieldCount--;
+        }
+    }
+
+    if (fieldCount < ARCH_MAX_FIELDS)
+    {
+        if (ImGui::Button("+ Add Field"))
+        {
+            memset(fieldNames[fieldCount], 0, sizeof(fieldNames[fieldCount]));
+            fieldTypeIndex[fieldCount] = 0;
+            fieldCount++;
+        }
+    }
+
     ImGui::Separator();
-    if (ImGui::CollapsingHeader("Hot / Cold Field Separation"))
+
+    // Generate button — transform-only archetypes are valid (fieldCount may be 0)
+    bool canGenerate = (archName[0] != '\0' && hubProjectDir[0] != '\0');
+    if (!canGenerate) ImGui::BeginDisabled();
+
+    if (ImGui::Button("Generate files"))
+    {
+        // Auto fields first, then the user's fields.
+        FieldInfo allFields[ARCH_MAX_FIELDS + ARCH_AUTO_FIELD_MAX];
+        const c8 *allTypes[ARCH_MAX_FIELDS + ARCH_AUTO_FIELD_MAX];
+        const u32 tfCount = buildAutoFields(archIsPhysicsBody, allFields, allTypes);
+        const u32 totalFields = tfCount + fieldCount;
+
+        for (u32 i = 0; i < fieldCount; i++)
+        {
+            allFields[tfCount + i].name = fieldNames[i];
+            allFields[tfCount + i].size = typeSizes[fieldTypeIndex[i]];
+            allFields[tfCount + i].temperature = FIELD_TEMP_COLD;
+            allTypes[tfCount + i]       = typeNames[fieldTypeIndex[i]];
+        }
+
+        // Ensure header has a DRUID_GEN sentinel with complete block so the generator can update it.
+        {
+            c8 hPath[MAX_PATH_LENGTH];
+            snprintf(hPath, sizeof(hPath), "%s/src/%s.h", hubProjectDir, archName);
+            FILE *hf = fopen(hPath, "r");
+            if (hf)
+            {
+                fseek(hf, 0, SEEK_END);
+                long hsz = ftell(hf);
+                fseek(hf, 0, SEEK_SET);
+                if (hsz > 0 && hsz <= 65536)
+                {
+                    c8 *hbuf = (c8 *)malloc((u32)hsz + 1);
+                    if (hbuf)
+                    {
+                        fread(hbuf, 1, (u32)hsz, hf);
+                        hbuf[hsz] = '\0';
+                        c8 beginTag[256];
+                        snprintf(beginTag, sizeof(beginTag), "// <DRUID_GEN_BEGIN %s>", archName);
+                        if (!strstr(hbuf, beginTag))
+                        {
+                            fclose(hf);
+                            hf = fopen(hPath, "a");
+                            if (hf)
+                            {
+                                c8 upperName[256];
+                                for (u32 i = 0; archName[i] != '\0' && i + 1 < sizeof(upperName); i++)
+                                    upperName[i] = (c8)toupper((unsigned char)archName[i]);
+                                upperName[strlen(archName)] = '\0';
+
+                                u8 genFlags = 0;
+                                if (archIsSingle) FLAG_SET(genFlags, ARCH_SINGLE);
+                                if (archIsBuffered) FLAG_SET(genFlags, ARCH_BUFFERED);
+                                if (archIsPhysicsBody) FLAG_SET(genFlags, ARCH_PHYSICS_BODY);
+
+                                fprintf(hf, "\n// <DRUID_GEN_BEGIN %s>\n", archName);
+                                fprintf(hf, "// DRUID_FLAGS 0x%02X\n", (unsigned int)genFlags);
+                                if (archIsBuffered) fprintf(hf, "// isBuffered\n");
+                                if (archIsSingle) fprintf(hf, "// isSingle\n");
+                                if (archIsPhysicsBody) fprintf(hf, "// isPhysicsBody\n");
+                                // Same capacity/flags lines generateArchetypeFiles writes (ecssystem.c buildGenBlock)
+                                fprintf(hf, "#define %s_CAPACITY %u\n", upperName,
+                                        (archIsBuffered && archBufferSize > 0) ? (u32)archBufferSize : (u32)ARCHETYPE_DEFAULT_CAPACITY);
+                                fprintf(hf, "#define %s_FLAGS 0x%02X\n", upperName, (unsigned int)genFlags);
+                                fprintf(hf, "\n#define %s_FIELDS(FIELD) \\\n", upperName);
+                                
+                                // Placeholder block for the generator to replace: Alive if buffered, then user fields
+                                if (archIsBuffered)
+                                    fprintf(hf, "    FIELD(%s_ALIVE, \"Alive\", b8, COLD) \\\n", upperName);
+                                
+                                // User fields (from the designer)
+                                for (u32 i = 0; i < fieldCount; i++)
+                                {
+                                    c8 snake[256], enumName[256];
+                                    const c8 *fname = fieldNames[i];
+                                    u32 si = 0;
+                                    for (u32 j = 0; fname[j] != '\0' && si + 1 < sizeof(snake); j++)
+                                    {
+                                        if (j > 0 && (unsigned char)fname[j] >= 'A' && (unsigned char)fname[j] <= 'Z')
+                                            snake[si++] = '_';
+                                        snake[si++] = (c8)toupper((unsigned char)fname[j]);
+                                    }
+                                    snake[si] = '\0';
+                                    snprintf(enumName, sizeof(enumName), "%s_%s", upperName, snake);
+                                    b8 isLast = (i == fieldCount - 1);
+                                    fprintf(hf, "    FIELD(%s, \"%s\", %s, %s)%s\n",
+                                        enumName, fieldNames[i], typeNames[fieldTypeIndex[i]],
+                                        (typeSizes[fieldTypeIndex[i]] == sizeof(f32) || typeSizes[fieldTypeIndex[i]] == sizeof(Vec3) || typeSizes[fieldTypeIndex[i]] == sizeof(Vec4)) ? "HOT" : "COLD",
+                                        isLast ? "" : " \\");
+                                }
+
+                                fprintf(hf, "\nDECLARE_ARCHETYPE(%s, %s_FIELDS)\n", archName, upperName);
+                                fprintf(hf, "// <DRUID_GEN_END %s>\n", archName);
+                                fclose(hf);
+                            }
+                        }
+                        else
+                            fclose(hf);
+                        free(hbuf);
+                    }
+                    else
+                        fclose(hf);
+                }
+                else
+                    fclose(hf);
+            }
+            else
+            {
+                // Header doesn't exist; generator will create it.
+            }
+        }
+        if (generateArchetypeFiles(hubProjectDir, archName, allFields, allTypes, totalFields, archIsSingle, archIsBuffered, (u32)archBufferSize, archIsPersistent, archUseCpp))
+        {
+            snprintf(resultMsg, sizeof(resultMsg), "Generated %s archetype files.", archName);
+
+            // Register in the editor-side archetype registry
+            if (g_archRegistry.count < MAX_ARCHETYPE_SYSTEMS)
+            {
+                u32 regIdx = g_archRegistry.count;
+                for (u32 r = 0; r < g_archRegistry.count; r++)
+                {
+                    if (strcmp(g_archRegistry.entries[r].name, archName) == 0)
+                    { regIdx = r; break; }
+                }
+                ArchetypeFileEntry *entry = &g_archRegistry.entries[regIdx];
+                strncpy(entry->name, archName, MAX_SCENE_NAME - 1);
+                snprintf(entry->headerPath, MAX_PATH_LENGTH, "src/%s.h", archName);
+                snprintf(entry->sourcePath, MAX_PATH_LENGTH, "src/%s.%s", archName, archUseCpp ? "cpp" : "c");
+                entry->flags = 0;
+                if (archIsSingle && !archIsBuffered) FLAG_SET(entry->flags, ARCH_SINGLE);
+                if (archIsPersistent)  FLAG_SET(entry->flags, ARCH_PERSISTENT);
+                if (archIsBuffered)    FLAG_SET(entry->flags, ARCH_BUFFERED);
+                if (archIsPhysicsBody) FLAG_SET(entry->flags, ARCH_PHYSICS_BODY);
+                entry->poolCapacity  = (u32)archBufferSize;
+                entry->layout.name  = entry->name;
+                entry->layout.count = totalFields;
+                // Copy user/prototype fields into the registry slot
+                u32 nextIdx = 0;
+                for (u32 i = 0; i < totalFields && i < PREFAB_UI_MAX_FIELDS; i++)
+                {
+                    strncpy(g_scannedFieldNames[regIdx][i], allFields[i].name, EDITOR_FIELD_NAME_MAX - 1);
+                    g_scannedFields[regIdx][i].name = g_scannedFieldNames[regIdx][i];
+                    g_scannedFields[regIdx][i].size = allFields[i].size;
+                    g_scannedFields[regIdx][i].temperature = allFields[i].temperature;
+                    nextIdx++;
+                }
+
+                entry->layout.fields = g_scannedFields[regIdx];
+                entry->layout.count = nextIdx;
+                if (regIdx == g_archRegistry.count)
+                    g_archRegistry.count++;
+            }
+        }
+        else
+            snprintf(resultMsg, sizeof(resultMsg), "Failed to generate archetype files!");
+    }
+
+    if (!canGenerate) ImGui::EndDisabled();
+
+    if (resultMsg[0] != '\0')
+    {
+        ImGui::TextWrapped("%s", resultMsg);
+    }
+
+    // ---- Quick-create templates ----
+    ImGui::Spacing();
+    ImGui::SeparatorText("Ready-made");
+    if (ImGui::Button("Create StaticObject") && hubProjectDir[0] != '\0')
+    {
+        // Check if StaticObject already has files. The scanner also registers a built-in
+        // StaticObject with no files (headerPath ""), which must not block this button.
+        b8 exists = false;
+        for (u32 a = 0; a < g_archRegistry.count; a++)
+            if (strcmp(g_archRegistry.entries[a].name, "StaticObject") == 0
+                && g_archRegistry.entries[a].headerPath[0] != '\0')
+            { exists = true; break; }
+
+        if (exists)
+        {
+            snprintf(resultMsg, sizeof(resultMsg), "StaticObject archetype already exists.");
+        }
+        else
+        {
+            // Transform, Render, Body: drawn and given a body from the scene entity's
+            // physics fields (static unless the entity says otherwise).
+            FieldInfo soFields[ARCH_AUTO_FIELD_MAX];
+            const c8 *soTypes[ARCH_AUTO_FIELD_MAX];
+            u32 soCount = buildAutoFields(true, soFields, soTypes);
+
+            if (generateArchetypeFiles(hubProjectDir, "StaticObject",
+                    soFields, soTypes, soCount,
+                    false, false, 0, false, false))
+            {
+                snprintf(resultMsg, sizeof(resultMsg), "Generated StaticObject archetype.");
+                scanProjectArchetypes(hubProjectDir);
+            }
+            else
+                snprintf(resultMsg, sizeof(resultMsg), "Failed to generate StaticObject archetype.");
+        }
+    }
+    ImGui::TextWrapped("A solid object with no code: Transform, Render and Body. "
+                       "Its collider comes from the scene entity.");
+
+    // ---- Hot / Cold Field Separation ----
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("Advanced: hot / cold field split"))
     {
         // State persists across frames
         static i32  hcSelectedArch = -1;  // index into g_archRegistry
@@ -4027,11 +3803,11 @@ static void drawArchetypesWindow()
                 if (ImGui::Selectable(g_archRegistry.entries[a].name, sel))
                 {
                     hcSelectedArch = (i32)a;
-                    // Default: first 3 fields (Pos X/Y/Z) are hot, rest cold
+                    // Default: first 3 fields (the store ids) are hot, rest cold
                     if (!hcInitDone[a] && g_archRegistry.entries[a].layout.count > 0)
                     {
                         for (u32 f = 0; f < g_archRegistry.entries[a].layout.count && f < PREFAB_UI_MAX_FIELDS; f++)
-                            hcIsHot[a][f] = (f < 3); // PositionX/Y/Z hot by default
+                            hcIsHot[a][f] = (f < 3); // store ids hot by default
                         hcInitDone[a] = true;
                     }
                 }
@@ -4594,6 +4370,11 @@ static void drawPrefabsWindow()
                    strcmp(n,"ForceX")==0 || strcmp(n,"ForceY")==0 || strcmp(n,"ForceZ")==0;
         };
         auto isRender = [](const c8 *n) { return strcmp(n,"ModelID")==0; };
+        // Store ids (Transform / Render / Body) are handed out at spawn and mean nothing
+        // in a prefab file: never shown, edited or saved. Store-based prefabs are slice 3.
+        auto isStoreId = [](const c8 *n) {
+            return strcmp(n,"Transform")==0 || strcmp(n,"Render")==0 || strcmp(n,"Body")==0;
+        };
 
         // ---- Transform section ----
         if (ImGui::CollapsingHeader("Transform", ImGuiTreeNodeFlags_DefaultOpen))
@@ -4746,7 +4527,7 @@ static void drawPrefabsWindow()
         for (u32 f = 0; f < nf && !hasOther; f++)
         {
             const c8 *fn = ae->layout.fields ? ae->layout.fields[f].name : nullptr;
-            if (fn && !isTransform(fn) && !isPhysics(fn) && !isRender(fn)) hasOther = true;
+            if (fn && !isTransform(fn) && !isPhysics(fn) && !isRender(fn) && !isStoreId(fn)) hasOther = true;
         }
         if (hasOther && ImGui::CollapsingHeader("ECS Data", ImGuiTreeNodeFlags_DefaultOpen))
         {
@@ -4761,7 +4542,7 @@ static void drawPrefabsWindow()
                 {
                     const FieldInfo *fi = ae->layout.fields ? &ae->layout.fields[f] : nullptr;
                     if (!fi || !fi->name || fi->size == 0) continue;
-                    if (isTransform(fi->name) || isPhysics(fi->name) || isRender(fi->name)) continue;
+                    if (isTransform(fi->name) || isPhysics(fi->name) || isRender(fi->name) || isStoreId(fi->name)) continue;
 
                     ImGui::TableNextRow();
                     ImGui::PushID((int)f + 13000);
@@ -4795,6 +4576,7 @@ static void drawPrefabsWindow()
             {
                 const FieldInfo *fi = ae->layout.fields ? &ae->layout.fields[f] : nullptr;
                 if (!fi || !fi->name || fi->size == 0) continue;
+                if (isStoreId(fi->name)) continue;
                 strncpy(fnames[fcount], fi->name, PREFAB_FIELD_NAME_MAX - 1);
                 fnames[fcount][PREFAB_FIELD_NAME_MAX - 1] = '\0';
                 fvals[fcount]  = s_fieldData[f];
@@ -5243,8 +5025,7 @@ static void createBlankScene(u32 capacity)
     rebindArchetypeFields();
 
     // Reset camera to default position
-    sceneCam.pos         = {0.0f, 0.0f, 5.0f};
-    sceneCam.orientation = quatIdentity();
+    resetEditorCamera();
 
     // Clear the current scene file path
     scenePathBuffer[0] = '\0';
@@ -5299,6 +5080,7 @@ static void editorLoadSceneFile(const c8 *filePath)
                    sizeof(Material) * count);
             resources->materialUsed = count;
             dfree(sd.materials, sizeof(Material) * sd.materialCount, MEM_TAG_SCENE);
+            editorAdoptSceneTexRefs(&sd);
         }
         if (sd.modelRefs)
             dfree(sd.modelRefs, sizeof(c8[MAX_NAME_SIZE]) * sd.modelRefCount, MEM_TAG_SCENE);
@@ -5325,7 +5107,7 @@ static void drawScenesPanel()
 {
     if (!showScenesPanel) return;
 
-    ImGui::Begin("Scenes", &showScenesPanel);
+    ImGui::Begin("Scene Files", &showScenesPanel);
 
     // Rescan when the panel first opens or when user requests
     static c8 **sceneFiles = nullptr;
@@ -5460,113 +5242,554 @@ static void drawScenesPanel()
     ImGui::End();
 }
 
-static void drawSceneListWindow()
+// Scene collider shape values, as the Inspector's "Shape" combo stores them.
+#define SCENE_COLLIDER_NONE   0u
+#define SCENE_COLLIDER_SPHERE 1u
+#define SCENE_COLLIDER_BOX    2u
+
+#define NO_ENTITY ((u32)-1)
+
+// Adds one entity to the scene and selects it in the Inspector.
+// modelName is a resource model name ("Box", "Plane", "Sphere") or NULL for none.
+// Returns the new entity's index, or NO_ENTITY if the scene is full.
+// Every per-entity field is written here, because the slot may hold stale data
+// from a scene that was loaded before.
+static u32 addSceneEntity(const c8 *baseName, const c8 *modelName, u32 colliderShape)
 {
-    ImGui::Begin("Scene List");
-    ImGui::InputInt("Max Entity Size", &entitySize);
-
-    if (ImGui::Button("Add Entity"))
+    if (entityCount >= entitySizeCache)
     {
-        // Add bounds checking for entity creation
-        if (entityCount >= entitySizeCache)
-        {
-            WARN("Cannot add entity: reached maximum entity count (%u)", entitySizeCache);
-        }
-        else
-        {
-            isActive[entityCount] = true;
-            scales[entityCount] = {1, 1, 1};
-            positions[entityCount] = {0, 0, 0};
-            rotations[entityCount] = quatIdentity();
-            modelIDs[entityCount] = (u32)-1;
-            entityMaterialIDs[entityCount] = (u32)-1;
-            shaderHandles[entityCount] = 0;
-            archetypeIDs[entityCount] = (u32)-1;
-            if (archetypeHashes) archetypeHashes[entityCount] = 0ull;
-            if (ecsSlotIDs)       ecsSlotIDs[entityCount]       = (u32)-1;
-            if (sceneCameraFlags) sceneCameraFlags[entityCount]  = false;
-            if (entityTags)       entityTags[entityCount * 32]   = '\0';
-            if (isLight)          isLight[entityCount]           = false;
-
-            sprintf(&names[entityCount * MAX_NAME_SIZE], "Entity %d", entityCount);
-
-            entityCount++;
-            sceneArchetype.arena[0].count = entityCount;
-            if (sceneArchetype.activeChunkCount == 0)
-                sceneArchetype.activeChunkCount = 1;
-            DEBUG("Added Entity %d\n", entityCount);
-        }
+        WARN("Cannot add entity: reached maximum entity count (%u)", entitySizeCache);
+        return NO_ENTITY;
     }
 
-    // Tag filter
-    static c8 tagFilter[32] = "";
-    if (entityTags)
+    u32 id = entityCount;
+
+    u32 modelID = (u32)-1;
+    if (modelName && resources && !findInMap(&resources->modelIDs, modelName, &modelID))
     {
-        ImGui::SetNextItemWidth(-1);
-        ImGui::InputTextWithHint("##TagFilter", "Filter by tag...", tagFilter, sizeof(tagFilter));
+        modelID = (u32)-1;
+        WARN("addSceneEntity: no model named '%s', entity has no model", modelName);
     }
+
+    isActive[id]          = true;
+    positions[id]         = {0, 0, 0};
+    rotations[id]         = quatIdentity();
+    scales[id]            = {1, 1, 1};
+    modelIDs[id]          = modelID;
+    entityMaterialIDs[id] = (u32)-1;
+    shaderHandles[id]     = 0;
+    archetypeIDs[id]      = (u32)-1;
+    if (archetypeHashes)  archetypeHashes[id]  = 0ull;
+    if (ecsSlotIDs)       ecsSlotIDs[id]       = (u32)-1;
+    if (sceneCameraFlags) sceneCameraFlags[id] = false;
+    if (entityTags)       entityTags[id * 32]  = '\0';
+    if (isLight)          isLight[id]          = false;
+
+    // Physics: a static body. Collider size 0 means "use the entity's scale".
+    if (physicsBodyTypes) physicsBodyTypes[id] = PHYS_BODY_STATIC;
+    if (masses)           masses[id]           = 0.0f;
+    if (colliderShapes)   colliderShapes[id]   = colliderShape;
+    if (sphereRadii)      sphereRadii[id]      = 0.0f;
+    if (colliderHalfXs)   colliderHalfXs[id]   = 0.0f;
+    if (colliderHalfYs)   colliderHalfYs[id]   = 0.0f;
+    if (colliderHalfZs)   colliderHalfZs[id]   = 0.0f;
+    if (colliderOffsetXs) colliderOffsetXs[id] = 0.0f;
+    if (colliderOffsetYs) colliderOffsetYs[id] = 0.0f;
+    if (colliderOffsetZs) colliderOffsetZs[id] = 0.0f;
+
+    snprintf(&names[id * MAX_NAME_SIZE], MAX_NAME_SIZE, "%s %u", baseName, id);
+
+    entityCount++;
+    sceneArchetype.arena[0].count = entityCount;
+    if (sceneArchetype.activeChunkCount == 0)
+        sceneArchetype.activeChunkCount = 1;
+
+    // Select it, so the Inspector shows the new entity straight away.
+    currentInspectorState = ENTITY_VIEW;
+    inspectorEntityID     = id;
+    EulerAnglesDegrees    = {0, 0, 0};
+    return id;
+}
+
+// Makes an entity a white point light. Used by the Create menu and the Inspector's Add menu.
+static void setLightDefaults(u32 id)
+{
+    if (!isLight) return;
+    isLight[id] = true;
+    if (lightTypes)       lightTypes[id]       = LIGHT_TYPE_POINT;
+    if (lightColorRs)     lightColorRs[id]     = 1.0f;
+    if (lightColorGs)     lightColorGs[id]     = 1.0f;
+    if (lightColorBs)     lightColorBs[id]     = 1.0f;
+    if (lightIntensities) lightIntensities[id] = 1.0f;
+    if (lightRanges)      lightRanges[id]      = 10.0f;
+    if (lightDirXs)       lightDirXs[id]       = 0.0f;
+    if (lightDirYs)       lightDirYs[id]       = -1.0f;
+    if (lightDirZs)       lightDirZs[id]       = 0.0f;
+    if (lightInnerCones)  lightInnerCones[id]  = 0.9063f;
+    if (lightOuterCones)  lightOuterCones[id]  = 0.8192f;
+}
+
+// A point light, hanging above the origin.
+static void addSceneLight(void)
+{
+    u32 id = addSceneEntity("Light", NULL, SCENE_COLLIDER_NONE);
+    if (id == NO_ENTITY || !isLight) return;
+
+    setLightDefaults(id);
+    positions[id] = {0, 3, 0};
+}
+
+// A floor you can stand things on: a flat box whose top face is at y = 0,
+// with a static box collider the same size.
+static void addSceneFloor(void)
+{
+    const f32 FLOOR_WIDTH     = 20.0f;
+    const f32 FLOOR_THICKNESS = 1.0f;
+
+    u32 id = addSceneEntity("Floor", "Box", SCENE_COLLIDER_BOX);
+    if (id == NO_ENTITY) return;
+
+    // The Box mesh spans -1..1, so a scale of 1 is 2 units wide: scale = half the size.
+    scales[id]    = {FLOOR_WIDTH * 0.5f, FLOOR_THICKNESS * 0.5f, FLOOR_WIDTH * 0.5f};
+    positions[id] = {0, -FLOOR_THICKNESS * 0.5f, 0};
+}
+
+// The game camera, placed where the editor camera is looking from right now.
+static void addSceneCamera(void)
+{
+    u32 id = addSceneEntity("Camera", NULL, SCENE_COLLIDER_NONE);
+    if (id == NO_ENTITY || !sceneCameraFlags) return;
+
+    positions[id] = sceneCam.pos;
+    rotations[id] = sceneCam.orientation;
+    setSceneCameraEntity(id);
+}
+
+// Removes one entity. The last entity is moved into its slot, so indices stay
+// packed: after this call the entity that was last has index `id`.
+static void deleteSceneEntity(u32 id)
+{
+    if (id >= entityCount) return;
+
+    u32 last = entityCount - 1;
+    if (id != last)
+    {
+        void **fields = getArchetypeFields(&sceneArchetype, 0);
+        u32 fieldTotal = sceneArchetype.layout->count;
+        for (u32 f = 0; f < fieldTotal; f++)
+        {
+            u32 size = sceneArchetype.layout->fields[f].size;
+            u8 *base = (u8 *)fields[f];
+            memcpy(base + id * size, base + last * size, size);
+        }
+    }
+    entityCount--;
+    sceneArchetype.arena[0].count = entityCount;
+
+    if (entityCount == 0)
+        currentInspectorState = EMPTY_VIEW;
+    else if (inspectorEntityID >= entityCount)
+        inspectorEntityID = entityCount - 1;
+
+    // The selected index can now hold a different entity (the one moved into
+    // the freed slot). The Inspector only refreshes its rotation boxes when the
+    // index changes, so refresh them here or they keep the deleted entity's angles.
+    if (entityCount > 0)
+    {
+        Vec3 eulerRadians = eulerFromQuat(rotations[inspectorEntityID]);
+        EulerAnglesDegrees.x = degrees(eulerRadians.x);
+        EulerAnglesDegrees.y = degrees(eulerRadians.y);
+        EulerAnglesDegrees.z = degrees(eulerRadians.z);
+    }
+}
+
+// Copies every field of one entity into a new entity and selects the copy.
+static void duplicateSceneEntity(u32 id)
+{
+    if (id >= entityCount) return;
+    if (entityCount >= entitySizeCache)
+    {
+        WARN("Cannot duplicate entity: reached maximum entity count (%u)", entitySizeCache);
+        return;
+    }
+
+    u32 copy = entityCount;
+    void **fields = getArchetypeFields(&sceneArchetype, 0);
+    u32 fieldTotal = sceneArchetype.layout->count;
+    for (u32 f = 0; f < fieldTotal; f++)
+    {
+        u32 size = sceneArchetype.layout->fields[f].size;
+        u8 *base = (u8 *)fields[f];
+        memcpy(base + copy * size, base + id * size, size);
+    }
+
+    // These two belong to one entity only, so the copy must not keep them.
+    if (ecsSlotIDs)       ecsSlotIDs[copy]       = (u32)-1;
+    if (sceneCameraFlags) sceneCameraFlags[copy] = false;
+
+    // Nudge it sideways so the copy is not hidden inside the original.
+    positions[copy].x += 1.0f;
+
+    entityCount++;
+    sceneArchetype.arena[0].count = entityCount;
+
+    currentInspectorState = ENTITY_VIEW;
+    inspectorEntityID     = copy;
+}
+
+// True if `needle` appears anywhere in `text`, ignoring upper/lower case.
+// An empty needle matches everything.
+static b8 containsNoCase(const c8 *text, const c8 *needle)
+{
+    if (needle[0] == '\0') return true;
+    for (u32 start = 0; text[start] != '\0'; start++)
+    {
+        u32 k = 0;
+        while (needle[k] != '\0' && text[start + k] != '\0'
+               && tolower((unsigned char)text[start + k]) == tolower((unsigned char)needle[k]))
+            k++;
+        if (needle[k] == '\0') return true;
+    }
+    return false;
+}
+
+// The one list of things you can add to a scene. Shown in the top "Create"
+// menu and behind the "+ Add" button in the Entities panel.
+static void drawCreateEntityItems(void)
+{
+    if (ImGui::MenuItem("Empty Entity"))  addSceneEntity("Entity", NULL, SCENE_COLLIDER_NONE);
+    ImGui::Separator();
+    if (ImGui::MenuItem("Floor"))         addSceneFloor();
+    if (ImGui::MenuItem("Box"))           addSceneEntity("Box", "Box", SCENE_COLLIDER_BOX);
+    if (ImGui::MenuItem("Sphere"))        addSceneEntity("Sphere", "Sphere", SCENE_COLLIDER_SPHERE);
+    if (ImGui::MenuItem("Plane"))         addSceneEntity("Plane", "Plane", SCENE_COLLIDER_NONE);
+    ImGui::Separator();
+    if (ImGui::MenuItem("Point Light"))   addSceneLight();
+    if (ImGui::MenuItem("Camera"))        addSceneCamera();
+}
+
+// The "Scene" tab of the Entities panel: the entities saved in the scene.
+static void drawSceneEntitiesTab(void)
+{
+    if (ImGui::Button("+ Add"))
+        ImGui::OpenPopup("##AddEntityPopup");
+    if (ImGui::BeginPopup("##AddEntityPopup"))
+    {
+        drawCreateEntityItems();
+        ImGui::EndPopup();
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("%u / %u entities", entityCount, entitySizeCache);
+
+    // Rarely changed, so it is folded away instead of sitting above the list.
+    if (ImGui::TreeNode("Scene size"))
+    {
+        ImGui::InputInt("Max Entity Size", &entitySize);
+        ImGui::TreePop();
+    }
+
+    // One search box: matches the entity's name or its tag.
+    static c8 searchText[64] = "";
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputTextWithHint("##EntitySearch", "Search name or tag...", searchText, sizeof(searchText));
 
     ImGui::Separator();
 
-    c8 *entityName;
+    // Delete and duplicate change the list, so they run after the loop.
+    u32 deleteID    = NO_ENTITY;
+    u32 duplicateID = NO_ENTITY;
+
     for (u32 i = 0; i < entityCount; i++)
     {
-        // Filter by tag if a filter is active
-        if (entityTags && tagFilter[0] != '\0')
+        const c8 *entityName = &names[i * MAX_NAME_SIZE];
+        const c8 *entityTag  = entityTags ? &entityTags[i * 32] : "";
+        if (!containsNoCase(entityName, searchText) && !containsNoCase(entityTag, searchText))
+            continue;
+
+        // What kind of thing it is, shown before the name.
+        const c8 *kind = "";
+        if (sceneCameraFlags && sceneCameraFlags[i]) kind = "[Camera] ";
+        else if (isLight && isLight[i])              kind = "[Light] ";
+
+        c8 label[320];
+        snprintf(label, sizeof(label), "%s%s", kind,
+                 (entityName[0] == '\0') ? "(no name)" : entityName);
+
+        ImGui::PushID((int)i);
+
+        b8 selected = (currentInspectorState == ENTITY_VIEW && inspectorEntityID == i);
+        b8 clicked = ImGui::Selectable(label, selected, ImGuiSelectableFlags_AllowOverlap);
+        if (clicked)
         {
-            c8 *tag = &entityTags[i * 32];
-            if (tag[0] == '\0') continue; // skip untagged entities when filtering
-            // case-insensitive substring match
-            b8 match = false;
-            for (u32 t = 0; tag[t] && !match; t++)
-            {
-                b8 sub = true;
-                for (u32 f = 0; tagFilter[f] && sub; f++)
-                {
-                    c8 a = tag[t + f]; c8 b = tagFilter[f];
-                    if (a >= 'A' && a <= 'Z') a += 32;
-                    if (b >= 'A' && b <= 'Z') b += 32;
-                    if (a != b) sub = false;
-                }
-                if (sub) match = true;
-            }
-            if (!match) continue;
-        }
-
-        entityName = &names[i * MAX_NAME_SIZE];
-
-        ImGui::PushID(i);
-        static c8 buttonLabel[320];
-        const c8 *baseLabel = (entityName[0] == '\0') ? "[Unnamed Entity]" : entityName;
-
-        // Build label with tag prefix
-        c8 tagPrefix[40] = "";
-        if (entityTags && entityTags[i * 32] != '\0')
-            snprintf(tagPrefix, sizeof(tagPrefix), "[%s] ", &entityTags[i * 32]);
-
-        if (sceneCameraFlags && sceneCameraFlags[i])
-            snprintf(buttonLabel, sizeof(buttonLabel), "%s[Camera] %s", tagPrefix, baseLabel);
-        else if (isLight && isLight[i])
-            snprintf(buttonLabel, sizeof(buttonLabel), "%s[Light] %s", tagPrefix, baseLabel);
-        else
-            snprintf(buttonLabel, sizeof(buttonLabel), "%s%s", tagPrefix, baseLabel);
-
-        // draw list of entities
-        if (ImGui::Button(buttonLabel))
-        {
-            // tell the inspector what to read
+            // The Inspector notices the new id and refreshes its rotation fields.
             currentInspectorState = ENTITY_VIEW;
             inspectorEntityID = i;
-
-            Vec3 eulerRadians = eulerFromQuat(rotations[inspectorEntityID]);
-            EulerAnglesDegrees.x = degrees(eulerRadians.x);
-            EulerAnglesDegrees.y = degrees(eulerRadians.y);
-            EulerAnglesDegrees.z = degrees(eulerRadians.z);
         }
+
+        if (ImGui::BeginPopupContextItem("##EntityMenu"))
+        {
+            if (ImGui::MenuItem("Duplicate")) duplicateID = i;
+            if (ImGui::MenuItem("Delete"))    deleteID = i;
+            ImGui::EndPopup();
+        }
+
+        // Archetype, tag and "off" marker, dimmed, on the same row.
+        if (archetypeIDs && archetypeIDs[i] < g_archRegistry.count)
+        {
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", g_archRegistry.entries[archetypeIDs[i]].name);
+        }
+        if (entityTag[0] != '\0')
+        {
+            ImGui::SameLine();
+            ImGui::TextDisabled("#%s", entityTag);
+        }
+        if (isActive && !isActive[i])
+        {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(off)");
+        }
+
         ImGui::PopID();
     }
+
+    // Delete key removes the selected entity while this panel has focus.
+    if (ImGui::IsWindowFocused() && !ImGui::IsAnyItemActive()
+        && ImGui::IsKeyPressed(ImGuiKey_Delete)
+        && currentInspectorState == ENTITY_VIEW)
+        deleteID = inspectorEntityID;
+
+    if (duplicateID != NO_ENTITY) duplicateSceneEntity(duplicateID);
+    if (deleteID != NO_ENTITY)    deleteSceneEntity(deleteID);
+
+    if (entityCount == 0)
+        ImGui::TextDisabled("The scene is empty. Press + Add.");
+}
+
+// One panel for both lists: "Scene" is what the scene file holds, "Runtime" is
+// what exists while the game runs.
+static void drawSceneListWindow()
+{
+    ImGui::Begin("Entities");
+
+    if (ImGui::BeginTabBar("##EntitiesTabs", ImGuiTabBarFlags_DrawSelectedOverline))
+    {
+        // A request selects a tab for one frame; after that the user's choice stands.
+        ImGuiTabItemFlags sceneFlags   = ImGuiTabItemFlags_None;
+        ImGuiTabItemFlags runtimeFlags = ImGuiTabItemFlags_None;
+        if (g_entitiesTabRequest == ENTITIES_TAB_SCENE)   sceneFlags   = ImGuiTabItemFlags_SetSelected;
+        if (g_entitiesTabRequest == ENTITIES_TAB_RUNTIME) runtimeFlags = ImGuiTabItemFlags_SetSelected;
+        g_entitiesTabRequest = ENTITIES_TAB_NONE;
+
+        if (ImGui::BeginTabItem("Scene", NULL, sceneFlags))
+        {
+            drawSceneEntitiesTab();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Runtime", NULL, runtimeFlags))
+        {
+            drawRuntimeEntitiesTab();
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+
     ImGui::End();
 }
+
+//=====================================================================================================================
+// Inspector layout helpers
+//
+// Every row is "label on the left in a fixed-width column, the widget fills the
+// rest". In a very narrow panel the label moves above its widget instead, so
+// nothing is squeezed or cut off.
+
+static const f32 INSPECTOR_LABEL_CHARS   = 11.0f;   // width of the label column, in characters of the font
+static const f32 INSPECTOR_STACK_BELOW   = 310.0f;  // content narrower than this: label above the widget (X Y Z fields would get too small)
+static const f32 INSPECTOR_MARKER_WIDTH  = 14.0f;   // the coloured X / Y / Z box before a field
+static const f32 INSPECTOR_FIELD_PAD_X   = 4.0f;    // tighter frame padding, so numbers fit in narrow fields
+
+static const f32 RESET_TO_ZERO[3] = {0.0f, 0.0f, 0.0f};
+static const f32 RESET_TO_ONE[3]  = {1.0f, 1.0f, 1.0f};
+static const f32 RESET_TO_DOWN[3] = {0.0f, -1.0f, 0.0f};
+
+static f32 inspectorLabelColumnWidth(void)
+{
+    return ImGui::CalcTextSize("0").x * INSPECTOR_LABEL_CHARS;
+}
+
+// Copies `label` into `out`, cut short with ".." if it is wider than maxWidth.
+// Returns true when it had to be cut.
+static b8 fitLabelToWidth(const c8 *label, f32 maxWidth, c8 *out, u32 outSize)
+{
+    snprintf(out, outSize, "%s", label);
+    if (ImGui::CalcTextSize(out).x <= maxWidth) return false;
+
+    u32 length = (u32)strlen(out);
+    while (length > 1)
+    {
+        length--;
+        snprintf(out, outSize, "%.*s..", (int)length, label);
+        if (ImGui::CalcTextSize(out).x <= maxWidth) break;
+    }
+    return true;
+}
+
+// Draws a row's label and leaves the cursor where the widget goes, with the next
+// widget set to fill the rest of the row. An empty label gives an empty column
+// (for a second line of widgets under the first). Returns true if the label
+// text was clicked.
+static b8 inspectorLabel(const c8 *label)
+{
+    b8 stacked = ImGui::GetContentRegionAvail().x < INSPECTOR_STACK_BELOW;
+    b8 clicked = false;
+
+    if (stacked)
+    {
+        if (label[0] != '\0')
+        {
+            ImGui::TextUnformatted(label);
+            clicked = ImGui::IsItemClicked();
+        }
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        return clicked;
+    }
+
+    f32 rowStartX   = ImGui::GetCursorPosX();
+    f32 columnWidth = inspectorLabelColumnWidth();
+    if (label[0] == '\0')
+    {
+        // Empty column: stay on this new line and start the widget in the second
+        // column. (SameLine here would pull it up onto the previous row.)
+        ImGui::SetCursorPosX(rowStartX + columnWidth);
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        return false;
+    }
+
+    ImGui::AlignTextToFramePadding();
+    c8 shown[64];
+    b8 cut = fitLabelToWidth(label, columnWidth - ImGui::GetStyle().ItemSpacing.x, shown, sizeof(shown));
+    ImGui::TextUnformatted(shown);
+    clicked = ImGui::IsItemClicked();
+    if (cut && ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", label);
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(rowStartX + columnWidth);
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    return clicked;
+}
+
+// Short grey help text under a row, wrapped to the panel width.
+static void inspectorHelp(const c8 *text)
+{
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", text);
+    ImGui::PopStyleColor();
+}
+
+// Three drag fields in one row, each behind a coloured X, Y or Z box.
+// Clicking a box puts that one value back to its reset value; clicking the label
+// resets all three. Edits the three floats in place. Returns true if any changed.
+// minValue = maxValue = 0 means no limit.
+static b8 inspectorVec3Row(const c8 *label, f32 *values, f32 dragSpeed, f32 minValue, f32 maxValue,
+                           const f32 *resetTo, const c8 *format)
+{
+    static const c8 *AXIS_NAMES[3] = {"X", "Y", "Z"};
+    static const ImVec4 AXIS_COLOURS[3] = {
+        ImVec4(0.62f, 0.27f, 0.27f, 1.0f),
+        ImVec4(0.30f, 0.55f, 0.32f, 1.0f),
+        ImVec4(0.27f, 0.42f, 0.68f, 1.0f),
+    };
+    static const ImVec4 AXIS_COLOURS_HOVER[3] = {
+        ImVec4(0.78f, 0.34f, 0.34f, 1.0f),
+        ImVec4(0.38f, 0.70f, 0.40f, 1.0f),
+        ImVec4(0.34f, 0.54f, 0.85f, 1.0f),
+    };
+
+    b8 changed = false;
+    ImGui::PushID(label);
+
+    if (inspectorLabel(label))
+    {
+        for (u32 i = 0; i < 3; i++) values[i] = resetTo[i];
+        changed = true;
+    }
+    if (ImGui::IsItemHovered())
+    {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ImGui::SetTooltip("Click to reset %s", label);
+    }
+
+    f32 spacing  = ImGui::GetStyle().ItemInnerSpacing.x;
+    f32 fieldWidth = (ImGui::GetContentRegionAvail().x - spacing * 2.0f) / 3.0f - INSPECTOR_MARKER_WIDTH;
+    if (fieldWidth < 1.0f) fieldWidth = 1.0f;
+
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(INSPECTOR_FIELD_PAD_X, ImGui::GetStyle().FramePadding.y));
+    for (u32 i = 0; i < 3; i++)
+    {
+        if (i > 0) ImGui::SameLine(0.0f, spacing);
+        ImGui::PushID((int)i);
+
+        ImGui::PushStyleColor(ImGuiCol_Button,        AXIS_COLOURS[i]);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, AXIS_COLOURS_HOVER[i]);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive,  AXIS_COLOURS_HOVER[i]);
+        if (ImGui::Button(AXIS_NAMES[i], ImVec2(INSPECTOR_MARKER_WIDTH, 0.0f)))
+        {
+            values[i] = resetTo[i];
+            changed = true;
+        }
+        ImGui::PopStyleColor(3);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Reset %s to %g", AXIS_NAMES[i], resetTo[i]);
+
+        ImGui::SameLine(0.0f, 0.0f);
+        ImGui::SetNextItemWidth(fieldWidth);
+        if (ImGui::DragFloat("##v", &values[i], dragSpeed, minValue, maxValue, format))
+            changed = true;
+
+        ImGui::PopID();
+    }
+    ImGui::PopStyleVar();
+
+    ImGui::PopID();
+    return changed;
+}
+
+// A collapsible section header. If removeClicked is not NULL, a small "Remove"
+// button sits at the right end of the header and sets *removeClicked when pressed.
+// Returns true when the section is open.
+static b8 inspectorSection(const c8 *title, b8 *removeClicked)
+{
+    ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_DefaultOpen;
+    if (removeClicked) flags |= ImGuiTreeNodeFlags_AllowOverlap;
+
+    ImVec2 headerPos  = ImGui::GetCursorScreenPos();
+    f32    rightEdge  = headerPos.x + ImGui::GetContentRegionAvail().x;
+    b8     open       = ImGui::CollapsingHeader(title, flags);
+    f32    headerHigh = ImGui::GetItemRectSize().y;
+
+    if (!removeClicked) return open;
+
+    const c8 *buttonText = "Remove";
+    const f32 BUTTON_PAD_Y = 2.0f;
+    f32 buttonWidth  = ImGui::CalcTextSize(buttonText).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+    f32 buttonHeight = ImGui::GetFontSize() + BUTTON_PAD_Y * 2.0f;
+
+    ImGui::PushID(title);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, BUTTON_PAD_Y));
+    ImGui::SetCursorScreenPos(ImVec2(rightEdge - buttonWidth - 4.0f, headerPos.y + (headerHigh - buttonHeight) * 0.5f));
+    if (ImGui::Button(buttonText))
+        *removeClicked = true;
+    ImGui::PopStyleVar();
+    ImGui::PopID();
+
+    // The button is shorter than the header, so put the cursor back below the header.
+    ImGui::SetCursorScreenPos(ImVec2(headerPos.x, headerPos.y + headerHigh + ImGui::GetStyle().ItemSpacing.y));
+    return open;
+}
+
+//=====================================================================================================================
+// Raw SoA fields
 
 // Render an editable widget for a single SoA field of the selected entity.
 // Uses field size + name heuristics to pick the right ImGui widget.
@@ -5574,33 +5797,41 @@ static void drawSoAField(const c8 *fieldName, u32 fieldSize, void *ptr)
 {
     if (fieldSize == sizeof(b8))
     {
+        inspectorLabel(fieldName);
         bool v = *(b8 *)ptr;
-        if (ImGui::Checkbox(fieldName, &v))
+        if (ImGui::Checkbox("##v", &v))
             *(b8 *)ptr = (b8)v;
         return;
     }
 
     if (fieldSize >= 64)  // c8[] string buffer
     {
-        ImGui::InputText(fieldName, (c8 *)ptr, (size_t)fieldSize);
+        inspectorLabel(fieldName);
+        ImGui::InputText("##v", (c8 *)ptr, (size_t)fieldSize);
         return;
     }
 
     if (fieldSize == sizeof(Vec4))
     {
-        ImGui::DragFloat4(fieldName, (f32 *)ptr, 0.001f);
+        inspectorLabel(fieldName);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(INSPECTOR_FIELD_PAD_X, ImGui::GetStyle().FramePadding.y));
+        ImGui::DragFloat4("##v", (f32 *)ptr, 0.001f, 0.0f, 0.0f, "%.2f");
+        ImGui::PopStyleVar();
         return;
     }
 
     if (fieldSize == sizeof(Vec3))
     {
-        ImGui::DragFloat3(fieldName, (f32 *)ptr, 0.01f);
+        inspectorVec3Row(fieldName, (f32 *)ptr, 0.01f, 0.0f, 0.0f, RESET_TO_ZERO, "%.2f");
         return;
     }
 
     if (fieldSize == sizeof(Vec2))
     {
-        ImGui::DragFloat2(fieldName, (f32 *)ptr, 0.01f);
+        inspectorLabel(fieldName);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(INSPECTOR_FIELD_PAD_X, ImGui::GetStyle().FramePadding.y));
+        ImGui::DragFloat2("##v", (f32 *)ptr, 0.01f, 0.0f, 0.0f, "%.2f");
+        ImGui::PopStyleVar();
         return;
     }
 
@@ -5614,15 +5845,16 @@ static void drawSoAField(const c8 *fieldName, u32 fieldSize, void *ptr)
                    || (nameLen >= 5 && strcmp(fieldName + nameLen - 5, "Count") == 0)
                    || (nameLen >= 6 && strcmp(fieldName + nameLen - 6, "Handle") == 0)
                    || strstr(fieldName, "Shader") != nullptr;
+        inspectorLabel(fieldName);
         if (isUint)
         {
             i32 v = (i32)*(u32 *)ptr;
-            if (ImGui::InputInt(fieldName, &v))
+            if (ImGui::InputInt("##v", &v))
                 *(u32 *)ptr = (u32)(v < 0 ? 0 : v);
         }
         else
         {
-            ImGui::DragFloat(fieldName, (f32 *)ptr, 0.01f);
+            ImGui::DragFloat("##v", (f32 *)ptr, 0.01f);
         }
         return;
     }
@@ -5631,15 +5863,13 @@ static void drawSoAField(const c8 *fieldName, u32 fieldSize, void *ptr)
     ImGui::TextDisabled("%s  (%u bytes)", fieldName, fieldSize);
 }
 
-// Collapsible section showing all SoA fields of the sceneArchetype for one entity.
-static void drawSoAEditorSection(u32 entityID)
+// Every SoA field of the sceneArchetype for one entity. Debug view: it is the
+// same data as the controls above, in raw form.
+static void drawSoARawFields(u32 entityID)
 {
     void **fields = getArchetypeFields(&sceneArchetype, 0);
     StructLayout *layout = sceneArchetype.layout;
     if (!fields || !layout || entityID >= sceneArchetype.arena[0].count)
-        return;
-
-    if (!ImGui::CollapsingHeader("SoA Raw Fields"))
         return;
 
     ImGui::PushID((int)entityID + 10000);
@@ -5658,6 +5888,719 @@ static void drawSoAEditorSection(u32 entityID)
     ImGui::PopID();
 }
 
+//=====================================================================================================================
+// Inspector sections, in the order they are shown
+
+// Name, active tick, tag, and the Goto and Delete buttons.
+// Returns true if the entity was deleted (the caller must stop drawing it).
+static b8 drawInspectorHeader(u32 eid)
+{
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    ImGui::InputTextWithHint("##Name", "Name", &names[eid * MAX_NAME_SIZE], MAX_NAME_SIZE);
+
+    inspectorLabel("Active");
+    bool active = (bool)isActive[eid];
+    if (ImGui::Checkbox("##Active", &active))
+        isActive[eid] = (b8)active;
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("An inactive entity is not drawn and has no physics.");
+
+    if (entityTags)
+    {
+        inspectorLabel("Tag");
+        ImGui::InputTextWithHint("##Tag", "none", &entityTags[eid * 32], 32);
+    }
+
+    // Two buttons share the row, half each.
+    f32 halfWidth = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+    if (ImGui::Button("Goto", ImVec2(halfWidth, 0.0f)))
+    {
+        Vec3 entityPos = positions[eid];
+        Vec3 camPos    = { entityPos.x, entityPos.y + 2.0f, entityPos.z + 5.0f };
+        Vec3 dir       = v3Norm(v3Sub(entityPos, camPos));
+        yaw            = atan2f(dir.x, -dir.z);
+        currentPitch   = asinf(dir.y);
+        Vec4 yawQ      = quatFromAxisAngle(v3Up, yaw);
+        Vec4 pitchQ    = quatFromAxisAngle(v3Right, currentPitch);
+        sceneCam.pos         = camPos;
+        sceneCam.orientation = quatNormalize(quatMul(yawQ, pitchQ));
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Move the editor camera to this entity");
+    ImGui::SameLine();
+    b8 deleted = false;
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.6f, 0.15f, 0.15f, 1.0f));
+    if (ImGui::Button("Delete", ImVec2(halfWidth, 0.0f)))
+    {
+        deleteSceneEntity(eid);
+        deleted = true;
+    }
+    ImGui::PopStyleColor();
+    return deleted;
+}
+
+static void drawInspectorTransform(u32 eid)
+{
+    if (!inspectorSection("Transform", NULL)) return;
+
+    inspectorVec3Row("Position", (f32 *)&positions[eid], 0.01f, 0.0f, 0.0f, RESET_TO_ZERO, "%.2f");
+    if (inspectorVec3Row("Rotation", (f32 *)&EulerAnglesDegrees, 0.5f, 0.0f, 0.0f, RESET_TO_ZERO, "%.1f"))
+    {
+        Vec3 eulerRadians = { radians(EulerAnglesDegrees.x),
+                              radians(EulerAnglesDegrees.y),
+                              radians(EulerAnglesDegrees.z) };
+        rotations[eid] = quatFromEuler(eulerRadians);
+    }
+    inspectorVec3Row("Scale", (f32 *)&scales[eid], 0.01f, 0.0f, 0.0f, RESET_TO_ONE, "%.2f");
+}
+
+// The shader combo row. The shader is stored as a GL handle, so the name is found by search.
+static void drawInspectorShaderRow(u32 eid)
+{
+    if (!shaderHandles) return;
+
+    const c8 *currentShaderName = "None";
+    for (u32 si = 0; si < resources->shaderIDs.capacity; si++)
+    {
+        if (!resources->shaderIDs.pairs[si].occupied) continue;
+        u32 idx = *(u32 *)resources->shaderIDs.pairs[si].value;
+        if (resources->shaderHandles[idx] == shaderHandles[eid])
+        { currentShaderName = (const c8 *)resources->shaderIDs.pairs[si].key; break; }
+    }
+
+    inspectorLabel("Shader");
+    if (!ImGui::BeginCombo("##shader", currentShaderName)) return;
+
+    for (u32 si = 0; si < resources->shaderIDs.capacity; si++)
+    {
+        if (!resources->shaderIDs.pairs[si].occupied) continue;
+        const c8 *sname  = (const c8 *)resources->shaderIDs.pairs[si].key;
+        u32 idx          = *(u32 *)resources->shaderIDs.pairs[si].value;
+        u32 shandle      = resources->shaderHandles[idx];
+        bool isSel       = (shaderHandles[eid] == shandle);
+        if (ImGui::Selectable(sname, isSel))
+            shaderHandles[eid] = shandle;
+        if (isSel) ImGui::SetItemDefaultFocus();
+    }
+    ImGui::EndCombo();
+}
+
+// Model stats, collapsed by default: useful but not primary.
+static void drawInspectorModelInfo(u32 eid)
+{
+    u32 currentModelID = modelIDs[eid];
+    if (currentModelID >= resources->modelUsed || !ImGui::TreeNode("Model Info")) return;
+
+    Model *infoModel = &resources->modelBuffer[currentModelID];
+    ImGui::Text("ID %u  |  Meshes %u  |  Materials %u",
+                currentModelID, infoModel->meshCount, infoModel->materialCount);
+    u32 totalTris = 0;
+    for (u32 i = 0; i < infoModel->meshCount; i++)
+    {
+        u32 mi = infoModel->meshIndices[i];
+        if (mi < resources->meshUsed) totalTris += resources->meshBuffer[mi].drawCount / 3;
+    }
+    ImGui::Text("Triangles: %u", totalTris);
+    if (ImGui::TreeNode("Mesh Breakdown"))
+    {
+        for (u32 i = 0; i < infoModel->meshCount; i++)
+        {
+            u32 mi  = infoModel->meshIndices[i];
+            u32 mat = (i < infoModel->materialCount) ? infoModel->materialIndices[i] : (u32)-1;
+            if (mi >= resources->meshUsed) { ImGui::TextDisabled("Mesh %u: invalid", i); continue; }
+            u32 tris = resources->meshBuffer[mi].drawCount / 3;
+            if (mat == (u32)-1) ImGui::Text("Mesh %u: %u tris, no mat", i, tris);
+            else                ImGui::Text("Mesh %u: %u tris, mat %u", i, tris, mat);
+        }
+        ImGui::TreePop();
+    }
+    ImGui::TreePop();
+}
+
+// The material combo, an Edit button, and a read-only summary of the material in use.
+static void drawInspectorMaterial(u32 eid)
+{
+    u32 modelID = modelIDs[eid];
+    u32 defaultMaterialIndex = (u32)-1;
+    if (modelID < resources->modelUsed)
+    {
+        Model *model = &resources->modelBuffer[modelID];
+        if (model->meshCount > 0)
+            defaultMaterialIndex = model->materialIndices[0];
+    }
+
+    // Current effective material
+    u32 assignedID = entityMaterialIDs ? entityMaterialIDs[eid] : (u32)-1;
+    u32 effectiveIdx = (assignedID != (u32)-1) ? assignedID : defaultMaterialIndex;
+
+    // Find current material name for the combo preview
+    const c8 *comboPreview = "(none)";
+    if (effectiveIdx == defaultMaterialIndex && assignedID == (u32)-1)
+        comboPreview = "Default";
+    if (effectiveIdx < resources->materialUsed)
+    {
+        for (u32 i = 0; i < resources->materialIDs.capacity; i++)
+        {
+            if (!resources->materialIDs.pairs[i].occupied) continue;
+            if (*(u32 *)resources->materialIDs.pairs[i].value == effectiveIdx)
+            { comboPreview = (const c8 *)resources->materialIDs.pairs[i].key; break; }
+        }
+    }
+
+    // Material assignment dropdown. The Edit button sits under it, so a long
+    // material name gets the whole row.
+    inspectorLabel("Material");
+    if (ImGui::BeginCombo("##matAssign", comboPreview))
+    {
+        // Default option (use model's own material)
+        bool defSel = (assignedID == (u32)-1);
+        if (ImGui::Selectable("Default (model)", defSel))
+        {
+            if (entityMaterialIDs) entityMaterialIDs[eid] = (u32)-1;
+        }
+        if (defSel) ImGui::SetItemDefaultFocus();
+        ImGui::Separator();
+        // All named materials from registry
+        for (u32 i = 0; i < resources->materialIDs.capacity; i++)
+        {
+            if (!resources->materialIDs.pairs[i].occupied) continue;
+            u32 idx = *(u32 *)resources->materialIDs.pairs[i].value;
+            if (idx >= resources->materialUsed) continue;
+            const c8 *mname = (const c8 *)resources->materialIDs.pairs[i].key;
+            bool sel = (assignedID == idx);
+            ImGui::PushID((int)idx);
+            if (ImGui::Selectable(mname, sel))
+            {
+                if (entityMaterialIDs) entityMaterialIDs[eid] = idx;
+            }
+            if (sel) ImGui::SetItemDefaultFocus();
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", comboPreview);   // the full name, in case the row cut it short
+
+    inspectorLabel("");
+    if (ImGui::Button("Edit material##matEdit") && effectiveIdx < resources->materialUsed)
+    {
+        g_selectedMaterialIdx = (i32)effectiveIdx;
+        showResourceManager   = true;
+        g_resourceManagerTab  = 3;
+    }
+
+    // Read-only summary of the active material
+    if (effectiveIdx >= resources->materialUsed) return;
+
+    Material *mat = &resources->materialBuffer[effectiveIdx];
+    ImGui::BeginDisabled(true);
+    f32 col[3] = { mat->colour.x, mat->colour.y, mat->colour.z };
+    inspectorLabel("Colour");     ImGui::ColorEdit3("##matColour", col);
+    inspectorLabel("Metallic");   ImGui::SliderFloat("##matMetal",  &mat->metallic,     0.0f, 1.0f);
+    inspectorLabel("Roughness");  ImGui::SliderFloat("##matRough",  &mat->roughness,    0.0f, 1.0f);
+    inspectorLabel("Emissive");   ImGui::SliderFloat("##matEmit",   &mat->emissive,     0.0f, 10.0f);
+    inspectorLabel("Transp.");    ImGui::SliderFloat("##matTransp", &mat->transparency, 0.0f, 1.0f);
+    ImGui::EndDisabled();
+    inspectorHelp("Read only here. Press Edit to change textures and values.");
+}
+
+static void drawInspectorRendering(u32 eid)
+{
+    if (!inspectorSection("Rendering", NULL)) return;
+
+    // Model picker: one button that shows the current model and opens the picker.
+    u32 currentModelID = modelIDs[eid];
+    const c8 *modelName = "None";
+    if (currentModelID != (u32)-1)
+        modelName = (currentModelID < resources->modelUsed) ? resources->modelBuffer[currentModelID].name : "Invalid";
+    c8 buttonText[MAX_NAME_SIZE + 16];
+    snprintf(buttonText, sizeof(buttonText), "%s##MdlBtnInsp", modelName);
+
+    inspectorLabel("Model");
+    if (ImGui::Button(buttonText, ImVec2(-FLT_MIN, 0.0f)))
+        ImGui::OpenPopup("##MdlPickInsp");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s\nClick to pick another model.", modelName);
+    drawModelPickerPopup("##MdlPickInsp", &modelIDs[eid]);
+
+    drawInspectorShaderRow(eid);
+    drawInspectorModelInfo(eid);
+
+    ImGui::SeparatorText("Material");
+    drawInspectorMaterial(eid);
+}
+
+static void drawInspectorPhysics(u32 eid)
+{
+    // The scene entity's physics fields always feed the body: an unassigned
+    // entity with a collider becomes a static scene body, and an entity of an
+    // archetype with a Body field gets its body built from these same fields
+    // (sceneEntityBodyDesc). So this section is always shown.
+    if (!inspectorSection("Physics", NULL)) return;
+
+    static const c8 *bodyTypeNames[] = { "Static", "Dynamic", "Kinematic" };
+    if (physicsBodyTypes)
+    {
+        int bt = (int)physicsBodyTypes[eid];
+        if (bt < 0 || bt > 2) bt = 0;
+        inspectorLabel("Body Type");
+        if (ImGui::Combo("##bodyType", &bt, bodyTypeNames, 3))
+        {
+            physicsBodyTypes[eid] = (u32)bt;
+            // A dynamic body needs a mass to fall. Start it at 1 kg.
+            if (bt == PHYS_BODY_DYNAMIC && masses && masses[eid] <= 0.0f)
+                masses[eid] = 1.0f;
+        }
+        if (bt == 0)      inspectorHelp("Static: never moves. Not affected by forces or gravity.");
+        else if (bt == 1) inspectorHelp("Dynamic: simulated. Falls, gets pushed. Needs a mass above 0.");
+        else              inspectorHelp("Kinematic: moved by code. Pushes dynamic bodies, is not pushed.");
+    }
+
+    if (masses)
+    {
+        inspectorLabel("Mass");
+        ImGui::DragFloat("##mass", &masses[eid], 0.5f, 0.0f, 100000.0f, "%.1f kg");
+        if (masses[eid] < 0.0f) masses[eid] = 0.0f;
+        b8 isDynamic = physicsBodyTypes && physicsBodyTypes[eid] == PHYS_BODY_DYNAMIC;
+        if (masses[eid] == 0.0f && isDynamic)
+            inspectorHelp("A Dynamic body with mass 0 gets 1 kg when the game starts, and a warning is logged.");
+        else if (masses[eid] == 0.0f)
+            inspectorHelp("Mass only matters for Dynamic bodies.");
+    }
+
+    // In play mode the entity's archetype row may own a body; show it live.
+    if (!archetypeIDs) return;
+    u32 archID = archetypeIDs[eid];
+    u32 slot   = ecsSlotIDs ? ecsSlotIDs[eid] : (u32)-1;
+    BodyID body = BODY_INVALID;
+    if (archID < MAX_ARCHETYPE_SYSTEMS && g_ecsSystemLoaded[archID] && g_ecsArchetypes[archID].arena)
+    {
+        Archetype *physArch = &g_ecsArchetypes[archID];
+        if (physArch->bodyField >= 0 && slot < physArch->arena[0].count)
+            body = ((BodyID *)getArchetypeFields(physArch, 0)[physArch->bodyField])[slot];
+    }
+    if (bodyIsValid(body))
+    {
+        u32 b = bodyIndex(body);
+        ImGui::SeparatorText("Runtime");
+        inspectorLabel("Damping");
+        ImGui::DragFloat("##damping", &bodies->damping[b], 0.001f, 0.0f, 1.0f, "%.3f");
+        Vec3 v = bodies->velocity[b];
+        ImGui::Text("Velocity %.2f %.2f %.2f", v.x, v.y, v.z);
+        ImGui::TextDisabled("Speed    %.2f m/s", sqrtf(v3Dot(v, v)));
+        Vec3 f = bodies->force[b];
+        ImGui::Text("Force    %.2f %.2f %.2f", f.x, f.y, f.z);
+    }
+    else if (archID < g_archRegistry.count)
+    {
+        inspectorHelp("Velocity and damping show here in play mode, for an archetype with a Body field.");
+    }
+}
+
+// Which collider shape the entity has: 0 none, 1 sphere, 2 box. Same rule as the
+// engine (sceneEntityBodyDesc): an explicit shape wins, otherwise a size decides,
+// so scenes saved before the shape field existed still show their collider.
+static u32 entityColliderShape(u32 eid)
+{
+    if (!colliderShapes) return 0;
+    u32 shape = colliderShapes[eid];
+    if (shape == 1 || shape == 2) return shape;
+
+    b8 hasHalf = colliderHalfXs && colliderHalfYs && colliderHalfZs
+              && (colliderHalfXs[eid] > 0.0f || colliderHalfYs[eid] > 0.0f || colliderHalfZs[eid] > 0.0f);
+    if (hasHalf) return 2;
+    if (sphereRadii && sphereRadii[eid] > 0.0f) return 1;
+    return 0;
+}
+
+// Shown only when the entity has a collider. The Add menu creates one.
+static void drawInspectorCollider(u32 eid)
+{
+    b8 removeClicked = false;
+    b8 open = inspectorSection("Collider", &removeClicked);
+    if (removeClicked)
+    {
+        // Zero the sizes too, or the engine would infer a collider from them again.
+        colliderShapes[eid] = 0;
+        if (sphereRadii)    sphereRadii[eid]    = 0.0f;
+        if (colliderHalfXs) colliderHalfXs[eid] = 0.0f;
+        if (colliderHalfYs) colliderHalfYs[eid] = 0.0f;
+        if (colliderHalfZs) colliderHalfZs[eid] = 0.0f;
+        return;
+    }
+    if (!open) return;
+
+    // Which scene entities have "Match Transform" ticked. Per session, not saved.
+    static bool colliderMatchTransform[4096] = {false};
+    b8 canMatch = (eid < 4096);
+
+    int shape = (int)entityColliderShape(eid);     // 1 = sphere, 2 = box
+    static const c8 *shapeNames[] = { "Sphere", "Box" };
+    int shapeIndex = shape - 1;
+    inspectorLabel("Shape");
+    if (ImGui::Combo("##shape", &shapeIndex, shapeNames, 2))
+        colliderShapes[eid] = (u32)(shapeIndex + 1);
+    shape = (int)entityColliderShape(eid);
+
+    b8 matching = false;
+    if (canMatch)
+    {
+        inspectorLabel("Auto size");
+        ImGui::Checkbox("##matchTransform", &colliderMatchTransform[eid]);
+        matching = colliderMatchTransform[eid];
+    }
+
+    // Auto size copies the entity's scale into the collider every frame.
+    if (matching)
+    {
+        Vec3 s = scales[eid];
+        if (shape == 1 && sphereRadii)
+        {
+            f32 r = s.x; if (s.y > r) r = s.y; if (s.z > r) r = s.z;
+            sphereRadii[eid] = r;
+        }
+        else if (shape == 2 && colliderHalfXs && colliderHalfYs && colliderHalfZs)
+        { colliderHalfXs[eid] = s.x; colliderHalfYs[eid] = s.y; colliderHalfZs[eid] = s.z; }
+    }
+
+    if (matching) ImGui::BeginDisabled();
+    if (shape == 1 && sphereRadii)
+    {
+        inspectorLabel("Radius");
+        ImGui::DragFloat("##radius", &sphereRadii[eid], 0.05f, 0.0f, 500.0f, "%.2f m");
+        if (sphereRadii[eid] <= 0.0f && !matching)
+            inspectorHelp("Radius 0 means: use the entity's scale.");
+    }
+    else if (shape == 2 && colliderHalfXs && colliderHalfYs && colliderHalfZs)
+    {
+        f32 he[3] = { colliderHalfXs[eid], colliderHalfYs[eid], colliderHalfZs[eid] };
+        if (inspectorVec3Row("Half size", he, 0.05f, 0.0f, 500.0f, RESET_TO_ZERO, "%.2f"))
+        { colliderHalfXs[eid] = he[0]; colliderHalfYs[eid] = he[1]; colliderHalfZs[eid] = he[2]; }
+        b8 allZero = (he[0] <= 0.0f && he[1] <= 0.0f && he[2] <= 0.0f);
+        if (allZero && !matching)
+            inspectorHelp("Size 0 means: use the entity's scale.");
+        else
+            ImGui::TextDisabled("Full size %.2f x %.2f x %.2f", he[0] * 2.f, he[1] * 2.f, he[2] * 2.f);
+    }
+    if (matching) ImGui::EndDisabled();
+    if (matching) inspectorHelp("Auto size: the collider follows the entity's scale.");
+
+    // Offset moves the collider away from the entity's centre (both shapes).
+    if (colliderOffsetXs && colliderOffsetYs && colliderOffsetZs)
+    {
+        f32 off[3] = { colliderOffsetXs[eid], colliderOffsetYs[eid], colliderOffsetZs[eid] };
+        if (inspectorVec3Row("Offset", off, 0.01f, -100.0f, 100.0f, RESET_TO_ZERO, "%.2f"))
+        { colliderOffsetXs[eid] = off[0]; colliderOffsetYs[eid] = off[1]; colliderOffsetZs[eid] = off[2]; }
+    }
+}
+
+// Shown only when the entity is a light. The Add menu makes an entity one.
+static void drawInspectorLight(u32 eid)
+{
+    b8 removeClicked = false;
+    b8 open = inspectorSection("Light", &removeClicked);
+    if (removeClicked)
+    {
+        isLight[eid] = false;
+        return;
+    }
+    if (!open) return;
+
+    static const c8 *lightTypeNames[] = { "Point", "Directional", "Spot" };
+    if (lightTypes)
+    {
+        int lt = (int)lightTypes[eid];
+        if (lt < 0 || lt > 2) lt = 0;
+        inspectorLabel("Type");
+        if (ImGui::Combo("##lightType", &lt, lightTypeNames, 3))
+            lightTypes[eid] = (u32)lt;
+    }
+    if (lightColorRs && lightColorGs && lightColorBs)
+    {
+        f32 col[3] = { lightColorRs[eid], lightColorGs[eid], lightColorBs[eid] };
+        inspectorLabel("Colour");
+        if (ImGui::ColorEdit3("##lightColour", col))
+        { lightColorRs[eid] = col[0]; lightColorGs[eid] = col[1]; lightColorBs[eid] = col[2]; }
+    }
+    if (lightIntensities)
+    {
+        inspectorLabel("Intensity");
+        ImGui::DragFloat("##lightIntensity", &lightIntensities[eid], 0.05f, 0.0f, 100.0f, "%.2f");
+    }
+
+    u32 lt = lightTypes ? lightTypes[eid] : 0;
+    if (lt != LIGHT_TYPE_DIRECTIONAL && lightRanges)
+    {
+        inspectorLabel("Range");
+        ImGui::DragFloat("##lightRange", &lightRanges[eid], 0.1f, 0.1f, 1000.0f, "%.1f m");
+    }
+    if ((lt == LIGHT_TYPE_DIRECTIONAL || lt == LIGHT_TYPE_SPOT) && lightDirXs && lightDirYs && lightDirZs)
+    {
+        f32 dir[3] = { lightDirXs[eid], lightDirYs[eid], lightDirZs[eid] };
+        if (inspectorVec3Row("Direction", dir, 0.01f, -1.0f, 1.0f, RESET_TO_DOWN, "%.2f"))
+        { lightDirXs[eid] = dir[0]; lightDirYs[eid] = dir[1]; lightDirZs[eid] = dir[2]; }
+        inspectorHelp("The way the light points. It does not follow the entity's rotation.");
+    }
+    if (lt == LIGHT_TYPE_SPOT)
+    {
+        if (lightInnerCones)
+        {
+            inspectorLabel("Inner cone");
+            ImGui::DragFloat("##lightInner", &lightInnerCones[eid], 0.005f, 0.0f, 1.0f, "%.3f (cos)");
+        }
+        if (lightOuterCones)
+        {
+            inspectorLabel("Outer cone");
+            ImGui::DragFloat("##lightOuter", &lightOuterCones[eid], 0.005f, 0.0f, 1.0f, "%.3f (cos)");
+        }
+        inspectorHelp("Cone values are cosines of the angle: 1 is a thin beam, 0 is a wide one.");
+    }
+}
+
+// Shown only when this entity is the scene camera.
+static void drawInspectorSceneCamera(u32 eid)
+{
+    b8 removeClicked = false;
+    b8 open = inspectorSection("Scene Camera", &removeClicked);
+    if (removeClicked)
+    {
+        sceneCameraFlags[eid] = false;
+        return;
+    }
+    if (!open) return;
+
+    inspectorHelp("The game looks through this entity.");
+    if (ImGui::Button("Move View To Camera##sc", ImVec2(-FLT_MIN, 0.0f)))
+        applySceneCameraEntityToSceneCam();
+    if (ImGui::Button("Match Camera To View##sc", ImVec2(-FLT_MIN, 0.0f)))
+    { positions[eid] = sceneCam.pos; rotations[eid] = sceneCam.orientation; }
+}
+
+// One "+ Add" button for the things an entity can gain. Items already present are
+// left out; with nothing left to add the button is not shown.
+static void drawInspectorAddMenu(u32 eid)
+{
+    b8 canAddLight    = isLight && !isLight[eid];
+    b8 canAddCollider = colliderShapes && entityColliderShape(eid) == 0;
+    b8 canAddCamera   = sceneCameraFlags && !sceneCameraFlags[eid];
+    if (!canAddLight && !canAddCollider && !canAddCamera) return;
+
+    ImGui::Spacing();
+    if (ImGui::Button("+ Add", ImVec2(-FLT_MIN, 0.0f)))
+        ImGui::OpenPopup("##InspectorAdd");
+    if (!ImGui::BeginPopup("##InspectorAdd")) return;
+
+    if (canAddCollider && ImGui::MenuItem("Box Collider"))
+        colliderShapes[eid] = 2;
+    if (canAddCollider && ImGui::MenuItem("Sphere Collider"))
+        colliderShapes[eid] = 1;
+    if (canAddLight && ImGui::MenuItem("Light"))
+        setLightDefaults(eid);
+    if (canAddCamera && ImGui::MenuItem("Scene Camera"))
+    {
+        setSceneCameraEntity(eid);
+        applySceneCameraEntityToSceneCam();
+    }
+    ImGui::EndPopup();
+}
+
+// The prefab row of the Archetype section: pick a prefab of this archetype and
+// stamp its position, scale and model onto the entity.
+static void drawInspectorApplyPrefab(u32 eid, u32 currentArchID)
+{
+    if (currentArchID >= g_archRegistry.count || hubProjectDir[0] == '\0') return;
+
+    const c8 *archName = g_archRegistry.entries[currentArchID].name;
+
+    // Collect matching .prefab files for this archetype
+    static c8   s_applyPrefabFiles[32][MAX_PATH_LENGTH];
+    static c8   s_applyPrefabNames[32][MAX_SCENE_NAME];
+    static u32  s_applyPrefabCount = 0;
+    static u32  s_applyForArch     = (u32)-1;
+
+    if (s_applyForArch != currentArchID)
+    {
+        s_applyForArch     = currentArchID;
+        s_applyPrefabCount = 0;
+        c8 pfDir[MAX_PATH_LENGTH];
+        snprintf(pfDir, sizeof(pfDir), "%s/prefabs", hubProjectDir);
+        u32 fc = 0;
+        c8 **flist = listFilesInDirectory(pfDir, &fc);
+        if (flist)
+        {
+            for (u32 fi = 0; fi < fc && s_applyPrefabCount < 32; fi++)
+            {
+                u32 flen = (u32)strlen(flist[fi]);
+                if (flen > 7 && strcmp(flist[fi] + flen - 7, ".prefab") == 0)
+                {
+                    EditorPrefabData pd;
+                    if (loadPrefabForEditor(flist[fi], &pd) &&
+                        strcmp(pd.archName, archName) == 0)
+                    {
+                        strncpy(s_applyPrefabFiles[s_applyPrefabCount], flist[fi], MAX_PATH_LENGTH - 1);
+                        strncpy(s_applyPrefabNames[s_applyPrefabCount], pd.prefabName, MAX_SCENE_NAME - 1);
+                        s_applyPrefabCount++;
+                    }
+                }
+                free(flist[fi]);
+            }
+            free(flist);
+        }
+    }
+
+    if (s_applyPrefabCount == 0)
+    {
+        char help[256];
+        snprintf(help, sizeof(help), "No prefabs for '%s'. Make one in the Prefabs panel.", archName);
+        inspectorHelp(help);
+        return;
+    }
+
+    static int s_applySelIdx = -1;
+    const c8 *applyPreview = (s_applySelIdx >= 0 && (u32)s_applySelIdx < s_applyPrefabCount)
+                           ? s_applyPrefabNames[s_applySelIdx] : "(pick a prefab)";
+    inspectorLabel("Prefab");
+    if (ImGui::BeginCombo("##applyPrefab", applyPreview))
+    {
+        for (u32 pi = 0; pi < s_applyPrefabCount; pi++)
+        {
+            bool psel = (s_applySelIdx == (i32)pi);
+            if (ImGui::Selectable(s_applyPrefabNames[pi], psel))
+                s_applySelIdx = (i32)pi;
+            if (psel) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+
+    // Buttons on their own row, under the combo.
+    inspectorLabel("");
+    if (ImGui::Button("Apply") && s_applySelIdx >= 0)
+    {
+        EditorPrefabData pd;
+        if (loadPrefabForEditor(s_applyPrefabFiles[s_applySelIdx], &pd))
+        {
+            for (u32 p = 0; p < pd.fieldCount; p++)
+            {
+                if      (strcmp(pd.fieldNames[p], "PositionX") == 0 && pd.fieldSizes[p] == 4)
+                    positions[eid].x = *(f32*)pd.fieldData[p];
+                else if (strcmp(pd.fieldNames[p], "PositionY") == 0 && pd.fieldSizes[p] == 4)
+                    positions[eid].y = *(f32*)pd.fieldData[p];
+                else if (strcmp(pd.fieldNames[p], "PositionZ") == 0 && pd.fieldSizes[p] == 4)
+                    positions[eid].z = *(f32*)pd.fieldData[p];
+                else if (strcmp(pd.fieldNames[p], "Scale") == 0 && pd.fieldSizes[p] == 12)
+                    scales[eid] = *(Vec3*)pd.fieldData[p];
+                else if (strcmp(pd.fieldNames[p], "ModelID") == 0 && pd.fieldSizes[p] == 4)
+                    modelIDs[eid] = *(u32*)pd.fieldData[p];
+            }
+        }
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Stamp prefab data (position, scale, modelID) onto this entity.");
+    ImGui::SameLine();
+    if (ImGui::Button("Rescan##ap"))
+        s_applyForArch = (u32)-1; // force re-scan next frame
+}
+
+// The archetype's fields: live values while the game runs, a plain list otherwise.
+static void drawInspectorArchetypeFields(u32 eid, u32 currentArchID)
+{
+    if (currentArchID >= g_archRegistry.count) return;
+
+    ArchetypeFileEntry *archEntry = &g_archRegistry.entries[currentArchID];
+    if (g_gameRunning && g_ecsSystemLoaded[currentArchID]
+        && g_ecsArchEntityCount[currentArchID] > 0
+        && g_ecsArchetypes[currentArchID].arena)
+    {
+        u32 perSysIdx = (u32)-1;
+        for (u32 i = 0; i < g_ecsArchEntityCount[currentArchID]; i++)
+        {
+            if (g_ecsSceneMap[currentArchID][i] == eid)
+            { perSysIdx = i; break; }
+        }
+        if (perSysIdx == (u32)-1)
+        {
+            ImGui::TextDisabled("Entity not in this archetype's runtime set");
+            return;
+        }
+        void **fields = getArchetypeFields(&g_ecsArchetypes[currentArchID], 0);
+        StructLayout *layout = g_ecsArchetypes[currentArchID].layout;
+        if (!fields || !layout) return;
+
+        ImGui::SeparatorText("Fields (live)");
+        for (u32 f = 0; f < layout->count; f++)
+        {
+            u32 sz = layout->fields[f].size;
+            void *ptr = (u8 *)fields[f] + sz * perSysIdx;
+            ImGui::PushID((int)(5000 + f));
+            // Route through drawSoAField so u32, b8, string
+            // and vector fields all render with the right
+            // widget (size-only matching confuses u32/f32).
+            drawSoAField(layout->fields[f].name, sz, ptr);
+            ImGui::PopID();
+        }
+        return;
+    }
+
+    StructLayout *layout = &archEntry->layout;
+    if (!layout->fields)
+    {
+        ImGui::TextDisabled("%u fields (start play to inspect)", layout->count);
+        return;
+    }
+    ImGui::SeparatorText("Fields");
+    for (u32 f = 0; f < layout->count; f++)
+    {
+        u32 fsz = layout->fields[f].size;
+        if (fsz > 0) ImGui::TextDisabled("%s  (%u bytes)", layout->fields[f].name, fsz);
+        else         ImGui::TextDisabled("%s", layout->fields[f].name);
+    }
+}
+
+static void drawInspectorArchetype(u32 eid)
+{
+    if (!archetypeIDs) return;
+    if (!inspectorSection("Archetype", NULL)) return;
+
+    u32 currentArchID = archetypeIDs[eid];
+    const c8 *archPreview = (currentArchID < g_archRegistry.count)
+        ? g_archRegistry.entries[currentArchID].name : "None";
+
+    inspectorLabel("Archetype");
+    if (ImGui::BeginCombo("##archCombo", archPreview))
+    {
+        if (ImGui::Selectable("None", currentArchID == (u32)-1))
+        {
+            archetypeIDs[eid] = (u32)-1;
+            if (archetypeHashes) archetypeHashes[eid] = 0ull;
+        }
+        for (u32 a = 0; a < g_archRegistry.count; a++)
+        {
+            bool sel = (currentArchID == a);
+            if (ImGui::Selectable(g_archRegistry.entries[a].name, sel))
+            {
+                archetypeIDs[eid] = a;
+                if (archetypeHashes)
+                    archetypeHashes[eid] = archetypeHashFromName(g_archRegistry.entries[a].name);
+            }
+            if (sel) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+
+    // Read again: the combo may just have changed it.
+    currentArchID = archetypeIDs[eid];
+    drawInspectorApplyPrefab(eid, currentArchID);
+    drawInspectorArchetypeFields(eid, currentArchID);
+}
+
+// Collapsed by default: the raw data behind every control above.
+static void drawInspectorAdvanced(u32 eid)
+{
+    if (!ImGui::CollapsingHeader("Advanced")) return;
+
+    inspectorHelp("Raw fields of this scene entity. For debugging; most have a proper control above.");
+    drawSoARawFields(eid);
+}
+
 static void drawInspectorWindow()
 {
     ImGui::Begin("Inspector");
@@ -5666,7 +6609,10 @@ static void drawInspectorWindow()
     default:
     case InspectorState::EMPTY_VIEW:
         ImGui::Spacing();
-        ImGui::TextDisabled("Select an entity in the viewport or scene list.");
+        ImGui::TextWrapped("Nothing selected.");
+        ImGui::Spacing();
+        ImGui::TextWrapped("Click an entity in the Viewport or in the Entities panel. "
+                           "To make a new one, use the Create menu at the top.");
         break;
     case InspectorState::SKYBOX_VIEW:
         ImGui::Text("Skybox Settings");
@@ -5694,621 +6640,20 @@ static void drawInspectorWindow()
             }
         }
 
-        // ---- Header row: name | active | goto | delete ----
-        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 140.0f);
-        ImGui::InputText("##Name", &names[inspectorEntityID * MAX_NAME_SIZE], MAX_NAME_SIZE);
-        ImGui::SameLine();
-        if (isActive)
-        {
-            bool active = (bool)isActive[inspectorEntityID];
-            if (ImGui::Checkbox("##Active", &active))
-                isActive[inspectorEntityID] = (b8)active;
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Active");
-            ImGui::SameLine();
-        }
-        if (ImGui::Button("Goto"))
-        {
-            Vec3 entityPos = positions[inspectorEntityID];
-            Vec3 camPos    = { entityPos.x, entityPos.y + 2.0f, entityPos.z + 5.0f };
-            Vec3 dir       = v3Norm(v3Sub(entityPos, camPos));
-            yaw            = atan2f(dir.x, -dir.z);
-            currentPitch   = asinf(dir.y);
-            Vec4 yawQ      = quatFromAxisAngle(v3Up, yaw);
-            Vec4 pitchQ    = quatFromAxisAngle(v3Right, currentPitch);
-            sceneCam.pos         = camPos;
-            sceneCam.orientation = quatNormalize(quatMul(yawQ, pitchQ));
-        }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Move camera to entity");
-        ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.6f, 0.15f, 0.15f, 1.0f));
-        if (ImGui::Button("Delete"))
-        {
-            u32 rem  = inspectorEntityID;
-            u32 last = entityCount - 1;
-            if (rem != last)
-            {
-                void **fields = getArchetypeFields(&sceneArchetype, 0);
-                u32 fc = sceneArchetype.layout->count;
-                for (u32 f = 0; f < fc; f++)
-                {
-                    u32 sz = sceneArchetype.layout->fields[f].size;
-                    u8 *base = (u8 *)fields[f];
-                    memcpy(base + rem * sz, base + last * sz, sz);
-                }
-            }
-            entityCount--;
-            sceneArchetype.arena[0].count = entityCount;
-            if (entityCount > 0 && inspectorEntityID >= entityCount)
-                inspectorEntityID = entityCount - 1;
-            else if (entityCount == 0)
-                currentInspectorState = EMPTY_VIEW;
-        }
-        ImGui::PopStyleColor();
-
-        // ---- Transform ----
-        if (ImGui::CollapsingHeader("Transform", ImGuiTreeNodeFlags_DefaultOpen))
-        {
-            ImGui::DragFloat3("Position##tr", (f32 *)&positions[inspectorEntityID], 0.01f);
-            if (ImGui::DragFloat3("Rotation##tr", (f32 *)&EulerAnglesDegrees, 0.5f))
-            {
-                Vec3 eulerRadians = { radians(EulerAnglesDegrees.x),
-                                     radians(EulerAnglesDegrees.y),
-                                     radians(EulerAnglesDegrees.z) };
-                rotations[inspectorEntityID] = quatFromEuler(eulerRadians);
-            }
-            ImGui::DragFloat3("Scale##tr", (f32 *)&scales[inspectorEntityID], 0.01f);
-            if (entityTags)
-                ImGui::InputText("Tag##tr", &entityTags[inspectorEntityID * 32], 32);
-        }
-
-        // ---- Rendering ----
-        if (ImGui::CollapsingHeader("Rendering", ImGuiTreeNodeFlags_DefaultOpen))
-        {
-            u32 currentModelID = modelIDs[inspectorEntityID];
-
-            // Model picker
-            const c8 *modelPreview = (currentModelID == (u32)-1) ? "None"
-                : (currentModelID < resources->modelUsed ? resources->modelBuffer[currentModelID].name : "Invalid");
-            ImGui::TextDisabled("Model: %s", modelPreview);
-            ImGui::SameLine();
-            if (ImGui::Button("Pick...##MdlBtnInsp"))
-                ImGui::OpenPopup("##MdlPickInsp");
-            drawModelPickerPopup("##MdlPickInsp", &modelIDs[inspectorEntityID]);
-
-            // Shader combo
-            if (shaderHandles)
-            {
-                const c8 *currentShaderName = "None";
-                for (u32 si = 0; si < resources->shaderIDs.capacity; si++)
-                {
-                    if (!resources->shaderIDs.pairs[si].occupied) continue;
-                    u32 idx = *(u32 *)resources->shaderIDs.pairs[si].value;
-                    if (resources->shaderHandles[idx] == shaderHandles[inspectorEntityID])
-                    { currentShaderName = (const c8 *)resources->shaderIDs.pairs[si].key; break; }
-                }
-                if (ImGui::BeginCombo("Shader##rend", currentShaderName))
-                {
-                    for (u32 si = 0; si < resources->shaderIDs.capacity; si++)
-                    {
-                        if (!resources->shaderIDs.pairs[si].occupied) continue;
-                        const c8 *sname  = (const c8 *)resources->shaderIDs.pairs[si].key;
-                        u32 idx          = *(u32 *)resources->shaderIDs.pairs[si].value;
-                        u32 shandle      = resources->shaderHandles[idx];
-                        bool isSel       = (shaderHandles[inspectorEntityID] == shandle);
-                        if (ImGui::Selectable(sname, isSel))
-                            shaderHandles[inspectorEntityID] = shandle;
-                        if (isSel) ImGui::SetItemDefaultFocus();
-                    }
-                    ImGui::EndCombo();
-                }
-            }
-
-            // Model stats (collapsed by default — useful but not primary)
-            currentModelID = modelIDs[inspectorEntityID];
-            if (currentModelID < resources->modelUsed && ImGui::TreeNode("Model Info"))
-            {
-                Model *infoModel = &resources->modelBuffer[currentModelID];
-                ImGui::Text("ID %u  |  Meshes %u  |  Materials %u",
-                            currentModelID, infoModel->meshCount, infoModel->materialCount);
-                u32 totalTris = 0;
-                for (u32 i = 0; i < infoModel->meshCount; i++)
-                {
-                    u32 mi = infoModel->meshIndices[i];
-                    if (mi < resources->meshUsed) totalTris += resources->meshBuffer[mi].drawCount / 3;
-                }
-                ImGui::Text("Triangles: %u", totalTris);
-                if (ImGui::TreeNode("Mesh Breakdown"))
-                {
-                    for (u32 i = 0; i < infoModel->meshCount; i++)
-                    {
-                        u32 mi  = infoModel->meshIndices[i];
-                        u32 mat = (i < infoModel->materialCount) ? infoModel->materialIndices[i] : (u32)-1;
-                        if (mi >= resources->meshUsed) { ImGui::TextDisabled("Mesh %u: invalid", i); continue; }
-                        u32 tris = resources->meshBuffer[mi].drawCount / 3;
-                        if (mat == (u32)-1) ImGui::Text("Mesh %u: %u tris, no mat", i, tris);
-                        else                ImGui::Text("Mesh %u: %u tris, mat %u", i, tris, mat);
-                    }
-                    ImGui::TreePop();
-                }
-                ImGui::TreePop();
-            }
-        }
-
-        // ---- Material ----
-        if (ImGui::CollapsingHeader("Material###MatSection", ImGuiTreeNodeFlags_DefaultOpen))
-        {
-            u32 modelID = modelIDs[inspectorEntityID];
-            u32 defaultMaterialIndex = (u32)-1;
-            if (modelID < resources->modelUsed)
-            {
-                Model *model = &resources->modelBuffer[modelID];
-                if (model->meshCount > 0)
-                    defaultMaterialIndex = model->materialIndices[0];
-            }
-
-            // Current effective material
-            u32 assignedID = entityMaterialIDs ? entityMaterialIDs[inspectorEntityID] : (u32)-1;
-            u32 effectiveIdx = (assignedID != (u32)-1) ? assignedID : defaultMaterialIndex;
-
-            // Find current material name for the combo preview
-            const c8 *comboPreview = (effectiveIdx == defaultMaterialIndex && assignedID == (u32)-1)
-                                   ? "Default" : "(none)";
-            if (effectiveIdx < resources->materialUsed)
-            {
-                for (u32 i = 0; i < resources->materialIDs.capacity; i++)
-                {
-                    if (!resources->materialIDs.pairs[i].occupied) continue;
-                    if (*(u32 *)resources->materialIDs.pairs[i].value == effectiveIdx)
-                    { comboPreview = (const c8 *)resources->materialIDs.pairs[i].key; break; }
-                }
-            }
-
-            // Material assignment dropdown
-            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 100.0f);
-            if (ImGui::BeginCombo("##matAssign", comboPreview))
-            {
-                // Default option (use model's own material)
-                bool defSel = (assignedID == (u32)-1);
-                if (ImGui::Selectable("Default (model)", defSel))
-                {
-                    if (entityMaterialIDs) entityMaterialIDs[inspectorEntityID] = (u32)-1;
-                }
-                if (defSel) ImGui::SetItemDefaultFocus();
-                ImGui::Separator();
-                // All named materials from registry
-                for (u32 i = 0; i < resources->materialIDs.capacity; i++)
-                {
-                    if (!resources->materialIDs.pairs[i].occupied) continue;
-                    u32 idx = *(u32 *)resources->materialIDs.pairs[i].value;
-                    if (idx >= resources->materialUsed) continue;
-                    const c8 *mname = (const c8 *)resources->materialIDs.pairs[i].key;
-                    bool sel = (assignedID == idx);
-                    ImGui::PushID((int)idx);
-                    if (ImGui::Selectable(mname, sel))
-                    {
-                        if (entityMaterialIDs) entityMaterialIDs[inspectorEntityID] = idx;
-                    }
-                    if (sel) ImGui::SetItemDefaultFocus();
-                    ImGui::PopID();
-                }
-                ImGui::EndCombo();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Edit##matEdit"))
-            {
-                if (effectiveIdx < resources->materialUsed)
-                {
-                    g_selectedMaterialIdx = (i32)effectiveIdx;
-                    showResourceManager   = true;
-                    g_resourceManagerTab  = 3;
-                }
-            }
-
-            // Read-only summary of the active material
-            if (effectiveIdx < resources->materialUsed)
-            {
-                Material *mat = &resources->materialBuffer[effectiveIdx];
-                ImGui::Spacing();
-                ImGui::BeginDisabled(true);
-                f32 col[3] = { mat->colour.x, mat->colour.y, mat->colour.z };
-                ImGui::ColorEdit3("Colour##matRO",        col);
-                ImGui::SliderFloat("Metallic##matRO",     &mat->metallic,      0.0f, 1.0f);
-                ImGui::SliderFloat("Roughness##matRO",    &mat->roughness,     0.0f, 1.0f);
-                ImGui::SliderFloat("Emissive##matRO",     &mat->emissive,      0.0f, 10.0f);
-                ImGui::SliderFloat("Transparency##matRO", &mat->transparency,  0.0f, 1.0f);
-                ImGui::EndDisabled();
-                ImGui::TextDisabled("Open registry to edit textures and values.");
-            }
-        }
-
-        // ---- Light ----
-        if (isLight)
         {
             u32 eid = inspectorEntityID;
-            bool lightEnabled = (bool)isLight[eid];
-            if (ImGui::Checkbox("Light Source##lgt", &lightEnabled))
-            {
-                isLight[eid] = (b8)lightEnabled;
-                if (lightEnabled)
-                {
-                    if (lightTypes)       lightTypes[eid]       = LIGHT_TYPE_POINT;
-                    if (lightColorRs)     lightColorRs[eid]     = 1.0f;
-                    if (lightColorGs)     lightColorGs[eid]     = 1.0f;
-                    if (lightColorBs)     lightColorBs[eid]     = 1.0f;
-                    if (lightIntensities) lightIntensities[eid] = 1.0f;
-                    if (lightRanges)      lightRanges[eid]      = 10.0f;
-                    if (lightDirXs)       lightDirXs[eid]       = 0.0f;
-                    if (lightDirYs)       lightDirYs[eid]       = -1.0f;
-                    if (lightDirZs)       lightDirZs[eid]       = 0.0f;
-                    if (lightInnerCones)  lightInnerCones[eid]  = 0.9063f;
-                    if (lightOuterCones)  lightOuterCones[eid]  = 0.8192f;
-                }
-            }
+            if (drawInspectorHeader(eid)) break;   // deleted: nothing left to draw
 
-            if (isLight[eid] && ImGui::CollapsingHeader("Light", ImGuiTreeNodeFlags_DefaultOpen))
-            {
-                static const c8 *lightTypeNames[] = { "Point", "Directional", "Spot" };
-                if (lightTypes)
-                {
-                    int lt = (int)lightTypes[eid];
-                    if (lt < 0 || lt > 2) lt = 0;
-                    if (ImGui::Combo("Type##lgt", &lt, lightTypeNames, 3))
-                        lightTypes[eid] = (u32)lt;
-                }
-                if (lightColorRs && lightColorGs && lightColorBs)
-                {
-                    f32 col[3] = { lightColorRs[eid], lightColorGs[eid], lightColorBs[eid] };
-                    if (ImGui::ColorEdit3("Color##lgt", col))
-                    { lightColorRs[eid] = col[0]; lightColorGs[eid] = col[1]; lightColorBs[eid] = col[2]; }
-                }
-                if (lightIntensities)
-                    ImGui::DragFloat("Intensity##lgt", &lightIntensities[eid], 0.05f, 0.0f, 100.0f, "%.2f");
-
-                u32 lt = lightTypes ? lightTypes[eid] : 0;
-                if (lt != LIGHT_TYPE_DIRECTIONAL && lightRanges)
-                    ImGui::DragFloat("Range##lgt", &lightRanges[eid], 0.1f, 0.1f, 1000.0f, "%.1f m");
-                if ((lt == LIGHT_TYPE_DIRECTIONAL || lt == LIGHT_TYPE_SPOT) && lightDirXs && lightDirYs && lightDirZs)
-                {
-                    f32 dir[3] = { lightDirXs[eid], lightDirYs[eid], lightDirZs[eid] };
-                    if (ImGui::DragFloat3("Direction##lgt", dir, 0.01f, -1.0f, 1.0f, "%.3f"))
-                    { lightDirXs[eid] = dir[0]; lightDirYs[eid] = dir[1]; lightDirZs[eid] = dir[2]; }
-                }
-                if (lt == LIGHT_TYPE_SPOT)
-                {
-                    if (lightInnerCones)
-                        ImGui::DragFloat("Inner Cone##lgt", &lightInnerCones[eid], 0.005f, 0.0f, 1.0f, "%.4f (cos)");
-                    if (lightOuterCones)
-                        ImGui::DragFloat("Outer Cone##lgt", &lightOuterCones[eid], 0.005f, 0.0f, 1.0f, "%.4f (cos)");
-                }
-            }
+            drawInspectorTransform(eid);
+            drawInspectorRendering(eid);
+            drawInspectorPhysics(eid);
+            if (entityColliderShape(eid) != 0)              drawInspectorCollider(eid);
+            if (isLight && isLight[eid])                    drawInspectorLight(eid);
+            if (sceneCameraFlags && sceneCameraFlags[eid])  drawInspectorSceneCamera(eid);
+            drawInspectorAddMenu(eid);
+            drawInspectorArchetype(eid);
+            drawInspectorAdvanced(eid);
         }
-
-        // ---- Physics Body ----
-        if (archetypeIDs)
-        {
-            u32 archID = archetypeIDs[inspectorEntityID];
-            if (archID < g_archRegistry.count
-                && FLAG_CHECK(g_archRegistry.entries[archID].flags, ARCH_PHYSICS_BODY))
-            {
-                if (ImGui::CollapsingHeader("Physics Body", ImGuiTreeNodeFlags_DefaultOpen))
-                {
-                    u32 eid = inspectorEntityID;
-                    ImGui::SeparatorText("Body");
-                    static const c8 *bodyTypeNames[] = { "Static", "Dynamic", "Kinematic" };
-                    if (physicsBodyTypes)
-                    {
-                        int bt = (int)physicsBodyTypes[eid];
-                        if (bt < 0 || bt > 2) bt = 0;
-                        if (ImGui::Combo("Body Type##phys", &bt, bodyTypeNames, 3))
-                            physicsBodyTypes[eid] = (u32)bt;
-                        if (bt == 0)      ImGui::TextDisabled("  Static — not affected by forces or gravity");
-                        else if (bt == 1) ImGui::TextDisabled("  Dynamic — simulated (needs mass > 0)");
-                        else              ImGui::TextDisabled("  Kinematic — moved by code, collides with dynamic");
-                    }
-                    if (masses)
-                    {
-                        ImGui::DragFloat("Mass (kg)##phys", &masses[eid], 0.5f, 0.0f, 100000.0f, "%.1f kg");
-                        if (masses[eid] < 0.0f) masses[eid] = 0.0f;
-                        if (masses[eid] == 0.0f) ImGui::TextDisabled("  Mass 0 = infinite (immovable)");
-                    }
-
-                    ImGui::SeparatorText("Collider");
-                    static const c8 *shapeNames[] = { "None", "Sphere", "Box" };
-                    static bool colliderMatchTransform[4096] = {false};
-                    if (colliderShapes)
-                    {
-                        int cs = (int)colliderShapes[eid];
-                        if (cs < 0 || cs > 2) cs = 0;
-                        if (ImGui::Combo("Shape##phys", &cs, shapeNames, 3))
-                            colliderShapes[eid] = (u32)cs;
-                        if (cs > 0 && eid < 4096)
-                        {
-                            ImGui::Checkbox("Match Transform##phys", &colliderMatchTransform[eid]);
-                            if (colliderMatchTransform[eid])
-                                ImGui::TextDisabled("  Auto-syncs to entity scale");
-                        }
-                        if (cs > 0 && eid < 4096 && colliderMatchTransform[eid])
-                        {
-                            Vec3 s = scales[eid];
-                            if (cs == 1 && sphereRadii)
-                            {
-                                f32 r = s.x; if (s.y > r) r = s.y; if (s.z > r) r = s.z;
-                                sphereRadii[eid] = r;
-                            }
-                            else if (cs == 2 && colliderHalfXs && colliderHalfYs && colliderHalfZs)
-                            { colliderHalfXs[eid] = s.x; colliderHalfYs[eid] = s.y; colliderHalfZs[eid] = s.z; }
-                        }
-                        if (cs == 1 && sphereRadii)
-                        {
-                            if (eid < 4096 && colliderMatchTransform[eid]) ImGui::BeginDisabled();
-                            ImGui::DragFloat("Radius##phys", &sphereRadii[eid], 0.05f, 0.01f, 500.0f, "%.2f m");
-                            if (eid < 4096 && colliderMatchTransform[eid]) ImGui::EndDisabled();
-                        }
-                        else if (cs == 2 && colliderHalfXs && colliderHalfYs && colliderHalfZs)
-                        {
-                            if (eid < 4096 && colliderMatchTransform[eid]) ImGui::BeginDisabled();
-                            f32 he[3] = { colliderHalfXs[eid], colliderHalfYs[eid], colliderHalfZs[eid] };
-                            if (ImGui::DragFloat3("Half Extents##phys", he, 0.05f, 0.01f, 500.0f, "%.2f m"))
-                            { colliderHalfXs[eid] = he[0]; colliderHalfYs[eid] = he[1]; colliderHalfZs[eid] = he[2]; }
-                            ImGui::TextDisabled("  Full size  %.2f x %.2f x %.2f",
-                                                he[0]*2.f, he[1]*2.f, he[2]*2.f);
-                            if (eid < 4096 && colliderMatchTransform[eid]) ImGui::EndDisabled();
-                        }
-                        // Collider offset (shared for both sphere and box)
-                        if (colliderOffsetXs && colliderOffsetYs && colliderOffsetZs)
-                        {
-                            if (eid < 4096 && colliderMatchTransform[eid]) ImGui::BeginDisabled();
-                            f32 off[3] = { colliderOffsetXs[eid], colliderOffsetYs[eid], colliderOffsetZs[eid] };
-                            if (ImGui::DragFloat3("Offset##phys", off, 0.01f, -100.0f, 100.0f, "%.3f"))
-                            {
-                                colliderOffsetXs[eid] = off[0]; colliderOffsetYs[eid] = off[1]; colliderOffsetZs[eid] = off[2];
-                            }
-                            if (eid < 4096 && colliderMatchTransform[eid]) ImGui::EndDisabled();
-                        }
-                        if (cs == 0) ImGui::TextDisabled("  No collision shape");
-                    }
-
-                    bool inPlay = g_ecsSystemLoaded[archID] && g_ecsArchetypes[archID].arena;
-                    if (inPlay)
-                    {
-                        u32 slot = ecsSlotIDs ? ecsSlotIDs[eid] : (u32)-1;
-                        Archetype *physArch = &g_ecsArchetypes[archID];
-                        void **physFields = getArchetypeFields(physArch, 0);
-                        if (physFields && slot != (u32)-1 && slot < physArch->arena[0].count)
-                        {
-                            ImGui::SeparatorText("Runtime");
-                            StructLayout *physLayout = physArch->layout;
-                            i32 dampIdx=-1,velXIdx=-1,velYIdx=-1,velZIdx=-1,fxIdx=-1,fyIdx=-1,fzIdx=-1;
-                            for (u32 f = 0; f < physLayout->count; f++)
-                            {
-                                const c8 *n = physLayout->fields[f].name;
-                                if      (!strcmp(n,"LinearDamping"))   dampIdx=(i32)f;
-                                else if (!strcmp(n,"LinearVelocityX")) velXIdx=(i32)f;
-                                else if (!strcmp(n,"LinearVelocityY")) velYIdx=(i32)f;
-                                else if (!strcmp(n,"LinearVelocityZ")) velZIdx=(i32)f;
-                                else if (!strcmp(n,"ForceX"))          fxIdx=(i32)f;
-                                else if (!strcmp(n,"ForceY"))          fyIdx=(i32)f;
-                                else if (!strcmp(n,"ForceZ"))          fzIdx=(i32)f;
-                            }
-                            if (dampIdx >= 0)
-                                ImGui::DragFloat("Damping##rt", &((f32*)physFields[dampIdx])[slot], 0.001f, 0.0f, 1.0f, "%.3f");
-                            if (velXIdx>=0 && velYIdx>=0 && velZIdx>=0)
-                            {
-                                f32 vx=((f32*)physFields[velXIdx])[slot], vy=((f32*)physFields[velYIdx])[slot], vz=((f32*)physFields[velZIdx])[slot];
-                                ImGui::Text("Velocity  %.2f  %.2f  %.2f  (%.2f m/s)", vx, vy, vz, sqrtf(vx*vx+vy*vy+vz*vz));
-                            }
-                            if (fxIdx>=0 && fyIdx>=0 && fzIdx>=0)
-                                ImGui::Text("Force     %.2f  %.2f  %.2f",
-                                    ((f32*)physFields[fxIdx])[slot], ((f32*)physFields[fyIdx])[slot], ((f32*)physFields[fzIdx])[slot]);
-                        }
-                    }
-                    else
-                    {
-                        ImGui::Spacing();
-                        ImGui::TextDisabled("Velocity / damping visible in play mode");
-                    }
-                }
-            }
-        }
-
-        // ---- Scene Camera ----
-        if (sceneCameraFlags)
-        {
-            if (ImGui::CollapsingHeader("Scene Camera"))
-            {
-                b8 isSceneCamera = sceneCameraFlags[inspectorEntityID];
-                if (ImGui::Checkbox("Use as Scene Camera##sc", (bool *)&isSceneCamera))
-                {
-                    if (isSceneCamera) { setSceneCameraEntity(inspectorEntityID); applySceneCameraEntityToSceneCam(); }
-                    else sceneCameraFlags[inspectorEntityID] = false;
-                }
-                if (sceneCameraFlags[inspectorEntityID])
-                {
-                    if (ImGui::Button("Move View To Camera##sc")) applySceneCameraEntityToSceneCam();
-                    ImGui::SameLine();
-                    if (ImGui::Button("Match Camera To View##sc"))
-                    { positions[inspectorEntityID] = sceneCam.pos; rotations[inspectorEntityID] = sceneCam.orientation; }
-                }
-            }
-        }
-
-        // ---- Archetype ----
-        if (archetypeIDs)
-        {
-            u32 currentArchID = archetypeIDs[inspectorEntityID];
-            const c8 *archPreview = (currentArchID < g_archRegistry.count)
-                ? g_archRegistry.entries[currentArchID].name : "None";
-
-            if (ImGui::CollapsingHeader("Archetype", ImGuiTreeNodeFlags_DefaultOpen))
-            {
-                if (ImGui::BeginCombo("##archCombo", archPreview))
-                {
-                    if (ImGui::Selectable("None", currentArchID == (u32)-1))
-                    {
-                        archetypeIDs[inspectorEntityID] = (u32)-1;
-                        if (archetypeHashes) archetypeHashes[inspectorEntityID] = 0ull;
-                    }
-                    for (u32 a = 0; a < g_archRegistry.count; a++)
-                    {
-                        bool sel = (currentArchID == a);
-                        if (ImGui::Selectable(g_archRegistry.entries[a].name, sel))
-                        {
-                            archetypeIDs[inspectorEntityID] = a;
-                            if (archetypeHashes)
-                                archetypeHashes[inspectorEntityID] = archetypeHashFromName(g_archRegistry.entries[a].name);
-                        }
-                        if (sel) ImGui::SetItemDefaultFocus();
-                    }
-                    ImGui::EndCombo();
-                }
-
-                // ---- Apply Prefab to this entity ----
-                if (currentArchID < g_archRegistry.count && hubProjectDir[0] != '\0')
-                {
-                    const c8 *archName = g_archRegistry.entries[currentArchID].name;
-
-                    // Collect matching .prefab files for this archetype
-                    static c8   s_applyPrefabFiles[32][MAX_PATH_LENGTH];
-                    static c8   s_applyPrefabNames[32][MAX_SCENE_NAME];
-                    static u32  s_applyPrefabCount = 0;
-                    static u32  s_applyForArch     = (u32)-1;
-
-                    if (s_applyForArch != currentArchID)
-                    {
-                        s_applyForArch     = currentArchID;
-                        s_applyPrefabCount = 0;
-                        c8 pfDir[MAX_PATH_LENGTH];
-                        snprintf(pfDir, sizeof(pfDir), "%s/prefabs", hubProjectDir);
-                        u32 fc = 0;
-                        c8 **flist = listFilesInDirectory(pfDir, &fc);
-                        if (flist)
-                        {
-                            for (u32 fi = 0; fi < fc && s_applyPrefabCount < 32; fi++)
-                            {
-                                u32 flen = (u32)strlen(flist[fi]);
-                                if (flen > 7 && strcmp(flist[fi] + flen - 7, ".prefab") == 0)
-                                {
-                                    EditorPrefabData pd;
-                                    if (loadPrefabForEditor(flist[fi], &pd) &&
-                                        strcmp(pd.archName, archName) == 0)
-                                    {
-                                        strncpy(s_applyPrefabFiles[s_applyPrefabCount], flist[fi], MAX_PATH_LENGTH - 1);
-                                        strncpy(s_applyPrefabNames[s_applyPrefabCount], pd.prefabName, MAX_SCENE_NAME - 1);
-                                        s_applyPrefabCount++;
-                                    }
-                                }
-                                free(flist[fi]);
-                            }
-                            free(flist);
-                        }
-                    }
-
-                    if (s_applyPrefabCount > 0)
-                    {
-                        static int s_applySelIdx = -1;
-                        ImGui::SetNextItemWidth(180.0f);
-                        const c8 *applyPreview = (s_applySelIdx >= 0 && (u32)s_applySelIdx < s_applyPrefabCount)
-                                               ? s_applyPrefabNames[s_applySelIdx] : "(prefab…)";
-                        if (ImGui::BeginCombo("##applyPrefab", applyPreview))
-                        {
-                            for (u32 pi = 0; pi < s_applyPrefabCount; pi++)
-                            {
-                                bool psel = (s_applySelIdx == (i32)pi);
-                                if (ImGui::Selectable(s_applyPrefabNames[pi], psel))
-                                    s_applySelIdx = (i32)pi;
-                                if (psel) ImGui::SetItemDefaultFocus();
-                            }
-                            ImGui::EndCombo();
-                        }
-                        ImGui::SameLine();
-                        if (ImGui::SmallButton("Apply") && s_applySelIdx >= 0)
-                        {
-                            EditorPrefabData pd;
-                            if (loadPrefabForEditor(s_applyPrefabFiles[s_applySelIdx], &pd))
-                            {
-                                for (u32 p = 0; p < pd.fieldCount; p++)
-                                {
-                                    if      (strcmp(pd.fieldNames[p], "PositionX") == 0 && pd.fieldSizes[p] == 4)
-                                        positions[inspectorEntityID].x = *(f32*)pd.fieldData[p];
-                                    else if (strcmp(pd.fieldNames[p], "PositionY") == 0 && pd.fieldSizes[p] == 4)
-                                        positions[inspectorEntityID].y = *(f32*)pd.fieldData[p];
-                                    else if (strcmp(pd.fieldNames[p], "PositionZ") == 0 && pd.fieldSizes[p] == 4)
-                                        positions[inspectorEntityID].z = *(f32*)pd.fieldData[p];
-                                    else if (strcmp(pd.fieldNames[p], "Scale") == 0 && pd.fieldSizes[p] == 12)
-                                        scales[inspectorEntityID] = *(Vec3*)pd.fieldData[p];
-                                    else if (strcmp(pd.fieldNames[p], "ModelID") == 0 && pd.fieldSizes[p] == 4)
-                                        modelIDs[inspectorEntityID] = *(u32*)pd.fieldData[p];
-                                }
-                            }
-                        }
-                        if (ImGui::IsItemHovered())
-                            ImGui::SetTooltip("Stamp prefab data (position, scale, modelID) onto this entity.");
-                        ImGui::SameLine();
-                        if (ImGui::SmallButton("Rescan##ap"))
-                            s_applyForArch = (u32)-1; // force re-scan next frame
-                    }
-                    else
-                    {
-                        ImGui::TextDisabled("No prefabs for '%s' — author one in the Prefabs panel.", archName);
-                    }
-                    ImGui::Spacing();
-                }
-
-                if (currentArchID < g_archRegistry.count)
-                {
-                    ArchetypeFileEntry *archEntry = &g_archRegistry.entries[currentArchID];
-                    if (g_gameRunning && g_ecsSystemLoaded[currentArchID]
-                        && g_ecsArchEntityCount[currentArchID] > 0
-                        && g_ecsArchetypes[currentArchID].arena)
-                    {
-                        u32 perSysIdx = (u32)-1;
-                        for (u32 i = 0; i < g_ecsArchEntityCount[currentArchID]; i++)
-                        {
-                            if (g_ecsSceneMap[currentArchID][i] == inspectorEntityID)
-                            { perSysIdx = i; break; }
-                        }
-                        if (perSysIdx != (u32)-1)
-                        {
-                            void **fields = getArchetypeFields(&g_ecsArchetypes[currentArchID], 0);
-                            StructLayout *layout = g_ecsArchetypes[currentArchID].layout;
-                            if (fields && layout)
-                            {
-                                for (u32 f = 0; f < layout->count; f++)
-                                {
-                                    u32 sz = layout->fields[f].size;
-                                    void *ptr = (u8 *)fields[f] + sz * perSysIdx;
-                                    ImGui::PushID((int)(5000 + f));
-                                    // Route through drawSoAField so u32, b8, string
-                                    // and vector fields all render with the right
-                                    // widget (size-only matching confuses u32/f32).
-                                    drawSoAField(layout->fields[f].name, sz, ptr);
-                                    ImGui::PopID();
-                                }
-                            }
-                        }
-                        else ImGui::TextDisabled("Entity not in this archetype's runtime set");
-                    }
-                    else
-                    {
-                        StructLayout *layout = &archEntry->layout;
-                        if (layout->fields)
-                        {
-                            for (u32 f = 0; f < layout->count; f++)
-                            {
-                                u32 fsz = layout->fields[f].size;
-                                if (fsz > 0) ImGui::TextDisabled("  %s  (%u bytes)", layout->fields[f].name, fsz);
-                                else         ImGui::TextDisabled("  %s", layout->fields[f].name);
-                            }
-                        }
-                        else ImGui::TextDisabled("  %u fields (start play to inspect)", layout->count);
-                    }
-                }
-            }
-        }
-
-        // ---- Raw SoA Fields (debug) ----
-        drawSoAEditorSection(inspectorEntityID);
-
         break;
     }
 
@@ -7342,11 +7687,121 @@ static b8 showBuildLog = false;
 //=====================================================================================================================
 // loaded entities
 //=====================================================================================================================
-static void drawLoadedEntitiesWindow()
-{
-    if (!showLoadedEntities) return;
+// Most rows one archetype table shows; more would freeze the UI with millions of entities.
+#define LOADED_ENTITIES_DISPLAY_MAX 500
 
-    ImGui::Begin("Loaded Entities", &showLoadedEntities);
+// One table of an archetype's rows, read from the stores: Alive (buffered), model
+// (renderable), position and scale (transform), velocity (body). A dead or unattached
+// row shows "-", because every id is checked before it is read.
+static void drawStoreEntityTable(Archetype *arch, const c8 *tableId)
+{
+    const i32 aliveField = FLAG_CHECK(arch->flags, ARCH_BUFFERED) ? 0 : -1;  // pools keep Alive at index 0
+
+    for (u32 c = 0; c < arch->activeChunkCount; c++)
+    {
+        void **fields = getArchetypeFields(arch, c);
+        if (!fields) continue;
+        u32 chunkCount = arch->arena[c].count;
+
+        b8          *alive = aliveField >= 0          ? (b8          *)fields[aliveField]          : nullptr;
+        TransformID *tids  = arch->transformField >= 0 ? (TransformID *)fields[arch->transformField] : nullptr;
+        RenderID    *rids  = arch->renderField    >= 0 ? (RenderID    *)fields[arch->renderField]    : nullptr;
+        BodyID      *bids  = arch->bodyField      >= 0 ? (BodyID      *)fields[arch->bodyField]      : nullptr;
+
+        u32 displayMax = chunkCount < LOADED_ENTITIES_DISPLAY_MAX ? chunkCount : LOADED_ENTITIES_DISPLAY_MAX;
+        if (chunkCount > displayMax)
+            ImGui::TextDisabled("Showing %u / %u (capped for performance)", displayMax, chunkCount);
+
+        if (!tids)
+        {
+            ImGui::TextDisabled("No Transform field: data-only, not drawn or simulated.");
+            continue;
+        }
+
+        ImGui::PushID((int)c);
+        if (ImGui::BeginTable(tableId, 6,
+            ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
+            ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 16)))
+        {
+            ImGui::TableSetupColumn("ID",       ImGuiTableColumnFlags_WidthFixed, 40.0f);
+            ImGui::TableSetupColumn("Alive",    ImGuiTableColumnFlags_WidthFixed, 40.0f);
+            ImGui::TableSetupColumn("Model",    ImGuiTableColumnFlags_WidthFixed, 50.0f);
+            // Wide enough for "-123.4, -123.4, -123.4". In a narrow panel the table scrolls sideways
+            // instead of cutting the numbers off.
+            const f32 VECTOR_COLUMN_WIDTH = 170.0f;
+            ImGui::TableSetupColumn("Position", ImGuiTableColumnFlags_WidthFixed, VECTOR_COLUMN_WIDTH);
+            ImGui::TableSetupColumn("Scale",    ImGuiTableColumnFlags_WidthFixed, VECTOR_COLUMN_WIDTH);
+            ImGui::TableSetupColumn("Velocity", ImGuiTableColumnFlags_WidthFixed, VECTOR_COLUMN_WIDTH);
+            ImGui::TableHeadersRow();
+
+            ImGuiListClipper clipper;
+            clipper.Begin((int)displayMax);
+            while (clipper.Step())
+            {
+                for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++)
+                {
+                    u32 e = (u32)row;
+                    const bool hasTransform = transformIsValid(tids[e]);
+                    const bool hasRender    = rids && renderableIsValid(rids[e]);
+                    const bool hasBody      = bids && bodyIsValid(bids[e]);
+                    Transform  storeT = hasTransform ? transformGet(tids[e]) : Transform{};
+
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::Text("%u", e);
+
+                    ImGui::TableSetColumnIndex(1);
+                    if (alive)
+                        ImGui::TextColored(alive[e] ? ImVec4(0,1,0,1) : ImVec4(1,0,0,1), alive[e] ? "Y" : "N");
+                    else
+                        ImGui::TextDisabled("-");
+
+                    ImGui::TableSetColumnIndex(2);
+                    if (hasRender) ImGui::Text("%u", renderables->modelID[renderableIndex(rids[e])]);
+                    else           ImGui::TextDisabled("-");
+
+                    ImGui::TableSetColumnIndex(3);
+                    if (hasTransform) ImGui::Text("%.1f, %.1f, %.1f", storeT.pos.x, storeT.pos.y, storeT.pos.z);
+                    else              ImGui::TextDisabled("-");
+
+                    ImGui::TableSetColumnIndex(4);
+                    if (hasTransform) ImGui::Text("%.2f, %.2f, %.2f", storeT.scale.x, storeT.scale.y, storeT.scale.z);
+                    else              ImGui::TextDisabled("-");
+
+                    ImGui::TableSetColumnIndex(5);
+                    if (hasBody)
+                    {
+                        Vec3 v = bodies->velocity[bodyIndex(bids[e])];
+                        ImGui::Text("%.2f, %.2f, %.2f", v.x, v.y, v.z);
+                    }
+                    else
+                        ImGui::TextDisabled("-");
+                }
+            }
+            ImGui::EndTable();
+        }
+        ImGui::PopID();
+    }
+}
+
+static u32 archetypeRowCount(const Archetype *arch)
+{
+    u32 count = 0;
+    for (u32 c = 0; c < arch->activeChunkCount; c++)
+        count += arch->arena[c].count;
+    return count;
+}
+
+// The "Runtime" tab of the Entities panel: the live entities, per archetype.
+static void drawRuntimeEntitiesTab(void)
+{
+    if (!g_gameRunning)
+    {
+        ImGui::Spacing();
+        ImGui::TextWrapped("The game is not running.");
+        ImGui::TextDisabled("Press Play (F5) to see the live entities here.");
+        return;
+    }
 
     u32 totalEntities = 0;
     u32 totalArchetypes = 0;
@@ -7356,123 +7811,25 @@ static void drawLoadedEntitiesWindow()
         Archetype *arch = &g_ecsArchetypes[a];
         if (!arch->layout || !arch->arena) continue;
 
-        u32 count = 0;
-        for (u32 c = 0; c < arch->activeChunkCount; c++)
-            count += arch->arena[c].count;
+        u32 count = archetypeRowCount(arch);
         if (count == 0) continue;
 
         totalArchetypes++;
         totalEntities += count;
 
-        // Collapsible header per archetype
         c8 header[128];
         snprintf(header, sizeof(header), "%s (%u entities)###arch%u",
                  g_archRegistry.entries[a].name, count, a);
+        if (!ImGui::CollapsingHeader(header, ImGuiTreeNodeFlags_DefaultOpen)) continue;
 
-        if (ImGui::CollapsingHeader(header))
+        StructLayout *layout = arch->layout;
+        if (ImGui::TreeNode("Fields"))
         {
-            StructLayout *layout = arch->layout;
-
-            // Find common field indices for display
-            i32 posXIdx = -1, posYIdx = -1, posZIdx = -1;
-            i32 scaleXIdx = -1, scaleYIdx = -1, scaleZIdx = -1;
-            i32 aliveIdx = -1, modelIdx = -1;
             for (u32 f = 0; f < layout->count; f++)
-            {
-                const c8 *n = layout->fields[f].name;
-                if      (strcmp(n, "PositionX") == 0) posXIdx   = (i32)f;
-                else if (strcmp(n, "PositionY") == 0) posYIdx   = (i32)f;
-                else if (strcmp(n, "PositionZ") == 0) posZIdx   = (i32)f;
-                else if (strcmp(n, "ScaleX")    == 0) scaleXIdx = (i32)f;
-                else if (strcmp(n, "ScaleY")    == 0) scaleYIdx = (i32)f;
-                else if (strcmp(n, "ScaleZ")    == 0) scaleZIdx = (i32)f;
-                else if (strcmp(n, "Alive")     == 0) aliveIdx  = (i32)f;
-                else if (strcmp(n, "ModelID")   == 0) modelIdx  = (i32)f;
-            }
-
-            // Show field layout
-            if (ImGui::TreeNode("Fields"))
-            {
-                for (u32 f = 0; f < layout->count; f++)
-                    ImGui::BulletText("[%u] %s (%u bytes)", f, layout->fields[f].name, layout->fields[f].size);
-                ImGui::TreePop();
-            }
-
-            // Entity list — only iterate chunk 0 for simplicity (single-chunk archetypes)
-            for (u32 c = 0; c < arch->activeChunkCount; c++)
-            {
-                void **fields = getArchetypeFields(arch, c);
-                if (!fields) continue;
-                u32 chunkCount = arch->arena[c].count;
-
-                f32 *posX  = posXIdx   >= 0 ? (f32 *)fields[posXIdx]   : nullptr;
-                f32 *posY  = posYIdx   >= 0 ? (f32 *)fields[posYIdx]   : nullptr;
-                f32 *posZ  = posZIdx   >= 0 ? (f32 *)fields[posZIdx]   : nullptr;
-                f32 *scX   = scaleXIdx >= 0 ? (f32 *)fields[scaleXIdx] : nullptr;
-                f32 *scY   = scaleYIdx >= 0 ? (f32 *)fields[scaleYIdx] : nullptr;
-                f32 *scZ   = scaleZIdx >= 0 ? (f32 *)fields[scaleZIdx] : nullptr;
-                b8  *alive = aliveIdx  >= 0 ? (b8  *)fields[aliveIdx]  : nullptr;
-                u32 *model = modelIdx  >= 0 ? (u32 *)fields[modelIdx]  : nullptr;
-
-                // Clamp displayed count to avoid UI freeze with millions of entities
-                u32 displayMax = chunkCount < 500 ? chunkCount : 500;
-
-                if (chunkCount > displayMax)
-                    ImGui::TextDisabled("Showing %u / %u (capped for performance)", displayMax, chunkCount);
-
-                if (ImGui::BeginTable("##entities", 5,
-                    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
-                    ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 16)))
-                {
-                    ImGui::TableSetupColumn("ID",    ImGuiTableColumnFlags_WidthFixed, 40.0f);
-                    ImGui::TableSetupColumn("Alive", ImGuiTableColumnFlags_WidthFixed, 40.0f);
-                    ImGui::TableSetupColumn("Model", ImGuiTableColumnFlags_WidthFixed, 50.0f);
-                    ImGui::TableSetupColumn("Position", ImGuiTableColumnFlags_WidthStretch);
-                    ImGui::TableSetupColumn("Scale",    ImGuiTableColumnFlags_WidthStretch);
-                    ImGui::TableHeadersRow();
-
-                    ImGuiListClipper clipper;
-                    clipper.Begin((int)displayMax);
-                    while (clipper.Step())
-                    {
-                        for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++)
-                        {
-                            u32 e = (u32)row;
-                            ImGui::TableNextRow();
-
-                            ImGui::TableSetColumnIndex(0);
-                            ImGui::Text("%u", e);
-
-                            ImGui::TableSetColumnIndex(1);
-                            if (alive)
-                                ImGui::TextColored(alive[e] ? ImVec4(0,1,0,1) : ImVec4(1,0,0,1),
-                                                   alive[e] ? "Y" : "N");
-                            else
-                                ImGui::TextDisabled("-");
-
-                            ImGui::TableSetColumnIndex(2);
-                            if (model)
-                                ImGui::Text("%u", model[e]);
-                            else
-                                ImGui::TextDisabled("-");
-
-                            ImGui::TableSetColumnIndex(3);
-                            if (posX && posY && posZ)
-                                ImGui::Text("%.1f, %.1f, %.1f", posX[e], posY[e], posZ[e]);
-                            else
-                                ImGui::TextDisabled("-");
-
-                            ImGui::TableSetColumnIndex(4);
-                            if (scX && scY && scZ)
-                                ImGui::Text("%.2f, %.2f, %.2f", scX[e], scY[e], scZ[e]);
-                            else
-                                ImGui::TextDisabled("-");
-                        }
-                    }
-                    ImGui::EndTable();
-                }
-            }
+                ImGui::BulletText("[%u] %s (%u bytes)", f, layout->fields[f].name, layout->fields[f].size);
+            ImGui::TreePop();
         }
+        drawStoreEntityTable(arch, "##entities");
     }
 
     // Game-side archetypes — query via druidGetGameArchetypes export if game is running
@@ -7490,96 +7847,24 @@ static void drawLoadedEntitiesWindow()
                 Archetype *arch = gameArchs[a];
                 if (!arch || !arch->layout || !arch->arena) continue;
 
-                u32 count = 0;
-                for (u32 c = 0; c < arch->activeChunkCount; c++)
-                    count += arch->arena[c].count;
-
+                u32 count = archetypeRowCount(arch);
                 totalArchetypes++;
                 totalEntities += count;
 
                 c8 header[128];
                 snprintf(header, sizeof(header), "%s (%u entities) [game]###gameArch%u",
                          arch->layout->name, count, a);
-
                 if (ImGui::CollapsingHeader(header, ImGuiTreeNodeFlags_DefaultOpen))
-                {
-                    StructLayout *layout = arch->layout;
-
-                    i32 posXIdx = -1, posYIdx = -1, posZIdx = -1;
-                    i32 aliveIdx = -1, modelIdx = -1;
-                    for (u32 f = 0; f < layout->count; f++)
-                    {
-                        const c8 *n = layout->fields[f].name;
-                        if      (strcmp(n, "PositionX") == 0) posXIdx  = (i32)f;
-                        else if (strcmp(n, "PositionY") == 0) posYIdx  = (i32)f;
-                        else if (strcmp(n, "PositionZ") == 0) posZIdx  = (i32)f;
-                        else if (strcmp(n, "Alive")     == 0) aliveIdx = (i32)f;
-                        else if (strcmp(n, "ModelID")   == 0) modelIdx = (i32)f;
-                    }
-
-                    for (u32 c = 0; c < arch->activeChunkCount; c++)
-                    {
-                        void **fields = getArchetypeFields(arch, c);
-                        if (!fields) continue;
-                        u32 chunkCount = arch->arena[c].count;
-
-                        f32 *posX  = posXIdx  >= 0 ? (f32 *)fields[posXIdx]  : nullptr;
-                        f32 *posY  = posYIdx  >= 0 ? (f32 *)fields[posYIdx]  : nullptr;
-                        f32 *posZ  = posZIdx  >= 0 ? (f32 *)fields[posZIdx]  : nullptr;
-                        b8  *alive = aliveIdx >= 0 ? (b8  *)fields[aliveIdx] : nullptr;
-                        u32 *model = modelIdx >= 0 ? (u32 *)fields[modelIdx] : nullptr;
-
-                        u32 displayMax = chunkCount < 500 ? chunkCount : 500;
-                        if (chunkCount > displayMax)
-                            ImGui::TextDisabled("Showing %u / %u", displayMax, chunkCount);
-
-                        if (ImGui::BeginTable("##gameEntities", 4,
-                            ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
-                            ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 16)))
-                        {
-                            ImGui::TableSetupColumn("ID",       ImGuiTableColumnFlags_WidthFixed,   40.0f);
-                            ImGui::TableSetupColumn("Alive",    ImGuiTableColumnFlags_WidthFixed,   40.0f);
-                            ImGui::TableSetupColumn("Model",    ImGuiTableColumnFlags_WidthFixed,   50.0f);
-                            ImGui::TableSetupColumn("Position", ImGuiTableColumnFlags_WidthStretch);
-                            ImGui::TableHeadersRow();
-
-                            ImGuiListClipper clipper;
-                            clipper.Begin((int)displayMax);
-                            while (clipper.Step())
-                            {
-                                for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++)
-                                {
-                                    u32 e = (u32)row;
-                                    ImGui::TableNextRow();
-                                    ImGui::TableSetColumnIndex(0); ImGui::Text("%u", e);
-                                    ImGui::TableSetColumnIndex(1);
-                                    if (alive)
-                                        ImGui::TextColored(alive[e] ? ImVec4(0,1,0,1) : ImVec4(1,0,0,1), alive[e] ? "Y" : "N");
-                                    else
-                                        ImGui::TextDisabled("-");
-                                    ImGui::TableSetColumnIndex(2);
-                                    if (model) ImGui::Text("%u", model[e]); else ImGui::TextDisabled("-");
-                                    ImGui::TableSetColumnIndex(3);
-                                    if (posX && posY && posZ)
-                                        ImGui::Text("%.1f, %.1f, %.1f", posX[e], posY[e], posZ[e]);
-                                    else
-                                        ImGui::TextDisabled("-");
-                                }
-                            }
-                            ImGui::EndTable();
-                        }
-                    }
-                }
+                    drawStoreEntityTable(arch, "##gameEntities");
             }
         }
     }
 
     if (totalArchetypes == 0)
-        ImGui::TextDisabled("No runtime archetypes loaded. Run the game (F5) to see entities.");
+        ImGui::TextDisabled("The game is running, but no archetype has any entities yet.");
     else
-        ImGui::Text("Total: %u archetypes, %u entities", totalArchetypes, totalEntities);
-
-    ImGui::End();
+        ImGui::Text("Total: %u archetypes, %u entities, %u bodies", totalArchetypes, totalEntities,
+                    bodies ? bodies->liveCount : 0);
 }
 
 static void drawBuildLogWindow()
@@ -7617,6 +7902,7 @@ static void snapshotScene()
         sceneArchetype.activeChunkCount = 1;
     sd.materialCount = resources->materialUsed;
     sd.materials     = resources->materialBuffer;
+    editorLendSceneTexRefs(&sd);
     syncSceneArchetypeHashesFromIDs();
 
     c8 fullPath[MAX_PATH_LENGTH];
@@ -7681,6 +7967,7 @@ static void restoreSnapshot()
                    sizeof(Material) * count);
             resources->materialUsed = count;
             dfree(sd.materials, sizeof(Material) * sd.materialCount, MEM_TAG_SCENE);
+            editorAdoptSceneTexRefs(&sd);
         }
         if (sd.modelRefs)
             dfree(sd.modelRefs, sizeof(c8[MAX_NAME_SIZE]) * sd.modelRefCount, MEM_TAG_SCENE);
@@ -7771,7 +8058,9 @@ void doBuildAndRun()
             g_ecsSystems[a] = sys;
             g_ecsSystemLoaded[a] = true;
             g_ecsSystemCount++;
-            if (sys.init) sys.init();
+            // The slot's address is fixed, so the system can keep this pointer
+            // even though the archetype itself is filled in afterwards.
+            if (sys.init) sys.init(&g_ecsArchetypes[a]);
             INFO("Loaded ECS system: %s", g_archRegistry.entries[a].name);
         }
         else
@@ -7784,35 +8073,17 @@ void doBuildAndRun()
     // entities (those with a matching archetypeID in the scene).
     populateEcsArchetypes();
 
-    // Initialize physics world and auto-register any physics-body archetypes
-    // Use RuntimeConfig to respect the game's configured gravity and timestep
-    memset(g_archPhysRegistered, 0, sizeof(g_archPhysRegistered));
+    // Physics world with the game's configured gravity and timestep. It simulates every
+    // body in the body store: the archetype rows got theirs in populateEcsArchetypes,
+    // and scene colliders no running archetype claims get static ones here.
     RuntimeConfig runtimeCfg = runtimeDefaultConfig();
     physInit(runtimeCfg.gravity, runtimeCfg.physicsTimestep);
-    for (u32 a = 0; a < g_archRegistry.count && a < MAX_ARCHETYPE_SYSTEMS; a++)
-    {
-        if (FLAG_CHECK(g_archRegistry.entries[a].flags, ARCH_PHYSICS_BODY) && g_ecsArchetypes[a].arena)
-        {
-            physRegisterArchetype(physicsWorld, &g_ecsArchetypes[a]);
-            g_archPhysRegistered[a] = true;
-        }
-    }
-
-    // Register static scene-entity colliders (floor, walls, etc.) with physics
-    setupScenePhysicsArchetype();
-    if (g_scenePhysCreated)
-    {
-        physRegisterArchetype(physicsWorld, &g_scenePhysArch);
-        INFO("Registered scene physics archetype with physics world (count=%u)",
-             g_scenePhysArch.arena[0].count);
-    }
-    else
-    {
-        WARN("Scene physics archetype was NOT created — no floor collisions");
-    }
+    if (!physicsWorld)
+        ERROR("doBuildAndRun: physInit failed — nothing will be simulated");
+    createSceneColliderBodies();
 
     g_gameRunning = true;
-    showLoadedEntities = true;
+    g_entitiesTabRequest = ENTITIES_TAB_RUNTIME;
     INFO("Game started (%u ECS systems discovered)", g_ecsSystemCount);
 }
 
@@ -7830,13 +8101,9 @@ void doStopGame()
     }
     g_ecsSystemCount = 0;
 
-    // Shutdown physics world before archetypes are destroyed
+    // Scene colliders and the world go first; the archetypes free their own bodies.
+    sceneBodiesDestroy();
     physShutdown();
-    memset(g_archPhysRegistered, 0, sizeof(g_archPhysRegistered));
-    memset(g_colliderCache, 0, sizeof(g_colliderCache));
-
-    // Destroy scene physics archetype (uses static layout, safe to destroy anytime)
-    cleanupScenePhysicsArchetype();
 
     // Destroy per-system archetypes (must happen while DLL is still loaded
     // since the layouts belong to the DLL).
@@ -7850,14 +8117,13 @@ void doStopGame()
 
     // restore the scene to its pre-play state
     restoreSnapshot();
+    g_entitiesTabRequest = ENTITIES_TAB_SCENE;   // the runtime list is empty now
     INFO("Game stopped");
 }
 
 static void drawCameraSettingsWindow()
 {
     if (!showCameraSettings) return;
-
-    extern f32 camMoveSpeed; // from main.cpp
 
     ImGui::SetNextWindowSize(ImVec2(320, 220), ImGuiCond_FirstUseEver);
     ImGui::Begin("Camera Settings", &showCameraSettings);
@@ -7869,8 +8135,9 @@ static void drawCameraSettingsWindow()
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::Text("Movement");
-    ImGui::SliderFloat("Move Speed", &camMoveSpeed, 1.0f, 25.0f, "%.2f");
-    ImGui::TextDisabled("(Scroll while right-click flying to adjust)");
+    ImGui::SliderFloat("Move Speed", &camMoveSpeed, CAM_SPEED_MIN, CAM_SPEED_MAX, "%.2f",
+                       ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+    ImGui::TextDisabled("(Scroll the mouse wheel over the Viewport to adjust)");
 
     ImGui::Spacing();
     ImGui::TextDisabled("Current: FOV %.1f  Near %.4f  Far %.0f", g_editorFov, g_editorNear, g_editorFar);
@@ -7880,10 +8147,377 @@ static void drawCameraSettingsWindow()
         g_editorFov  = 70.0f;
         g_editorNear = 0.1f;
         g_editorFar  = 1000.0f;
-        camMoveSpeed = 1.0f;
+        camMoveSpeed = CAM_SPEED_DEFAULT;
     }
 
     ImGui::End();
+}
+
+// A saved layout from before the Profiler became a default panel may never have
+// placed it. Dock it beside the Inspector, once per start, if it has no dock
+// node. A saved layout that already docked it is left alone.
+// ponytail: a Profiler the user dragged out into a floating window has no dock
+// node either, so it is docked again on the next start. Add a "placed" marker
+// to the ini if that ever annoys.
+static void dockProfilerIfUnplaced(void)
+{
+    static b8 done = false;
+    if (done) return;
+    done = true;
+
+    ImGuiWindowSettings *profiler = ImGui::FindWindowSettingsByID(ImHashStr("Profiler"));
+    if (profiler && profiler->DockId != 0) return;
+
+    ImGuiWindowSettings *inspector = ImGui::FindWindowSettingsByID(ImHashStr("Inspector"));
+    if (!inspector || inspector->DockId == 0)
+    {
+        WARN("Layout: the Inspector has no dock node, so the Profiler is left floating");
+        return;
+    }
+    ImGui::DockBuilderDockWindow("Profiler", inspector->DockId);
+    INFO("Layout: docked the Profiler beside the Inspector");
+}
+
+// Set by View > Reset Layout. Acted on at the start of the next frame, because
+// the dock layout must be rebuilt before the dockspace is drawn.
+static b8 g_resetLayout = false;
+
+// Docks every panel in its default place:
+//
+//   +----------------------------+--------------+-------------+
+//   |                            | Entities     | Inspector   |
+//   |                            | (Scene,      | Profiler    |
+//   |                            |  Runtime)    |             |
+//   |          Viewport          +--------------+-------------+
+//   |                            | Archetypes   | Output      |
+//   |                            | Scene Files  | Build Log   |
+//   |                            | Prefabs      |             |
+//   +----------------------------+--------------+-------------+
+//
+// The viewport gets the most room. The middle column is "what exists",
+// the right column is "the thing I selected" above the logs.
+static void buildDefaultLayout(ImGuiID dockspaceID, ImVec2 size)
+{
+    const f32 RIGHT_WIDTH   = 0.19f;  // share of the whole window
+    const f32 MIDDLE_WIDTH  = 0.26f;  // share of what is left after the right column
+    const f32 TOP_HEIGHT    = 0.50f;  // top panel's share of each side column
+
+    ImGui::DockBuilderRemoveNode(dockspaceID);
+    ImGui::DockBuilderAddNode(dockspaceID, ImGuiDockNodeFlags_DockSpace);
+    ImGui::DockBuilderSetNodeSize(dockspaceID, size);
+
+    ImGuiID centre       = dockspaceID;
+    ImGuiID right        = ImGui::DockBuilderSplitNode(centre, ImGuiDir_Right, RIGHT_WIDTH, nullptr, &centre);
+    ImGuiID middle       = ImGui::DockBuilderSplitNode(centre, ImGuiDir_Right, MIDDLE_WIDTH, nullptr, &centre);
+    ImGuiID rightBottom  = 0;
+    ImGuiID rightTop     = ImGui::DockBuilderSplitNode(right, ImGuiDir_Up, TOP_HEIGHT, nullptr, &rightBottom);
+    ImGuiID middleBottom = 0;
+    ImGuiID middleTop    = ImGui::DockBuilderSplitNode(middle, ImGuiDir_Up, TOP_HEIGHT, nullptr, &middleBottom);
+
+    ImGui::DockBuilderDockWindow("Viewport", centre);
+
+    ImGui::DockBuilderDockWindow("Entities", middleTop);
+
+    ImGui::DockBuilderDockWindow("Scene Files", middleBottom);
+    ImGui::DockBuilderDockWindow("Prefabs", middleBottom);
+    ImGui::DockBuilderDockWindow("Resource Manager", middleBottom);
+    ImGui::DockBuilderDockWindow("Archetypes", middleBottom);
+
+    // The first window docked is the tab shown on start: the Inspector, with the
+    // Profiler beside it. Debug is hidden by default but keeps its place here for
+    // when View > Debug turns it on.
+    ImGui::DockBuilderDockWindow("Inspector", rightTop);
+    ImGui::DockBuilderDockWindow("Profiler", rightTop);
+    ImGui::DockBuilderDockWindow("Debug", rightTop);
+    ImGui::DockBuilderDockWindow("Camera Settings", rightTop);
+    ImGui::DockBuilderDockWindow("Skybox Settings", rightTop);
+
+    ImGui::DockBuilderDockWindow("Build Log", rightBottom);
+    ImGui::DockBuilderDockWindow("Output", rightBottom);
+
+    ImGui::DockBuilderFinish(dockspaceID);
+}
+
+//=====================================================================================================================
+// Editor self-test
+//
+// Runs only when the environment variable DRUID_EDITOR_SELFTEST holds a project
+// folder. It skips the hub, builds a tiny scene (a floor and one Player box),
+// saves a picture of the viewport in edit mode, presses Play, saves another
+// picture, writes the Output log to a file, and exits.
+//
+// It exists so the editor's drawing and play mode can be checked without a
+// person clicking through them. Pictures and log go to the folder named by
+// DRUID_EDITOR_SELFTEST_OUT (default: the current folder).
+
+// Writes tightly packed BGR pixels (bottom row first, as glReadPixels returns them) as a 24-bit .bmp.
+static void selfTestWriteBmp(const c8 *outDir, const c8 *fileName, const u8 *pixels, u32 w, u32 h)
+{
+    c8 path[MAX_PATH_LENGTH];
+    snprintf(path, sizeof(path), "%s/%s", outDir, fileName);
+    FILE *f = fopen(path, "wb");
+    if (!f)
+    {
+        ERROR("selftest: cannot write %s", path);
+        return;
+    }
+
+    // 24-bit BMP: 54-byte header, rows padded to a multiple of 4 bytes.
+    u32 rowBytes  = (w * 3 + 3) & ~3u;
+    u32 fileBytes = 54 + rowBytes * h;
+    u8 header[54] = {'B', 'M'};
+    memcpy(header + 2,  &fileBytes, 4);
+    u32 dataOffset = 54;  memcpy(header + 10, &dataOffset, 4);
+    u32 infoSize   = 40;  memcpy(header + 14, &infoSize, 4);
+    memcpy(header + 18, &w, 4);
+    memcpy(header + 22, &h, 4);
+    u16 planes = 1;       memcpy(header + 26, &planes, 2);
+    u16 bits   = 24;      memcpy(header + 28, &bits, 2);
+    fwrite(header, 1, sizeof(header), f);
+
+    u8 padding[3] = {0, 0, 0};
+    for (u32 y = 0; y < h; y++)
+    {
+        fwrite(pixels + (size_t)y * w * 3, 1, w * 3, f);
+        fwrite(padding, 1, rowBytes - w * 3, f);
+    }
+    fclose(f);
+    INFO("selftest: saved %ux%u picture to %s", w, h, path);
+}
+
+// Saves the viewport picture the Viewport panel shows as a .bmp file.
+static void selfTestSaveViewport(const c8 *outDir, const c8 *fileName)
+{
+    u32 w = finalDisplayFB.width;
+    u32 h = finalDisplayFB.height;
+    if (finalDisplayFB.fbo == 0 || w == 0 || h == 0)
+    {
+        ERROR("selftest: viewport framebuffer is not ready");
+        return;
+    }
+
+    u8 *pixels = (u8 *)malloc((size_t)w * h * 3);
+    if (!pixels)
+    {
+        ERROR("selftest: out of memory for the viewport picture");
+        return;
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, finalDisplayFB.fbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_BGR, GL_UNSIGNED_BYTE, pixels);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+
+    selfTestWriteBmp(outDir, fileName, pixels, w, h);
+    free(pixels);
+}
+
+// A whole-window picture can only be taken after ImGui has drawn, which happens
+// after the panels. So the tick only names the file it wants; render() in
+// main.cpp then calls editorSelfTestCaptureWindow() once the frame is drawn.
+static const c8 *g_selfTestWindowShotName = NULL;
+static const c8 *g_selfTestOutDir         = ".";
+
+void editorSelfTestCaptureWindow(void)
+{
+    if (!g_selfTestWindowShotName) return;
+    const c8 *fileName = g_selfTestWindowShotName;
+    g_selfTestWindowShotName = NULL;
+
+    ImGuiIO &io = ImGui::GetIO();
+    u32 w = (u32)(io.DisplaySize.x * io.DisplayFramebufferScale.x);
+    u32 h = (u32)(io.DisplaySize.y * io.DisplayFramebufferScale.y);
+    if (w == 0 || h == 0)
+    {
+        ERROR("selftest: window has no size");
+        return;
+    }
+
+    u8 *pixels = (u8 *)malloc((size_t)w * h * 3);
+    if (!pixels)
+    {
+        ERROR("selftest: out of memory for the window picture");
+        return;
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glReadBuffer(GL_BACK);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_BGR, GL_UNSIGNED_BYTE, pixels);
+
+    selfTestWriteBmp(g_selfTestOutDir, fileName, pixels, w, h);
+    free(pixels);
+}
+
+static void selfTestSaveLog(const c8 *outDir)
+{
+    c8 path[MAX_PATH_LENGTH];
+    snprintf(path, sizeof(path), "%s/selftest_log.txt", outDir);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    for (u32 i = 0; i < g_consoleCount; i++)
+    {
+        if (consoleLines[i]) fprintf(f, "%s\n", consoleLines[i]);
+    }
+    fclose(f);
+}
+
+// Scrolls the Inspector to a fraction of its length (0 top, 1 bottom), so a tall
+// Inspector can be photographed in parts. Takes effect on the next frame.
+static void selfTestScrollInspector(f32 fraction)
+{
+    ImGuiWindow *window = ImGui::FindWindowByName("Inspector");
+    if (!window) return;
+    ImGui::SetScrollY(window, window->ScrollMax.y * fraction);
+}
+
+// Called once per frame. Does nothing unless the self-test is switched on.
+static void editorSelfTestTick(void)
+{
+    static const c8 *outDir = NULL;
+    static b8  checked = false;
+    static b8  active  = false;
+    static u32 frame   = 0;
+    static u32 playerEntity = NO_ENTITY;
+
+    if (!checked)
+    {
+        checked = true;
+        active  = (getenv("DRUID_EDITOR_SELFTEST") != NULL);
+        outDir  = getenv("DRUID_EDITOR_SELFTEST_OUT");
+        if (!outDir) outDir = ".";
+        g_selfTestOutDir = outDir;
+    }
+    if (!active) return;
+    frame++;
+
+    // Frame numbers leave time for the panels and framebuffers to settle. A
+    // scroll takes effect on the next frame, so its picture is two frames later.
+    const u32 FRAME_BUILD_SCENE    = 30;
+    const u32 FRAME_WHEEL_SCROLL   = 41;   // two notches up: the speed must go up by 1.25 x 1.25
+    const u32 FRAME_WHEEL_LOG      = 44;
+    const u32 FRAME_EDIT_SHOT      = 45;
+    const u32 FRAME_PLAYER_TOP     = 46;   // Inspector shots of the Player: top, middle, bottom
+    const u32 FRAME_PLAYER_MID     = 49;
+    const u32 FRAME_PLAYER_END     = 52;
+    const u32 FRAME_LIGHT_ADD      = 53;   // a light, only so the Inspector can be seen with one
+    const u32 FRAME_LIGHT_TOP      = 55;
+    const u32 FRAME_LIGHT_MID      = 58;
+    const u32 FRAME_LIGHT_END      = 61;
+    const u32 FRAME_LIGHT_REMOVE   = 62;   // gone again, so the play picture is unchanged
+    const u32 FRAME_PROFILER_SHOT  = 64;   // Profiler tab brought forward
+    const u32 FRAME_INSPECTOR_BACK = 65;
+    const u32 FRAME_RUNTIME_IDLE   = 66;   // Entities > Runtime while the game is not running
+    const u32 FRAME_PLAY           = 70;
+    const u32 FRAME_PLAY_SHOT      = 245;  // about 3 seconds of play
+    const u32 FRAME_PLAY_END       = 248;  // Inspector scrolled down to the archetype fields
+    const u32 FRAME_EXIT           = 252;
+
+    if (frame == FRAME_BUILD_SCENE)
+    {
+        // Start from an empty scene, so a scene the project loaded on start-up
+        // does not change the result. In memory only: the self-test never saves.
+        entityCount = 0;
+        sceneArchetype.arena[0].count = 0;
+
+        addSceneFloor();
+        playerEntity = addSceneEntity("Player", "Box", SCENE_COLLIDER_BOX);
+        if (playerEntity != NO_ENTITY)
+        {
+            positions[playerEntity] = {0.0f, 4.0f, 0.0f};
+            if (physicsBodyTypes) physicsBodyTypes[playerEntity] = PHYS_BODY_DYNAMIC;
+            // Mass is left at 0 on purpose: a dynamic body must still fall (bodyCreate gives it 1 kg).
+            if (masses)           masses[playerEntity]           = 0.0f;
+            for (u32 a = 0; a < g_archRegistry.count; a++)
+            {
+                if (strcmp(g_archRegistry.entries[a].name, "Player") == 0)
+                    archetypeIDs[playerEntity] = a;
+            }
+            if (archetypeIDs[playerEntity] == (u32)-1)
+                WARN("selftest: the project has no Player archetype, the box stays a plain entity");
+            syncSceneArchetypeHashesFromIDs();
+
+            // Select the Player so the Inspector shows a full entity.
+            currentInspectorState = ENTITY_VIEW;
+            inspectorEntityID     = playerEntity;
+        }
+        INFO("selftest: scene built, %u entities", entityCount);
+    }
+    // The Inspector shares a tab strip with other panels. Bring it forward for the pictures.
+    if (frame == FRAME_BUILD_SCENE + 1) ImGui::SetWindowFocus("Inspector");
+
+    // Drive the mouse-wheel path of the camera: act as if the pointer is over the
+    // Viewport, then scroll. The speed is logged a few frames later (the wheel
+    // event is applied on the next frame).
+    static f32 speedBeforeWheel = 0.0f;
+    g_selfTestForceViewportHover = (frame >= FRAME_WHEEL_SCROLL - 1 && frame <= FRAME_WHEEL_LOG + 4);
+    if (frame == FRAME_WHEEL_SCROLL)
+    {
+        speedBeforeWheel = camMoveSpeed;
+        ImGui::GetIO().AddMouseWheelEvent(0.0f, 2.0f);
+    }
+    if (frame == FRAME_WHEEL_LOG)
+        INFO("selftest: camera speed %.3f -> %.3f after 2 wheel notches over the Viewport (expected %.3f)",
+             speedBeforeWheel, camMoveSpeed, speedBeforeWheel * CAM_SPEED_STEP * CAM_SPEED_STEP);
+    if (frame == FRAME_EDIT_SHOT) selfTestSaveViewport(outDir, "selftest_edit.bmp");
+
+    // Inspector pictures: the Player, then a light.
+    if (frame == FRAME_PLAYER_TOP)     g_selfTestWindowShotName = "selftest_window_edit.bmp";
+    if (frame == FRAME_PLAYER_TOP + 1) selfTestScrollInspector(0.6f);
+    if (frame == FRAME_PLAYER_MID)     g_selfTestWindowShotName = "selftest_window_edit_mid.bmp";
+    if (frame == FRAME_PLAYER_MID + 1) selfTestScrollInspector(1.0f);
+    if (frame == FRAME_PLAYER_END)     g_selfTestWindowShotName = "selftest_window_edit_end.bmp";
+    if (frame == FRAME_LIGHT_ADD)
+    {
+        addSceneLight();
+        if (entityCount > 0)
+        {
+            currentInspectorState = ENTITY_VIEW;
+            inspectorEntityID     = entityCount - 1;
+        }
+        selfTestScrollInspector(0.0f);
+    }
+    if (frame == FRAME_LIGHT_TOP)      g_selfTestWindowShotName = "selftest_window_light.bmp";
+    if (frame == FRAME_LIGHT_TOP + 1)  selfTestScrollInspector(0.5f);
+    if (frame == FRAME_LIGHT_MID)      g_selfTestWindowShotName = "selftest_window_light_mid.bmp";
+    if (frame == FRAME_LIGHT_MID + 1)  selfTestScrollInspector(1.0f);
+    if (frame == FRAME_LIGHT_END)      g_selfTestWindowShotName = "selftest_window_light_end.bmp";
+    if (frame == FRAME_LIGHT_REMOVE)
+    {
+        if (entityCount > 0) deleteSceneEntity(entityCount - 1);
+        inspectorEntityID = playerEntity;
+        currentInspectorState = ENTITY_VIEW;
+        ImGui::SetWindowFocus("Profiler");
+    }
+    if (frame == FRAME_PROFILER_SHOT) g_selfTestWindowShotName = "selftest_window_profiler.bmp";
+    if (frame == FRAME_INSPECTOR_BACK)
+    {
+        ImGui::SetWindowFocus("Inspector");
+        selfTestScrollInspector(0.0f);
+    }
+    if (frame == FRAME_RUNTIME_IDLE)     g_entitiesTabRequest = ENTITIES_TAB_RUNTIME;
+    if (frame == FRAME_RUNTIME_IDLE + 2) g_selfTestWindowShotName = "selftest_window_runtime_idle.bmp";
+    if (frame == FRAME_RUNTIME_IDLE + 3) g_entitiesTabRequest = ENTITIES_TAB_SCENE;
+    if (frame == FRAME_PLAY)      doBuildAndRun();
+    if (frame > FRAME_PLAY && frame % 30 == 0 && playerEntity != NO_ENTITY && playerEntity < entityCount)
+    {
+        Camera *cam = renderer ? rendererGetCamera(renderer, renderer->activeCamera) : NULL;
+        INFO("selftest: frame %u running=%d player scene pos (%.2f, %.2f, %.2f) cam (%.2f, %.2f, %.2f) renderables=%u bodies=%u",
+             frame, (int)g_gameRunning,
+             positions[playerEntity].x, positions[playerEntity].y, positions[playerEntity].z,
+             cam ? cam->pos.x : 0.0f, cam ? cam->pos.y : 0.0f, cam ? cam->pos.z : 0.0f,
+             renderables ? renderables->liveCount : 0u, bodies ? bodies->liveCount : 0u);
+    }
+    if (frame == FRAME_PLAY_SHOT)
+    {
+        selfTestSaveViewport(outDir, "selftest_play.bmp");
+        g_selfTestWindowShotName = "selftest_window_play.bmp";
+    }
+    if (frame == FRAME_PLAY_SHOT + 1) selfTestScrollInspector(1.0f);
+    if (frame == FRAME_PLAY_END)      g_selfTestWindowShotName = "selftest_window_play_end.bmp";
+    if (frame == FRAME_EXIT)
+    {
+        selfTestSaveLog(outDir);
+        exit(0);
+    }
 }
 
 void drawDockspaceAndPanels()
@@ -7910,6 +8544,17 @@ void drawDockspaceAndPanels()
     ImGui::PopStyleVar(3);
 
     ImGuiID dockspace_id = ImGui::GetID("MainDockSpaceID");
+
+    // Build the default layout when there is no saved one, or when asked to.
+    // This must happen before DockSpace() is called for the frame.
+    ImGuiDockNode *savedLayout = ImGui::DockBuilderGetNode(dockspace_id);
+    if (g_resetLayout || !savedLayout || !savedLayout->IsSplitNode())
+    {
+        g_resetLayout = false;
+        buildDefaultLayout(dockspace_id, viewport->WorkSize);
+    }
+
+    dockProfilerIfUnplaced();   // after the layout exists, before any panel is drawn
     ImGui::DockSpace(dockspace_id, ImVec2(0.0f, 0.0f), dockspace_flags);
 
     // Main menu bar
@@ -7940,8 +8585,23 @@ void drawDockspaceAndPanels()
             ImGui::Separator();
             ImGui::EndMenu();
         }
+        // Everything you can add, in one place.
+        if (ImGui::BeginMenu("Create"))
+        {
+            drawCreateEntityItems();
+            ImGui::Separator();
+            // The designer is a panel, not a popup, so this just brings it forward.
+            if (ImGui::MenuItem("Archetype..."))
+                ImGui::SetWindowFocus("Archetypes");
+            if (ImGui::MenuItem("Scene..."))
+                showNewSceneModal = true;
+            ImGui::EndMenu();
+        }
         if (ImGui::BeginMenu("View"))
         {
+            if (ImGui::MenuItem("Reset Layout"))
+                g_resetLayout = true;
+            ImGui::Separator();
             if (ImGui::MenuItem("Profiler", NULL, showProfiler))
             {
                 showProfiler = !showProfiler;
@@ -7950,7 +8610,7 @@ void drawDockspaceAndPanels()
             {
                 showBuildLog = !showBuildLog;
             }
-            if (ImGui::MenuItem("Scenes", NULL, showScenesPanel))
+            if (ImGui::MenuItem("Scene Files", NULL, showScenesPanel))
             {
                 showScenesPanel = !showScenesPanel;
             }
@@ -7970,8 +8630,8 @@ void drawDockspaceAndPanels()
             {
                 showLightGizmos = !showLightGizmos;
             }
-            if (ImGui::MenuItem("Loaded Entities", NULL, showLoadedEntities))
-                showLoadedEntities = !showLoadedEntities;
+            if (ImGui::MenuItem("Debug", NULL, showDebug))
+                showDebug = !showDebug;
             if (ImGui::MenuItem("Resource Manager", NULL, showResourceManager))
                 showResourceManager = !showResourceManager;
             ImGui::EndMenu();
@@ -8055,57 +8715,24 @@ void drawDockspaceAndPanels()
 
         // run/stop buttons
         ImGui::Separator();
+        // Soft green for Play, soft red for Stop: clear, but not glaring.
         if (!g_gameRunning)
         {
-            if (ImGui::MenuItem("  > Run  "))
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.56f, 0.80f, 0.58f, 1.0f));
+            if (ImGui::MenuItem("  Play (F5)  "))
                 doBuildAndRun();
+            ImGui::PopStyleColor();
         }
         else
         {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.3f, 0.3f, 1.0f));
-            if (ImGui::MenuItem("  [] Stop  "))
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.90f, 0.52f, 0.50f, 1.0f));
+            if (ImGui::MenuItem("  Stop (Shift+F5)  "))
                 doStopGame();
             ImGui::PopStyleColor();
+            ImGui::TextDisabled("  game is running");
         }
 
         ImGui::EndMenuBar();
-    }
-
-    // Build default layout only on first run or if no saved layout loaded
-    static b8 first_time = true;
-    if (first_time)
-    {
-        first_time = false;
-        ImGuiDockNode *existingNode = ImGui::DockBuilderGetNode(dockspace_id);
-        if (!existingNode || !existingNode->IsSplitNode())
-        {
-            ImGui::DockBuilderRemoveNode(dockspace_id);
-            ImGui::DockBuilderAddNode(
-                dockspace_id,
-                dockspace_flags | ImGuiDockNodeFlags_DockSpace);
-            ImGui::DockBuilderSetNodeSize(dockspace_id, viewport->Size);
-
-            ImGuiID dock_main_id = dockspace_id;
-            ImGuiID dock_id_right = ImGui::DockBuilderSplitNode(
-                dock_main_id, ImGuiDir_Right, 0.25f, nullptr, &dock_main_id);
-
-            ImGuiID dock_id_middle = ImGui::DockBuilderSplitNode(
-                dock_main_id, ImGuiDir_Right, 0.20f, nullptr, &dock_main_id);
-            ImGuiID dock_id_prefabs = ImGui::DockBuilderSplitNode(
-                dock_id_middle, ImGuiDir_Up, 0.5f, nullptr, &dock_id_middle);
-
-            ImGuiID dock_id_bottom = ImGui::DockBuilderSplitNode(
-                dock_main_id, ImGuiDir_Down, 0.25f, nullptr, &dock_main_id);
-
-            ImGui::DockBuilderDockWindow("Viewport", dock_main_id);
-            ImGui::DockBuilderDockWindow("Inspector", dock_id_right);
-            ImGui::DockBuilderDockWindow("Scene List", dock_id_prefabs);
-            ImGui::DockBuilderDockWindow("Prefabs", dock_id_middle);
-            ImGui::DockBuilderDockWindow("Scenes", dock_id_middle);
-            ImGui::DockBuilderDockWindow("Profiler", dock_id_bottom);
-            ImGui::DockBuilderDockWindow("Build Log", dock_id_bottom);
-            ImGui::DockBuilderFinish(dockspace_id);
-        }
     }
 
     //--actual docked windows--
@@ -8121,30 +8748,11 @@ void drawDockspaceAndPanels()
     drawCameraSettingsWindow();
     drawBuildLogWindow();
     drawConsoleWindow();
-    drawLoadedEntitiesWindow();
     drawResourceManagerWindow();
     checkForResourceChanges();
 
     // Calculate timestep for physics and game updates
     f32 dt = (f32)(1.0 / (editor->fps > 0.0 ? editor->fps : 60.0));
-
-    // Keep physics archetype registration in sync with editor flags.
-    // Uses cached flag to avoid O(A*R) search every frame.
-    if (physicsWorld)
-    {
-        for (u32 a = 0; a < g_archRegistry.count && a < MAX_ARCHETYPE_SYSTEMS; a++)
-        {
-            if (g_archPhysRegistered[a]) continue;
-            if (!FLAG_CHECK(g_archRegistry.entries[a].flags, ARCH_PHYSICS_BODY))
-                continue;
-
-            Archetype *arch = &g_ecsArchetypes[a];
-            if (!arch->layout) continue;
-
-            physRegisterArchetype(physicsWorld, arch);
-            g_archPhysRegistered[a] = true;
-        }
-    }
 
     // Step the physics world in both edit and game mode (for real-time preview)
     physTick(dt);
@@ -8173,41 +8781,11 @@ void drawDockspaceAndPanels()
         // Sync ECS-updated data (position, rotation, …) back to the scene
         // archetype so the editor renderer draws entities correctly.
         syncEcsToScene();
-
-        // Keep placed Player guide model(s) in sync with gameplay camera.
-        // This is useful when the gameplay controller runs outside the editor ECS
-        // path and still needs a visible third-person proxy in the scene.
-        {
-            i32 playerArchIdx = -1;
-            for (u32 a = 0; a < g_archRegistry.count && a < MAX_ARCHETYPE_SYSTEMS; a++)
-            {
-                if (strcmp(g_archRegistry.entries[a].name, "Player") == 0)
-                {
-                    playerArchIdx = (i32)a;
-                    break;
-                }
-            }
-
-            if (playerArchIdx >= 0 && archetypeIDs && positions && rotations && renderer)
-            {
-                Camera *cam = rendererGetCamera(renderer, renderer->activeCamera);
-                if (cam)
-                {
-                    // Keep in sync with Player.c eye offset.
-                    const f32 eyeHeight = 1.6f;
-                    Vec3 bodyPos = {cam->pos.x, cam->pos.y - eyeHeight, cam->pos.z};
-                    for (u32 id = 0; id < entityCount; id++)
-                    {
-                        if (!isActive[id]) continue;
-                        if ((i32)archetypeIDs[id] != playerArchIdx) continue;
-                        positions[id] = bodyPos;
-                    }
-                }
-            }
-        }
     }
 
     ImGui::End(); // MainDockSpace
+
+    editorSelfTestTick();
 
     // --- Scene menu modals ---
     if (showSaveModal)
@@ -8248,6 +8826,7 @@ void drawDockspaceAndPanels()
             // Sync material data
             sd.materialCount = resources->materialUsed;
             sd.materials     = resources->materialBuffer;
+            editorLendSceneTexRefs(&sd);
 
             if (saveScene(fullPath, &sd))
             {

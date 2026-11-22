@@ -83,6 +83,18 @@ static void stampPrefab(const Prefab *p, Archetype *arch, u32 localIdx, void **f
 
 DAPI u32 prefabSpawn(Archetype *arch, u32 prefabIdx, Vec3 pos)
 {
+    // A prefab stores raw field bytes. For a store-based archetype that would copy
+    // stale Transform / Render / Body ids into the new row, so refuse instead.
+    // ponytail: store-based prefabs are slice 3 (stamp fields, then attach new ids).
+    if (arch && (arch->transformField >= 0 || arch->renderField >= 0 || arch->bodyField >= 0))
+    {
+        ERROR("prefabSpawn: '%s' uses the Transform / Render / Body stores; prefabs for "
+              "store-based archetypes are not supported yet. Spawn the row and call "
+              "archetypeAttachTransform / archetypeAttachRenderable / archetypeAttachBody instead.",
+              arch->layout ? arch->layout->name : "?");
+        return (u32)-1;
+    }
+
     PrefabBucket *b = prefabGetBucket(arch);
     if (!b || prefabIdx >= b->prefabCount) return (u32)-1;
 

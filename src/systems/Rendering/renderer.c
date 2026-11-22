@@ -129,8 +129,6 @@ void rendererBeginFrame(Renderer *r, f32 dt)
     s_lastBoundVAO = 0;
 
     r->time += dt;
-    r->frameVisible = NULL;
-    r->frameVisibleCount = 0;
 
     // push active camera + timing into the core UBO so every shader sees them
     // Also extract frustum planes ONCE per frame (cached in Renderer)
@@ -486,71 +484,6 @@ DAPI void rendererLightingPass(Renderer *r, u32 lightingShader)
 
 
 
-// Cached field binding for rendererDefaultArchetypeRender — avoids per-frame strcmp
-typedef struct
-{
-    StructLayout *layout;  // key: if layout changes, rebind
-    i32 posXIdx, posYIdx, posZIdx;  // SoA position components (f32 each)
-    i32 rotIdx, scaleIdx, modelIdx, aliveIdx;  // combined Vec4/Vec3 fields
-    i32 rotXIdx, rotYIdx, rotZIdx, rotWIdx;    // split rotation components (f32 each)
-    i32 scaleXIdx, scaleYIdx, scaleZIdx;       // split scale components (f32 each)
-    b8  splitRot;    // true when RotationX/Y/Z/W are separate f32 fields
-    b8  splitScale;  // true when ScaleX/Y/Z are separate f32 fields
-} RenderFieldCache;
-
-#define MAX_RENDER_FIELD_CACHES 32
-static RenderFieldCache s_renderFieldCaches[MAX_RENDER_FIELD_CACHES];
-static u32 s_renderFieldCacheCount = 0;
-
-static RenderFieldCache *getRenderFieldCache(StructLayout *layout)
-{
-    // check existing
-    for (u32 i = 0; i < s_renderFieldCacheCount; i++)
-    {
-        if (s_renderFieldCaches[i].layout == layout)
-            return &s_renderFieldCaches[i];
-    }
-
-    // build new
-    if (s_renderFieldCacheCount >= MAX_RENDER_FIELD_CACHES)
-        return NULL;
-
-    RenderFieldCache *c = &s_renderFieldCaches[s_renderFieldCacheCount++];
-    c->layout = layout;
-    c->posXIdx = c->posYIdx = c->posZIdx = -1;
-    c->rotIdx = c->scaleIdx = c->modelIdx = c->aliveIdx = -1;
-    c->rotXIdx = c->rotYIdx = c->rotZIdx = c->rotWIdx = -1;
-    c->scaleXIdx = c->scaleYIdx = c->scaleZIdx = -1;
-    c->splitRot = false;
-    c->splitScale = false;
-
-    for (u32 f = 0; f < layout->count; f++)
-    {
-        const c8 *name = layout->fields[f].name;
-        u32 size = layout->fields[f].size;
-        if      (strcmp(name, "PositionX")  == 0 && size == sizeof(f32))  c->posXIdx   = (i32)f;
-        else if (strcmp(name, "PositionY")  == 0 && size == sizeof(f32))  c->posYIdx   = (i32)f;
-        else if (strcmp(name, "PositionZ")  == 0 && size == sizeof(f32))  c->posZIdx   = (i32)f;
-        else if (strcmp(name, "Rotation")   == 0 && size == sizeof(Vec4)) c->rotIdx    = (i32)f;
-        else if (strcmp(name, "RotationX")  == 0 && size == sizeof(f32))  c->rotXIdx   = (i32)f;
-        else if (strcmp(name, "RotationY")  == 0 && size == sizeof(f32))  c->rotYIdx   = (i32)f;
-        else if (strcmp(name, "RotationZ")  == 0 && size == sizeof(f32))  c->rotZIdx   = (i32)f;
-        else if (strcmp(name, "RotationW")  == 0 && size == sizeof(f32))  c->rotWIdx   = (i32)f;
-        else if (strcmp(name, "Scale")      == 0 && size == sizeof(Vec3)) c->scaleIdx  = (i32)f;
-        else if (strcmp(name, "ScaleX")     == 0 && size == sizeof(f32))  c->scaleXIdx = (i32)f;
-        else if (strcmp(name, "ScaleY")     == 0 && size == sizeof(f32))  c->scaleYIdx = (i32)f;
-        else if (strcmp(name, "ScaleZ")     == 0 && size == sizeof(f32))  c->scaleZIdx = (i32)f;
-        else if (strcmp(name, "ModelID")    == 0 && size == sizeof(u32))  c->modelIdx  = (i32)f;
-        else if (strcmp(name, "Alive")      == 0 && size == sizeof(b8))   c->aliveIdx  = (i32)f;
-    }
-    // Prefer split fields over combined when both exist
-    if (c->rotXIdx >= 0 && c->rotYIdx >= 0 && c->rotZIdx >= 0 && c->rotWIdx >= 0)
-        c->splitRot = true;
-    if (c->scaleXIdx >= 0 && c->scaleYIdx >= 0 && c->scaleZIdx >= 0)
-        c->splitScale = true;
-    return c;
-}
-
 //=====================================================================================================================
 // Frustum culling helpers (Gribb-Hartmann method, column-major VP matrix)
 // vp.m[col][row] — extract planes so that dot(plane, worldPos) >= 0 is inside
@@ -613,517 +546,6 @@ static void drawMeshInstanced(Mesh *mesh, u32 instanceCount)
     g_vertices  += mesh->drawCount * instanceCount;
 }
 
-void rendererDefaultArchetypeRender(Archetype *arch, Renderer *r)
-{
-    if (!arch || !r || !arch->layout || !resources) return;
-
-    RenderFieldCache *fc = getRenderFieldCache(arch->layout);
-    if (!fc) return;
-
-    b8 hasRot   = fc->splitRot   || fc->rotIdx   >= 0;
-    b8 hasScale = fc->splitScale || fc->scaleIdx >= 0;
-    if (fc->posXIdx < 0 || fc->posYIdx < 0 || fc->posZIdx < 0
-        || !hasRot || !hasScale || fc->modelIdx < 0) return;
-    if (arch->activeChunkCount == 0) return;
-
-    u32 shader = r->defaultShader;
-    if (shader == 0) return;
-
-    glUseProgram(shader);
-    profileCountShaderBind();
-    MaterialUniforms matUniforms = getMaterialUniforms(shader);
-
-    // frustum: use cached per-frame extraction from rendererBeginFrame
-    const Frustum *frustum = &r->frustum;
-    b8 hasFrustum = r->hasFrustum;
-
-    // sub-pixel cull: skip entities whose screen-space size < MIN_PIXEL_SIZE
-    // screenDiameter = (2 * worldRadius / distance) * projScale * (screenHeight / 2)
-    //                = worldRadius * projScale * screenHeight / distance
-    // Cull when: worldRadius * pixelFactor < MIN_PIXEL_SIZE * distance
-    // → worldRadius * pixelFactor < MIN_PIXEL_SIZE * distance
-    #define MIN_PIXEL_SIZE 1.5f
-    f32 pixelFactor = 0.0f;
-    f32 camPosX = 0, camPosY = 0, camPosZ = 0;
-    b8  doPixelCull = false;
-    if (hasFrustum && r->activeCamera != (u32)-1)
-    {
-        Camera *cam = (Camera *)bufferGet(&r->cameras, r->activeCamera);
-        if (cam && r->display)
-        {
-            // projection.m[1][1] = 1/tan(fov/2) for perspective projection
-            pixelFactor = cam->projection.m[1][1] * r->display->screenHeight;
-            camPosX = cam->pos.x; camPosY = cam->pos.y; camPosZ = cam->pos.z;
-            doPixelCull = (pixelFactor > 0.0f);
-        }
-    }
-
-    // instanced path (batches entities by model ID into the SSBO)
-    //
-    // SINGLE-PASS design with O(1) model group lookup and per-group index lists.
-    //
-    // Phase A (single pass over all entities):
-    //   Read pos + scale + modelID + alive.  Frustum cull ONCE.  O(1) group lookup
-    //   via modelToGroup[4096].  Append packed (chunk << 20 | index) directly into
-    //   the group's contiguous index list.  No scatter step needed.
-    //
-    // Phase B (iterate only VISIBLE entities, per group):
-    //   Walk each group's index list, read rot/pos/scale, compute fused TRS matrix,
-    //   write sequentially to SSBO.  Only visible entities are touched.
-    //
-    // Savings at 1M entities, ~44 models:
-    //   - One pass instead of two: eliminates ~1M redundant field reads + frustum tests
-    //   - O(1) group lookup vs O(44) linear scan = ~44M comparisons eliminated
-    //   - No scatter step: indices land in per-group order during Phase A
-    //   - Fused TRS: one combined matrix write instead of 3 separate Mat4 ops
-    //   - Single heap allocation instead of three
-    InstanceBuffer *ibuf = NULL;
-    u32 ibSlot = r->defaultIBuffer;
-    if (ibSlot != (u32)-1 && bufferIsOccupied(&r->instanceBuffers, ibSlot))
-        ibuf = (InstanceBuffer *)bufferGet(&r->instanceBuffers, ibSlot);
-
-    // Cache uniform locations per shader to avoid per-frame driver queries
-    static u32 s_cachedShader = 0;
-    static i32 s_modelBaseLoc = -1;
-    static i32 s_modelIndexLoc = -1;
-    if (shader != s_cachedShader)
-    {
-        s_cachedShader   = shader;
-        s_modelBaseLoc   = glGetUniformLocation(shader, "u_modelBaseIndex");
-        s_modelIndexLoc  = glGetUniformLocation(shader, "u_modelIndex");
-    }
-    i32 modelBaseLoc = s_modelBaseLoc;
-    b8  canInstance  = ibuf && ibuf->ready && modelBaseLoc != -1;
-
-    // One-shot diagnostic: print instancing state on first call
-    {
-    }
-
-    if (canInstance)
-    {
-        // Bind the current write buffer's SSBO to slot 1 (matches layout binding in shader)
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, ibuf->buffer[ibuf->writeIdx]);
-
-        #define MAX_INST_GROUPS   256
-        #define MODEL_LUT_SIZE   4096
-
-        // Direct-index lookup: modelID -> group index.  O(1) instead of O(g) scan.
-        // 0xFFFF = "not yet assigned a group".  Supports model IDs up to 4095.
-        u16 modelToGroup[MODEL_LUT_SIZE];
-        memset(modelToGroup, 0xFF, sizeof(modelToGroup));
-
-        u32 uniqueModels[MAX_INST_GROUPS];
-        u32 groupCounts [MAX_INST_GROUPS];
-        u32 numGroups = 0;
-
-        u32 maxAvail = ibuf->capacity - ibuf->count;
-
-        // Single allocation for per-group index lists.
-        // Each visible entity stores a packed u32: (chunk_index << 20) | entity_index.
-        // Groups share this flat buffer — groupStarts[g] points to the start of group g's
-        // region, filled during Phase A.  No post-pass scatter needed.
-        static u32 *groupIndices = NULL;
-        static u32  groupIndicesCap = 0;
-        if (groupIndicesCap < maxAvail)
-        {
-            free(groupIndices);
-            groupIndices = (u32 *)malloc(maxAvail * sizeof(u32));
-            groupIndicesCap = groupIndices ? maxAvail : 0;
-        }
-        if (!groupIndices)
-        {
-            canInstance = false;
-            goto per_entity_fallback;
-        }
-
-        u32 totalVisible = 0;
-        b8  overflow = false;
-
-        // Pre-compute total entity count and allocate flat visibility buffer
-        // so physics can read frustum cull results via renderer->frameVisible
-        u32 totalEntityCount = 0;
-        for (u32 ch = 0; ch < arch->activeChunkCount; ch++)
-            totalEntityCount += arch->arena[ch].count;
-        if (totalEntityCount > 0)
-        {
-            r->frameVisible = (b8 *)frameAlloc(totalEntityCount * sizeof(b8));
-            r->frameVisibleCount = totalEntityCount;
-        }
-        u32 visOffset = 0;
-
-        // --- Phase A: two-step visibility + grouping ---
-        //
-        // Step 1 (OpenMP parallel): frustum cull + alive check → write per-entity
-        //         visibility byte.  Each thread reads pos/scale/modelID/alive (read-only)
-        //         and writes only to its own visibility[i].  Zero shared state.
-        //
-        // Step 2 (sequential): iterate visible entities, assign groups via modelToGroup
-        //         LUT, build packed index + group tag arrays.
-        //
-        // Splitting lets the expensive frustum math scale across all cores while the
-        // cheap grouping pass stays lock-free and branch-predictable.
-
-        static u8  *entityGroupTag = NULL;
-        static u32  entityGroupTagCap = 0;
-        if (entityGroupTagCap < maxAvail)
-        {
-            free(entityGroupTag);
-            entityGroupTag = (u8 *)malloc(maxAvail * sizeof(u8));
-            entityGroupTagCap = entityGroupTag ? maxAvail : 0;
-        }
-        if (!entityGroupTag)
-        {
-            canInstance = false;
-            goto per_entity_fallback;
-        }
-
-        // --- Step 1: parallel frustum cull per chunk ---
-        for (u32 ch = 0; ch < arch->activeChunkCount; ch++)
-        {
-            void **fields = getArchetypeFields(arch, ch);
-            if (!fields) continue;
-            u32 count = arch->arena[ch].count;
-            if (count == 0) continue;
-
-            f32  *posX  = (f32  *)fields[fc->posXIdx];
-            f32  *posY  = (f32  *)fields[fc->posYIdx];
-            f32  *posZ  = (f32  *)fields[fc->posZIdx];
-            Vec3 *scales = fc->splitScale ? NULL : (Vec3 *)fields[fc->scaleIdx];
-            f32  *sclX   = fc->splitScale ? (f32 *)fields[fc->scaleXIdx] : NULL;
-            f32  *sclY   = fc->splitScale ? (f32 *)fields[fc->scaleYIdx] : NULL;
-            f32  *sclZ   = fc->splitScale ? (f32 *)fields[fc->scaleZIdx] : NULL;
-            u32  *mids   = (u32  *)fields[fc->modelIdx];
-            b8   *alive  = (fc->aliveIdx >= 0) ? (b8 *)fields[fc->aliveIdx] : NULL;
-
-            // Per-entity visibility: 0 = culled, 1 = visible (reuse alive array space? no — write separate)
-            // Use a static buffer sized to max chunk capacity
-            static b8  *visBuf = NULL;
-            static u32  visBufCap = 0;
-            if (visBufCap < count)
-            {
-                free(visBuf);
-                visBuf = (b8 *)malloc(count * sizeof(b8));
-                visBufCap = visBuf ? count : 0;
-            }
-            if (!visBuf) { canInstance = false; goto per_entity_fallback; }
-
-            const u32 modelUsed = resources->modelUsed;
-            const Model *modelBuf = resources->modelBuffer;
-            const b8 doFrustum = hasFrustum;
-            const b8 doSplitScale = fc->splitScale;
-
-            // Parallel frustum + sub-pixel cull: each thread writes visBuf[i] independently
-            const b8 _doPixelCull = doPixelCull;
-            const f32 _pixelFactor = pixelFactor;
-            const f32 _camPX = camPosX, _camPY = camPosY, _camPZ = camPosZ;
-
-            #pragma omp parallel for schedule(static) if(count > 50000)
-            for (i32 i = 0; i < (i32)count; i++)
-            {
-                if (alive && !alive[i]) { visBuf[i] = false; continue; }
-                u32 mid = mids[i];
-                if (mid == (u32)-1 || mid >= modelUsed || mid >= MODEL_LUT_SIZE) { visBuf[i] = false; continue; }
-
-                f32 sx = doSplitScale ? sclX[i] : scales[i].x;
-                f32 sy = doSplitScale ? sclY[i] : scales[i].y;
-                f32 sz = doSplitScale ? sclZ[i] : scales[i].z;
-                f32 rad = sx; if (sy > rad) rad = sy; if (sz > rad) rad = sz;
-                f32 br = modelBuf[mid].boundingRadius;
-                if (br > 0.0f) rad *= br;
-
-                if (doFrustum)
-                {
-                    if (!frustumTestSphere(frustum, posX[i], posY[i], posZ[i], rad)) { visBuf[i] = false; continue; }
-                }
-
-                // Sub-pixel cull: if projected screen size < MIN_PIXEL_SIZE pixels, skip
-                // screenDiam ≈ rad * pixelFactor / distance
-                // Cull when: rad * pixelFactor < MIN_PIXEL_SIZE * distance
-                if (_doPixelCull)
-                {
-                    f32 dx = posX[i] - _camPX, dy = posY[i] - _camPY, dz = posZ[i] - _camPZ;
-                    f32 distSq = dx*dx + dy*dy + dz*dz;
-                    f32 thresh = MIN_PIXEL_SIZE * MIN_PIXEL_SIZE;
-                    // Compare: (rad * pixelFactor)^2 < thresh * distSq  (avoid sqrt)
-                    f32 rpf = rad * _pixelFactor;
-                    if (rpf * rpf < thresh * distSq) { visBuf[i] = false; continue; }
-                }
-
-                visBuf[i] = true;
-            }
-
-            // Persist per-chunk visibility into flat buffer for physics LOD
-            if (r->frameVisible && visOffset + count <= r->frameVisibleCount)
-            {
-                memcpy(r->frameVisible + visOffset, visBuf, count * sizeof(b8));
-                visOffset += count;
-            }
-
-            // --- Step 2: sequential grouping of visible entities ---
-            for (u32 i = 0; i < count; i++)
-            {
-                if (!visBuf[i]) continue;
-                u32 mid = mids[i];
-
-                // O(1) group lookup via direct-index table
-                u16 g16 = modelToGroup[mid];
-                if (g16 == 0xFFFF)
-                {
-                    if (numGroups >= MAX_INST_GROUPS) continue;
-                    g16 = (u16)numGroups;
-                    modelToGroup[mid] = g16;
-                    uniqueModels[numGroups] = mid;
-                    groupCounts[numGroups]  = 0;
-                    numGroups++;
-                }
-
-                if (totalVisible >= maxAvail) { overflow = true; break; }
-
-                groupIndices[totalVisible] = (ch << 20) | i;
-                entityGroupTag[totalVisible] = (u8)g16;
-                groupCounts[g16]++;
-                totalVisible++;
-            }
-            if (overflow) break;
-        }
-
-        if (overflow)
-        {
-            canInstance = false;
-            goto per_entity_fallback;
-        }
-        if (totalVisible == 0)
-        {
-            glUniform1i(modelBaseLoc, -1);
-            return;
-        }
-
-        // --- Compute contiguous SSBO base offsets from exact group counts ---
-        u32 groupBases[MAX_INST_GROUPS];
-        u32 groupWriteOff[MAX_INST_GROUPS];   // per-group write cursor into sortedBuf
-        {
-            u32 ssboOff = ibuf->count;
-            u32 sortOff = 0;
-            for (u32 g = 0; g < numGroups; g++)
-            {
-                groupBases[g]    = ssboOff;
-                groupWriteOff[g] = sortOff;
-                ssboOff += groupCounts[g];
-                sortOff += groupCounts[g];
-            }
-        }
-
-        // --- Scatter packed indices into per-group contiguous order ---
-        // This is a lightweight O(V) pass over visible entities only (NOT all 1M).
-        // Each entry is 4 bytes; groups end up contiguous for sequential SSBO writes.
-        static u32 *sortedBuf = NULL;
-        static u32  sortedBufCap = 0;
-        if (sortedBufCap < maxAvail)
-        {
-            free(sortedBuf);
-            sortedBuf = (u32 *)malloc(maxAvail * sizeof(u32));
-            sortedBufCap = sortedBuf ? maxAvail : 0;
-        }
-        if (!sortedBuf)
-        {
-            canInstance = false;
-            goto per_entity_fallback;
-        }
-
-        for (u32 j = 0; j < totalVisible; j++)
-        {
-            u8 g = entityGroupTag[j];
-            sortedBuf[groupWriteOff[g]++] = groupIndices[j];
-        }
-
-        // --- Phase B: write fused TRS transforms to SSBO (multithreaded) ---
-        //
-        // Flat parallel loop over ALL visible entities.  sortedBuf is already
-        // arranged in per-group contiguous order and SSBO indices are sequential
-        // (ibuf->count + j), so each thread writes to its own disjoint region —
-        // no synchronisation needed.
-        //
-        // Each thread caches lastChunk locally to avoid redundant
-        // getArchetypeFields calls when consecutive sorted entities share a chunk.
-        {
-            Mat4 *ssboFlat = &ibuf->data[ibuf->count];
-            const i32 splitRot   = fc->splitRot;
-            const i32 splitScale = fc->splitScale;
-            const i32 piX = fc->posXIdx,  piY = fc->posYIdx,  piZ = fc->posZIdx;
-            const i32 siX = fc->scaleXIdx, siY = fc->scaleYIdx, siZ = fc->scaleZIdx;
-            const i32 siV = fc->scaleIdx;
-            const i32 riX = fc->rotXIdx, riY = fc->rotYIdx, riZ = fc->rotZIdx, riW = fc->rotWIdx;
-            const i32 riV = fc->rotIdx;
-
-            #pragma omp parallel if(totalVisible > 50000)
-            {
-                u32 myLastChunk = (u32)-1;
-                void **myFields = NULL;
-
-                #pragma omp for schedule(static)
-                for (i32 j = 0; j < (i32)totalVisible; j++)
-                {
-                    u32 packed = sortedBuf[j];
-                    u32 ch = packed >> 20;
-                    u32 ei = packed & 0xFFFFF;
-
-                    if (ch != myLastChunk) { myFields = getArchetypeFields(arch, ch); myLastChunk = ch; }
-
-                    f32 px = ((f32 *)myFields[piX])[ei];
-                    f32 py = ((f32 *)myFields[piY])[ei];
-                    f32 pz = ((f32 *)myFields[piZ])[ei];
-
-                    f32 sx, sy, sz;
-                    if (splitScale) {
-                        sx = ((f32 *)myFields[siX])[ei];
-                        sy = ((f32 *)myFields[siY])[ei];
-                        sz = ((f32 *)myFields[siZ])[ei];
-                    } else {
-                        Vec3 s = ((Vec3 *)myFields[siV])[ei];
-                        sx = s.x; sy = s.y; sz = s.z;
-                    }
-
-                    f32 qx, qy, qz, qw;
-                    if (splitRot) {
-                        qx = ((f32 *)myFields[riX])[ei];
-                        qy = ((f32 *)myFields[riY])[ei];
-                        qz = ((f32 *)myFields[riZ])[ei];
-                        qw = ((f32 *)myFields[riW])[ei];
-                    } else {
-                        Vec4 q = ((Vec4 *)myFields[riV])[ei];
-                        qx = q.x; qy = q.y; qz = q.z; qw = q.w;
-                    }
-
-                    // Fused TRS model matrix — T * R * S in one shot.
-                    f32 xx = qx*qx, xy = qx*qy, xz = qx*qz, xw = qx*qw;
-                    f32 yy = qy*qy, yz = qy*qz, yw = qy*qw;
-                    f32 zz = qz*qz, zw = qz*qw;
-
-                    f32 r00 = 1.0f - 2.0f*(yy+zz), r01 = 2.0f*(xy-zw), r02 = 2.0f*(xz+yw);
-                    f32 r10 = 2.0f*(xy+zw), r11 = 1.0f - 2.0f*(xx+zz), r12 = 2.0f*(yz-xw);
-                    f32 r20 = 2.0f*(xz-yw), r21 = 2.0f*(yz+xw), r22 = 1.0f - 2.0f*(xx+yy);
-
-                    Mat4 *dst = &ssboFlat[j];
-                    dst->m[0][0] = r00*sx; dst->m[0][1] = r10*sx; dst->m[0][2] = r20*sx; dst->m[0][3] = 0.0f;
-                    dst->m[1][0] = r01*sy; dst->m[1][1] = r11*sy; dst->m[1][2] = r21*sy; dst->m[1][3] = 0.0f;
-                    dst->m[2][0] = r02*sz; dst->m[2][1] = r12*sz; dst->m[2][2] = r22*sz; dst->m[2][3] = 0.0f;
-                    dst->m[3][0] = px;     dst->m[3][1] = py;     dst->m[3][2] = pz;     dst->m[3][3] = 1.0f;
-                }
-            }
-        }
-
-        // Flush the written SSBO range so the GPU sees the new data.
-        // glFlushMappedBufferRange + draw submission ordering is sufficient for
-        // persistent-mapped buffers — no explicit glMemoryBarrier needed.
-        instanceBufferFlushRange(ibuf, ibuf->count, totalVisible);
-
-        ibuf->count += totalVisible;
-
-        // --- Draw pass: one instanced draw call per mesh per unique model ---
-        for (u32 g = 0; g < numGroups; g++)
-        {
-            if (groupCounts[g] == 0) continue;
-            u32 mid = uniqueModels[g];
-            if (mid >= resources->modelUsed) continue;
-            Model *model = &resources->modelBuffer[mid];
-            glUniform1i(modelBaseLoc, (i32)groupBases[g]);
-            for (u32 m = 0; m < model->meshCount; m++)
-            {
-                u32 mi = model->meshIndices[m];
-                if (mi >= resources->meshUsed) continue;
-                Mesh *mesh = &resources->meshBuffer[mi];
-                if (!mesh || mesh->vao == 0) continue;
-                u32 matIdx = model->materialIndices[m];
-                if (matIdx < resources->materialUsed)
-                    updateMaterial(&resources->materialBuffer[matIdx], &matUniforms);
-                drawMeshInstanced(mesh, groupCounts[g]);
-            }
-        }
-        // Reset to single-draw mode for subsequent non-instanced calls
-        glUniform1i(modelBaseLoc, -1);
-
-        // Place a fence so the next frame's instanceBufferAdvance() knows when the
-        // GPU has finished reading this buffer.  The fence is stored per-buffer-slot
-        // and checked before overwriting.
-        if (ibuf->fences[ibuf->writeIdx])
-            glDeleteSync((GLsync)ibuf->fences[ibuf->writeIdx]);
-        ibuf->fences[ibuf->writeIdx] = (void *)glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-
-        return;
-        #undef MAX_INST_GROUPS
-        #undef MODEL_LUT_SIZE
-    }
-
-per_entity_fallback:;
-    // per-entity fallback (no instancing shader or SSBO overflow)
-    // Still applies frustum culling.
-    if (modelBaseLoc != -1) glUniform1i(modelBaseLoc, -1);
-    i32 modelIndexLoc = s_modelIndexLoc;  // use cached location
-    b8 useSSBO = (r->modelSSBO != NULL) && (modelIndexLoc != -1);
-
-    for (u32 ch = 0; ch < arch->activeChunkCount; ch++)
-    {
-        void **fields = getArchetypeFields(arch, ch);
-        if (!fields) continue;
-        u32 count = arch->arena[ch].count;
-        if (count == 0) continue;
-
-        f32  *posX    = (f32  *)fields[fc->posXIdx];
-        f32  *posY    = (f32  *)fields[fc->posYIdx];
-        f32  *posZ    = (f32  *)fields[fc->posZIdx];
-        Vec4 *rotations = fc->splitRot   ? NULL : (Vec4 *)fields[fc->rotIdx];
-        f32  *rotXa     = fc->splitRot   ? (f32 *)fields[fc->rotXIdx] : NULL;
-        f32  *rotYa     = fc->splitRot   ? (f32 *)fields[fc->rotYIdx] : NULL;
-        f32  *rotZa     = fc->splitRot   ? (f32 *)fields[fc->rotZIdx] : NULL;
-        f32  *rotWa     = fc->splitRot   ? (f32 *)fields[fc->rotWIdx] : NULL;
-        Vec3 *scales    = fc->splitScale ? NULL : (Vec3 *)fields[fc->scaleIdx];
-        f32  *sclXa     = fc->splitScale ? (f32 *)fields[fc->scaleXIdx] : NULL;
-        f32  *sclYa     = fc->splitScale ? (f32 *)fields[fc->scaleYIdx] : NULL;
-        f32  *sclZa     = fc->splitScale ? (f32 *)fields[fc->scaleZIdx] : NULL;
-        u32  *modelIDs  = (u32  *)fields[fc->modelIdx];
-        b8   *alive     = (fc->aliveIdx >= 0) ? (b8 *)fields[fc->aliveIdx] : NULL;
-
-        for (u32 i = 0; i < count; i++)
-        {
-            if (alive && !alive[i]) continue;
-            u32 mid = modelIDs[i];
-            if (mid == (u32)-1 || mid >= resources->modelUsed) continue;
-
-            Vec4 rot = fc->splitRot   ? (Vec4){rotXa[i], rotYa[i], rotZa[i], rotWa[i]} : rotations[i];
-            Vec3 scl = fc->splitScale ? (Vec3){sclXa[i], sclYa[i], sclZa[i]}           : scales[i];
-            Model *model = &resources->modelBuffer[mid];
-            {
-                f32 rad = scl.x; if (scl.y > rad) rad = scl.y; if (scl.z > rad) rad = scl.z;
-                f32 br = model->boundingRadius;
-                if (br > 0.0f) rad *= br;
-                if (hasFrustum && !frustumTestSphere(frustum, posX[i], posY[i], posZ[i], rad)) continue;
-                if (doPixelCull)
-                {
-                    f32 dx = posX[i] - camPosX, dy = posY[i] - camPosY, dz = posZ[i] - camPosZ;
-                    f32 distSq = dx*dx + dy*dy + dz*dz;
-                    f32 rpf = rad * pixelFactor;
-                    if (rpf * rpf < MIN_PIXEL_SIZE * MIN_PIXEL_SIZE * distSq) continue;
-                }
-            }
-            Transform t = { {posX[i], posY[i], posZ[i]}, rot, scl };
-            if (useSSBO) { u32 si = modelSSBOWrite(r->modelSSBO, &t); if (si != (u32)-1) glUniform1i(modelIndexLoc, (i32)si); else updateShaderModel(shader, t); }
-            else updateShaderModel(shader, t);
-
-            for (u32 m = 0; m < model->meshCount; m++)
-            {
-                u32 mi = model->meshIndices[m];
-                if (mi >= resources->meshUsed) continue;
-                Mesh *mesh = &resources->meshBuffer[mi];
-                if (!mesh || mesh->vao == 0) continue;
-                u32 matIdx = model->materialIndices[m];
-                if (matIdx < resources->materialUsed)
-                    updateMaterial(&resources->materialBuffer[matIdx], &matUniforms);
-                drawMesh(mesh);
-            }
-        }
-    }
-}
-
 //=====================================================================================================================
 // Direct instanced mesh submission
 // rendererSubmitInstance — queue one entity; rendererFlushInstancedModels — batch draw all queued
@@ -1179,7 +601,7 @@ void rendererFlushInstancedModels(Renderer *r)
     InstanceBuffer *ibuf = (InstanceBuffer *)bufferGet(&r->instanceBuffers, ibSlot);
     if (!ibuf || !ibuf->ready) { s_submitGroupCount = 0; s_submitTotal = 0; return; }
 
-    // Use cached uniform location (populated in rendererDefaultArchetypeRender)
+    // Cache the uniform location per shader to avoid per-frame driver queries
     static u32 s_cachedFlushShader = 0;
     static i32 s_flushModelBaseLoc = -1;
     if (shader != s_cachedFlushShader)
@@ -1266,8 +688,8 @@ void rendererFlushInstancedModels(Renderer *r)
 
                 // Update material for this mesh (deferred until dispatch if needed)
                 u32 matIdx = model->materialIndices[m];
-                if (matIdx < resources->materialUsed)
-                    updateMaterial(&resources->materialBuffer[matIdx], &matUniforms);
+                Material *meshMaterial = (matIdx < resources->materialUsed) ? &resources->materialBuffer[matIdx] : NULL;
+                updateMaterial(meshMaterial, &matUniforms);
             }
         }
 
@@ -1293,8 +715,8 @@ void rendererFlushInstancedModels(Renderer *r)
                 Mesh *mesh = &resources->meshBuffer[mi];
                 if (!mesh || mesh->vao == 0) continue;
                 u32 matIdx = model->materialIndices[m];
-                if (matIdx < resources->materialUsed)
-                    updateMaterial(&resources->materialBuffer[matIdx], &matUniforms);
+                Material *meshMaterial = (matIdx < resources->materialUsed) ? &resources->materialBuffer[matIdx] : NULL;
+                updateMaterial(meshMaterial, &matUniforms);
                 drawMeshInstanced(mesh, cnt);
             }
         }
@@ -1309,6 +731,245 @@ void rendererFlushInstancedModels(Renderer *r)
 
     s_submitGroupCount = 0;
     s_submitTotal = 0;
+}
+
+//=====================================================================================================================
+// Renderable store draw
+//
+// Draws the renderable store (renderables.c) with its own simple path instead of
+// rendererSubmitInstance / rendererFlushInstancedModels, whose known bugs (last-wins
+// material on the indirect path, double-added base, missing fence) are listed in
+// docs/docs/critique/renderer.md.
+
+#define RENDER_MAX_DRAW_GROUPS 256   // distinct (model, material) pairs drawn per frame
+
+typedef struct
+{
+    u32 modelID;
+    u32 materialID;   // RENDER_MATERIAL_FROM_MODEL, or one material for every mesh
+    u32 count;        // visible renderables in this group
+    u32 base;         // first instance-buffer slot of this group
+    u32 cursor;       // next instance-buffer slot to write
+} RenderDrawGroup;
+
+// Renderables skipped this frame, by reason.
+typedef struct
+{
+    u32 badModel;         // model id not loaded
+    u32 staleTransform;   // the transform it points at was destroyed
+    u32 groupOverflow;    // more than RENDER_MAX_DRAW_GROUPS (model, material) pairs
+} RenderSkipCounts;
+
+static RenderSkipCounts s_lastRenderSkips;
+
+// WARN when the skip counts change: the frame a problem starts, and again when it
+// grows or shrinks. Never silent, and a steady problem does not print every frame.
+static void reportRenderableSkips(RenderSkipCounts skips)
+{
+    b8 changed = skips.badModel       != s_lastRenderSkips.badModel
+              || skips.staleTransform != s_lastRenderSkips.staleTransform
+              || skips.groupOverflow  != s_lastRenderSkips.groupOverflow;
+    s_lastRenderSkips = skips;
+    if (!changed) return;
+    if (skips.badModel == 0 && skips.staleTransform == 0 && skips.groupOverflow == 0) return;
+
+    WARN("rendererDrawRenderables: not drawn: %u with an unloaded model, %u with a destroyed "
+         "transform, %u over the %u (model, material) group limit",
+         skips.badModel, skips.staleTransform, skips.groupOverflow, RENDER_MAX_DRAW_GROUPS);
+}
+
+static Transform transformAtSlot(u32 t)
+{
+    Transform out;
+    out.pos   = (Vec3){transforms->posX[t], transforms->posY[t], transforms->posZ[t]};
+    out.rot   = transforms->rotation[t];
+    out.scale = transforms->scale[t];
+    return out;
+}
+
+// Sphere test: largest scale axis times the model's bounding radius (radius 1 when
+// the model has none).
+static b8 renderableInFrustum(const Frustum *frustum, const Model *model, u32 t)
+{
+    Vec3 s = transforms->scale[t];
+    f32 radius = fabsf(s.x);
+    if (fabsf(s.y) > radius) radius = fabsf(s.y);
+    if (fabsf(s.z) > radius) radius = fabsf(s.z);
+    if (model->boundingRadius > 0.0f) radius *= model->boundingRadius;
+    return frustumTestSphere(frustum, transforms->posX[t], transforms->posY[t], transforms->posZ[t], radius);
+}
+
+// Group index for (model, material), adding a new group if needed. -1 when full.
+static i32 findOrAddDrawGroup(RenderDrawGroup *groups, u32 *groupCount, u32 modelID, u32 materialID)
+{
+    // ponytail: linear scan per renderable, O(visible x groups). Add a model id ->
+    // group lookup table if many distinct models show up.
+    for (u32 g = 0; g < *groupCount; g++)
+    {
+        if (groups[g].modelID == modelID && groups[g].materialID == materialID)
+            return (i32)g;
+    }
+    if (*groupCount >= RENDER_MAX_DRAW_GROUPS) return -1;
+
+    u32 g = (*groupCount)++;
+    groups[g].modelID    = modelID;
+    groups[g].materialID = materialID;
+    groups[g].count      = 0;
+    groups[g].base       = 0;
+    groups[g].cursor     = 0;
+    return (i32)g;
+}
+
+// Draw every mesh of the model with its own material (or the override).
+// instanceCount 0 means one plain draw using the 'model' uniform.
+static void drawRenderableModel(const Model *model, u32 materialID, MaterialUniforms *unis,
+                                u32 instanceCount)
+{
+    for (u32 m = 0; m < model->meshCount; m++)
+    {
+        u32 meshIndex = model->meshIndices[m];
+        if (meshIndex >= resources->meshUsed) continue;
+        Mesh *mesh = &resources->meshBuffer[meshIndex];
+        if (mesh->vao == 0) continue;
+
+        u32 matIdx = model->materialIndices[m];
+        if (materialID != RENDER_MATERIAL_FROM_MODEL) matIdx = materialID;
+        // No material: NULL draws plain white instead of reusing the last one bound.
+        Material *material = (matIdx < resources->materialUsed) ? &resources->materialBuffer[matIdx] : NULL;
+        updateMaterial(material, unis);
+
+        if (instanceCount > 0) drawMeshInstanced(mesh, instanceCount);
+        else                   drawMesh(mesh);
+    }
+}
+
+// One instanced draw per mesh per group. Each group's matrices sit in one run of
+// the instance buffer, after whatever was written earlier this frame.
+static void drawRenderablesInstanced(InstanceBuffer *ibuf, i32 modelBaseLoc, MaterialUniforms *unis,
+                                     RenderDrawGroup *groups, u32 groupCount,
+                                     const u32 *visibleSlots, const u16 *visibleGroup, u32 visibleCount)
+{
+    u32 next = ibuf->count;
+    for (u32 g = 0; g < groupCount; g++)
+    {
+        groups[g].base   = next;
+        groups[g].cursor = next;
+        next += groups[g].count;
+    }
+
+    for (u32 v = 0; v < visibleCount; v++)
+    {
+        RenderDrawGroup *group = &groups[visibleGroup[v]];
+        u32 t = transformIndex(renderables->transform[visibleSlots[v]]);
+        Transform tr = transformAtSlot(t);
+        ibuf->data[group->cursor++] = getModel(&tr);
+    }
+    instanceBufferFlushRange(ibuf, ibuf->count, visibleCount);
+    ibuf->count += visibleCount;
+
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, ibuf->buffer[ibuf->writeIdx]);
+    for (u32 g = 0; g < groupCount; g++)
+    {
+        const Model *model = &resources->modelBuffer[groups[g].modelID];
+        glUniform1i(modelBaseLoc, (i32)groups[g].base);
+        drawRenderableModel(model, groups[g].materialID, unis, groups[g].count);
+    }
+    glUniform1i(modelBaseLoc, -1);
+
+    // Next frame's instanceBufferAdvance waits on this before overwriting the buffer.
+    if (ibuf->fences[ibuf->writeIdx])
+        glDeleteSync((GLsync)ibuf->fences[ibuf->writeIdx]);
+    ibuf->fences[ibuf->writeIdx] = (void *)glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+}
+
+// One draw per renderable. Used when the shader has no u_modelBaseIndex or the
+// instance buffer is missing or full. Correct, just more draw calls.
+static void drawRenderablesOneByOne(u32 shader, i32 modelBaseLoc, MaterialUniforms *unis,
+                                    const u32 *visibleSlots, u32 visibleCount)
+{
+    if (modelBaseLoc != -1) glUniform1i(modelBaseLoc, -1);
+    for (u32 v = 0; v < visibleCount; v++)
+    {
+        u32 slot = visibleSlots[v];
+        Transform tr = transformAtSlot(transformIndex(renderables->transform[slot]));
+        updateShaderModel(shader, tr);
+        drawRenderableModel(&resources->modelBuffer[renderables->modelID[slot]],
+                            renderables->materialID[slot], unis, 0);
+    }
+    s_lastBoundVAO = 0;     // drawMesh bound VAOs behind the cache's back
+}
+
+void rendererDrawRenderables(Renderer *r)
+{
+    if (!r || !resources)
+    {
+        ERROR("rendererDrawRenderables: NULL renderer or no resource manager");
+        return;
+    }
+    if (!renderables || renderables->liveCount == 0) return;   // nothing to draw
+
+    u32 shader = r->defaultShader;
+    if (shader == 0)
+    {
+        static b8 s_reportedNoShader = false;
+        if (!s_reportedNoShader)
+            ERROR("rendererDrawRenderables: renderer has no default shader; renderables are not drawn");
+        s_reportedNoShader = true;
+        return;
+    }
+
+    RenderableStore *rs = renderables;
+    u32 *visibleSlots = (u32 *)frameAlloc(sizeof(u32) * rs->liveCount);
+    u16 *visibleGroup = (u16 *)frameAlloc(sizeof(u16) * rs->liveCount);
+    if (!visibleSlots || !visibleGroup) return;    // frameAlloc logged the ERROR
+
+    // Pass 1: pick what to draw and group it by (model, material).
+    RenderDrawGroup  groups[RENDER_MAX_DRAW_GROUPS];
+    u32              groupCount   = 0;
+    u32              visibleCount = 0;
+    RenderSkipCounts skips        = {0, 0, 0};
+    for (u32 slot = 0; slot < rs->highWater; slot++)
+    {
+        if (!rs->alive[slot] || !rs->visible[slot]) continue;
+
+        u32 modelID = rs->modelID[slot];
+        if (modelID >= resources->modelUsed) { skips.badModel++; continue; }
+        TransformID transform = rs->transform[slot];
+        if (!transformIsValid(transform)) { skips.staleTransform++; continue; }
+
+        const Model *model = &resources->modelBuffer[modelID];
+        if (r->hasFrustum && !renderableInFrustum(&r->frustum, model, transformIndex(transform)))
+            continue;
+
+        i32 g = findOrAddDrawGroup(groups, &groupCount, modelID, rs->materialID[slot]);
+        if (g < 0) { skips.groupOverflow++; continue; }
+
+        groups[g].count++;
+        visibleSlots[visibleCount] = slot;
+        visibleGroup[visibleCount] = (u16)g;
+        visibleCount++;
+    }
+    reportRenderableSkips(skips);
+    if (visibleCount == 0) return;
+
+    // Pass 2: draw.
+    glUseProgram(shader);
+    profileCountShaderBind();
+    MaterialUniforms unis = getMaterialUniforms(shader);
+    s_lastBoundVAO = 0;     // earlier drawMesh calls may have bound a VAO the cache does not know about
+
+    i32 modelBaseLoc = glGetUniformLocation(shader, "u_modelBaseIndex");
+    InstanceBuffer *ibuf = NULL;
+    if (r->defaultIBuffer != (u32)-1 && bufferIsOccupied(&r->instanceBuffers, r->defaultIBuffer))
+        ibuf = (InstanceBuffer *)bufferGet(&r->instanceBuffers, r->defaultIBuffer);
+
+    b8 canInstance = ibuf && ibuf->ready && modelBaseLoc != -1
+                  && ibuf->count + visibleCount <= ibuf->capacity;
+    if (canInstance)
+        drawRenderablesInstanced(ibuf, modelBaseLoc, &unis, groups, groupCount,
+                                 visibleSlots, visibleGroup, visibleCount);
+    else
+        drawRenderablesOneByOne(shader, modelBaseLoc, &unis, visibleSlots, visibleCount);
 }
 
 void rendererSetActiveCamera(Renderer *r, u32 index)
@@ -1346,6 +1007,26 @@ void rendererUploadLights(Renderer *r, const GPULight *lights, u32 count)
 {
     if (!r) return;
     if (count > MAX_LIGHTS) count = MAX_LIGHTS;
+
+    // A scene with no lights gets one default "sun". Without it every face is
+    // the same flat colour, so a box standing on a floor cannot be seen at all.
+    // Add any light to the scene and this one is no longer used.
+    // ponytail: a scene cannot ask for zero lights. Add a flag if a game needs true darkness.
+    GPULight defaultSun;
+    if (count == 0)
+    {
+        memset(&defaultSun, 0, sizeof(defaultSun));
+        defaultSun.type      = LIGHT_TYPE_DIRECTIONAL;
+        defaultSun.dirX      = -0.4f;   // from above, front and a little to the side,
+        defaultSun.dirY      = -1.0f;   // so top, front and side faces get different brightness
+        defaultSun.dirZ      = -0.6f;
+        defaultSun.colorR    = 1.0f;
+        defaultSun.colorG    = 0.97f;
+        defaultSun.colorB    = 0.92f;
+        defaultSun.intensity = 2.0f;
+        lights = &defaultSun;
+        count  = 1;
+    }
 
     if (r->lightSSBO == 0)
     {

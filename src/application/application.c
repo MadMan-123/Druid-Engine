@@ -8,6 +8,16 @@ u32 fps = 0;
 
 void inputUpdate(Application* app)
 {
+	// Every app is expected to pump SDL itself via app->inputProcess (hub and
+	// editor each do their own self-contained SDL_PollEvent loop — see
+	// hubProcessInput / editorProcessInput). Do NOT hard-call the shared
+	// processInput() here: routing the SDL_PollEvent drain through druid.dll
+	// and calling back into the exe via a function pointer per event was
+	// found to trigger an NVIDIA-driver-level hang (main thread stuck inside
+	// ImGui_ImplOpenGL3_RenderDrawData -> nvoglv64 -> GetExitCodeThread).
+	// processInput() is still available in input.c for callers (e.g. a game
+	// runtime with no ImGui/editor concerns) that want the plain default
+	// pump and are fine wiring app->inputProcess = processInput directly.
 	if (app->inputProcess)
 		app->inputProcess(app);
 	updateInputAxes();
@@ -15,7 +25,28 @@ void inputUpdate(Application* app)
 
 Application* createApplication(const c8* title, FncPtr init, FncPtrFloat update, FncPtrFloat render, FncPtr destroy)
 {
-	Application* app = (Application*)calloc(1, sizeof(Application));	
+	// initialise the memory before doing anything
+	MemoryConfig memCfg = memDefaultConfig();
+	if (!memLoadConfig("memory.conf", &memCfg))
+		memLoadConfig("../memory.conf", &memCfg);
+	memorySystemInit(&memCfg);
+
+	// Engine-owned transforms. Created right after memory so every later system
+	// (scene load, physics, renderer, game init) can hand out TransformIDs.
+	if (!transformStoreCreate(TRANSFORM_DEFAULT_CAPACITY))
+		FATAL("createApplication: could not create the transform store");
+	if (!renderableStoreCreate(RENDER_DEFAULT_CAPACITY))
+		FATAL("createApplication: could not create the renderable store");
+	// Bodies live as long as the other stores, not the physics world: archetype rows
+	// own body ids and can outlive a world (the editor stops physics first).
+	if (!bodyStoreCreate(BODY_DEFAULT_CAPACITY))
+		FATAL("createApplication: could not create the body store");
+
+	//add
+	//allocate the app
+	// TEMP bisect: calloc instead of dalloc() to test if the arena-backed
+	// allocation is what's causing the render hang.
+	Application* app = (Application*)calloc(1, sizeof(Application));
 
 	if(!app)
 	{
@@ -73,6 +104,9 @@ void destroyApplication(Application* app)
 
 	
     shutdownLogging();
+	bodyStoreDestroy();           // before transforms: bodies point at them
+	renderableStoreDestroy();     // before transforms: renderables point at them
+	transformStoreDestroy();
 	memorySystemShutdown();
     free(app);
 }
@@ -96,11 +130,6 @@ void initSystems(const Application* app)
 {
     f32 width  = app->width  == 0 ? 1920 : app->width;
     f32 height = app->height == 0 ? 1080 : app->height;
-
-	MemoryConfig memCfg = memDefaultConfig();
-	if (!memLoadConfig("memory.conf", &memCfg))
-		memLoadConfig("../memory.conf", &memCfg);
-	memorySystemInit(&memCfg);
 
 
 

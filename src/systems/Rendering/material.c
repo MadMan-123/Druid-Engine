@@ -146,8 +146,34 @@ MaterialUniforms getMaterialUniforms(u32 shader)
     return uniforms;
 }
 
+// 1x1 opaque white texture, created on first use.
+static u32 whiteTexture(void)
+{
+    static u32 handle = 0;
+    if (handle != 0) return handle;
+
+    const u8 whitePixel[4] = {255, 255, 255, 255};
+    glGenTextures(1, &handle);
+    glBindTexture(GL_TEXTURE_2D, handle);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, whitePixel);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    return handle;
+}
+
 void updateMaterial(Material *material, const MaterialUniforms *uniforms)
 {
+    // NULL means "this mesh has no material". Draw it plain white rather than
+    // with whatever the previous draw left bound (usually black, so invisible).
+    static Material defaultMaterial = {0};
+    if (!material)
+    {
+        defaultMaterial.colour       = (Vec3){1.0f, 1.0f, 1.0f};
+        defaultMaterial.roughness    = 0.5f;
+        defaultMaterial.transparency = 1.0f;
+        material = &defaultMaterial;
+    }
+
     const b8 shouldDebug = false;
 
     if (shouldDebug)
@@ -164,8 +190,15 @@ void updateMaterial(Material *material, const MaterialUniforms *uniforms)
         DEBUG("colour: %d\n", uniforms->colour);
     }
 
+    // A material with no albedo texture samples black, which hides the object
+    // completely (colour is multiplied by the sample). Use white instead so an
+    // untextured material shows its colour. The other three slots are fine at 0:
+    // the shaders treat a black sample there as "no texture, use the scalar".
+    u32 albedoTex = material->albedoTex;
+    if (albedoTex == 0) albedoTex = whiteTexture();
+
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, material->albedoTex);
+    glBindTexture(GL_TEXTURE_2D, albedoTex);
     glUniform1i(uniforms->albedoTex, 0);
 
     glActiveTexture(GL_TEXTURE1);

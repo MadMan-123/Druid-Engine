@@ -202,6 +202,40 @@ void resRegisterPrimitive(ResourceManager *manager, const c8 *name, Mesh *mesh)
     INFO("Registered primitive model '%s'", name);
 }
 
+typedef Mesh *(*PrimitiveMeshFn)(void);
+
+void resRegisterBuiltinPrimitives(ResourceManager *manager)
+{
+    if (!manager)
+    {
+        ERROR("resRegisterBuiltinPrimitives: no resource manager");
+        return;
+    }
+
+    // These names are written into scene files (modelRefs), so they must never change.
+    const c8       *names[]    = {"Box", "Plane", "Sphere"};
+    PrimitiveMeshFn creators[] = {createBoxMesh, createPlaneMesh, createSphereMesh};
+    const u32 primitiveCount = 3;
+
+    for (u32 i = 0; i < primitiveCount; i++)
+    {
+        // The editor and the standalone runtime both call this; skip what is already there.
+        u32 existing = 0;
+        if (findInMap(&manager->modelIDs, names[i], &existing))
+            continue;
+
+        Mesh *mesh = creators[i]();
+        if (!mesh)
+        {
+            ERROR("resRegisterBuiltinPrimitives: failed to create the '%s' mesh", names[i]);
+            continue;
+        }
+        resRegisterPrimitive(manager, names[i], mesh);
+        // resRegisterPrimitive copied the Mesh struct; only the struct is freed, not the GL buffers.
+        dfree(mesh, sizeof(Mesh), MEM_TAG_MESH);
+    }
+}
+
 void draw(Model *model, u32 shader, b8 shouldUpdateMaterials)
 {
     for (u32 i = 0; i < model->meshCount; i++)

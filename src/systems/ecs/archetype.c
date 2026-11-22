@@ -58,6 +58,299 @@ static b8 mapPoolIndexToChunkLocal(const Archetype *arch, u32 poolIndex,
 }
 
 //=====================================================================================================================
+// Row-owned store ids (Transform / Render / Body fields)
+//
+// A row's Transform, Render and Body fields hold ids into the engine stores. Every row
+// that does not own an id holds the INVALID value, never 0: a zeroed field would read
+// as slot 0, generation 0, which is a live id belonging to someone else.
+
+#define STORE_ID_FIELD_SIZE 4   // TransformID, RenderID and BodyID are all u32
+
+// Index of the field named exactly `name`, or -1. A field with that name but the
+// wrong size is not used, and says so.
+static i32 findStoreIdField(StructLayout *layout, const c8 *name)
+{
+    for (u32 f = 0; f < layout->count; f++)
+    {
+        if (strcmp(layout->fields[f].name, name) != 0) continue;
+        if (layout->fields[f].size == STORE_ID_FIELD_SIZE) return (i32)f;
+        WARN("createArchetype: '%s' has a field '%s' of %u bytes; a store id is %u bytes, "
+             "so it is treated as an ordinary field", layout->name, name,
+             layout->fields[f].size, STORE_ID_FIELD_SIZE);
+        return -1;
+    }
+    return -1;
+}
+
+static b8 layoutHasField(const StructLayout *layout, const c8 *name)
+{
+    for (u32 f = 0; f < layout->count; f++)
+    {
+        if (strcmp(layout->fields[f].name, name) == 0) return true;
+    }
+    return false;
+}
+
+static u32 *storeIdColumn(Archetype *arch, i32 field, u32 chunkIdx)
+{
+    return (u32 *)arch->arena[chunkIdx].fields[field];
+}
+
+static void setRowIdsInvalid(Archetype *arch, u32 chunkIdx, u32 localIdx)
+{
+    if (arch->transformField >= 0)
+        storeIdColumn(arch, arch->transformField, chunkIdx)[localIdx] = TRANSFORM_INVALID;
+    if (arch->renderField >= 0)
+        storeIdColumn(arch, arch->renderField, chunkIdx)[localIdx] = RENDER_INVALID;
+    if (arch->bodyField >= 0)
+        storeIdColumn(arch, arch->bodyField, chunkIdx)[localIdx] = BODY_INVALID;
+}
+
+static b8 archetypeHasStoreIds(const Archetype *arch)
+{
+    return arch->transformField >= 0 || arch->renderField >= 0 || arch->bodyField >= 0;
+}
+
+// Set the id fields of every row in chunks [firstChunk, arenaCount) to INVALID.
+// Needed after allocation because new blocks are zeroed.
+static void setChunkIdsInvalid(Archetype *arch, u32 firstChunk)
+{
+    if (!archetypeHasStoreIds(arch)) return;
+    for (u32 c = firstChunk; c < arch->arenaCount; c++)
+    {
+        for (u32 i = 0; i < arch->chunkCapacity; i++)
+            setRowIdsInvalid(arch, c, i);
+    }
+}
+
+// Free the body, renderable and transform this row owns, and mark the row as owning
+// none. Transform last: the body and the renderable both point at it.
+static void releaseRowIds(Archetype *arch, u32 chunkIdx, u32 localIdx)
+{
+    if (arch->bodyField >= 0)
+    {
+        u32 *column = storeIdColumn(arch, arch->bodyField, chunkIdx);
+        bodyDestroy(column[localIdx]);
+        column[localIdx] = BODY_INVALID;
+    }
+    if (arch->renderField >= 0)
+    {
+        u32 *column = storeIdColumn(arch, arch->renderField, chunkIdx);
+        renderableDestroy(column[localIdx]);
+        column[localIdx] = RENDER_INVALID;
+    }
+    if (arch->transformField >= 0)
+    {
+        u32 *column = storeIdColumn(arch, arch->transformField, chunkIdx);
+        transformDestroy(column[localIdx]);
+        column[localIdx] = TRANSFORM_INVALID;
+    }
+}
+
+// Turn a pool index into chunk + local index, and check the row is in use.
+static b8 resolveLiveRow(Archetype *arch, u32 row, const c8 *caller,
+                         u32 *outChunkIdx, u32 *outLocalIdx)
+{
+    if (!arch || !arch->arena || !arch->layout)
+    {
+        ERROR("%s: NULL or uncreated archetype", caller);
+        return false;
+    }
+    u32 chunkIdx = 0;
+    u32 localIdx = 0;
+    if (!mapPoolIndexToChunkLocal(arch, row, &chunkIdx, &localIdx) || chunkIdx >= arch->arenaCount)
+    {
+        ERROR("%s: row %u is outside archetype '%s'", caller, row, arch->layout->name);
+        return false;
+    }
+    b8 inUse = localIdx < arch->arena[chunkIdx].count;
+    if (inUse && FLAG_CHECK(arch->flags, ARCH_BUFFERED))
+        inUse = ((b8 *)arch->arena[chunkIdx].fields[0])[localIdx];
+    if (!inUse)
+    {
+        ERROR("%s: row %u of archetype '%s' is not spawned", caller, row, arch->layout->name);
+        return false;
+    }
+    *outChunkIdx = chunkIdx;
+    *outLocalIdx = localIdx;
+    return true;
+}
+
+TransformID archetypeAttachTransform(Archetype *arch, u32 row, Vec3 position,
+                                     Vec4 rotation, Vec3 scale)
+{
+    u32 chunkIdx = 0;
+    u32 localIdx = 0;
+    if (!resolveLiveRow(arch, row, "archetypeAttachTransform", &chunkIdx, &localIdx))
+        return TRANSFORM_INVALID;
+    if (arch->transformField < 0)
+    {
+        ERROR("archetypeAttachTransform: archetype '%s' has no 'Transform' field", arch->layout->name);
+        return TRANSFORM_INVALID;
+    }
+
+    u32 *column = storeIdColumn(arch, arch->transformField, chunkIdx);
+    if (column[localIdx] != TRANSFORM_INVALID)
+    {
+        ERROR("archetypeAttachTransform: row %u of '%s' already has transform 0x%08X",
+              row, arch->layout->name, column[localIdx]);
+        return TRANSFORM_INVALID;
+    }
+
+    // TRANSFORM_INVALID when the store is full; transformCreate has logged why.
+    TransformID id = transformCreate(position, rotation, scale);
+    column[localIdx] = id;
+    return id;
+}
+
+RenderID archetypeAttachRenderable(Archetype *arch, u32 row, u32 modelID)
+{
+    u32 chunkIdx = 0;
+    u32 localIdx = 0;
+    if (!resolveLiveRow(arch, row, "archetypeAttachRenderable", &chunkIdx, &localIdx))
+        return RENDER_INVALID;
+    if (arch->renderField < 0)
+    {
+        ERROR("archetypeAttachRenderable: archetype '%s' has no 'Render' field", arch->layout->name);
+        return RENDER_INVALID;
+    }
+    if (arch->transformField < 0)
+    {
+        ERROR("archetypeAttachRenderable: archetype '%s' has no 'Transform' field to draw at",
+              arch->layout->name);
+        return RENDER_INVALID;
+    }
+
+    TransformID transform = storeIdColumn(arch, arch->transformField, chunkIdx)[localIdx];
+    if (!transformIsValid(transform))
+    {
+        ERROR("archetypeAttachRenderable: row %u of '%s' has no valid transform; "
+              "call archetypeAttachTransform first", row, arch->layout->name);
+        return RENDER_INVALID;
+    }
+
+    u32 *column = storeIdColumn(arch, arch->renderField, chunkIdx);
+    if (column[localIdx] != RENDER_INVALID)
+    {
+        ERROR("archetypeAttachRenderable: row %u of '%s' already has renderable 0x%08X",
+              row, arch->layout->name, column[localIdx]);
+        return RENDER_INVALID;
+    }
+
+    RenderID id = renderableCreate(transform, modelID);
+    column[localIdx] = id;
+    return id;
+}
+
+BodyID archetypeAttachBody(Archetype *arch, u32 row, const BodyDesc *desc)
+{
+    u32 chunkIdx = 0;
+    u32 localIdx = 0;
+    if (!resolveLiveRow(arch, row, "archetypeAttachBody", &chunkIdx, &localIdx))
+        return BODY_INVALID;
+    if (arch->bodyField < 0)
+    {
+        ERROR("archetypeAttachBody: archetype '%s' has no 'Body' field", arch->layout->name);
+        return BODY_INVALID;
+    }
+    if (arch->transformField < 0)
+    {
+        ERROR("archetypeAttachBody: archetype '%s' has no 'Transform' field for the body to move",
+              arch->layout->name);
+        return BODY_INVALID;
+    }
+
+    TransformID transform = storeIdColumn(arch, arch->transformField, chunkIdx)[localIdx];
+    if (!transformIsValid(transform))
+    {
+        ERROR("archetypeAttachBody: row %u of '%s' has no valid transform; "
+              "call archetypeAttachTransform first", row, arch->layout->name);
+        return BODY_INVALID;
+    }
+
+    u32 *column = storeIdColumn(arch, arch->bodyField, chunkIdx);
+    if (column[localIdx] != BODY_INVALID)
+    {
+        ERROR("archetypeAttachBody: row %u of '%s' already has body 0x%08X",
+              row, arch->layout->name, column[localIdx]);
+        return BODY_INVALID;
+    }
+
+    // BODY_INVALID when the description is bad or the store is full; bodyCreate logged why.
+    BodyID id = bodyCreate(transform, desc);
+    if (id != BODY_INVALID)
+        bodies->owner[bodyIndex(id)] = (EntityRef){arch, row};
+    column[localIdx] = id;
+    return id;
+}
+
+//=====================================================================================================================
+// Spawn helper
+
+// Remove a row made by archetypeSpawn. Removing it frees the ids it already owns.
+static void despawnRow(Archetype *arch, u32 row)
+{
+    if (FLAG_CHECK(arch->flags, ARCH_BUFFERED))
+    {
+        archetypePoolDespawn(arch, row);
+        return;
+    }
+    // The row was just made, so it is the last in its chunk: removal swaps nothing.
+    removeEntityFromArchetype(arch, row / arch->chunkCapacity, row % arch->chunkCapacity);
+}
+
+u32 archetypeSpawn(Archetype *arch, Vec3 position, u32 modelID, const BodyDesc *bodyDesc)
+{
+    if (!arch || !arch->arena || !arch->layout || arch->chunkCapacity == 0)
+    {
+        ERROR("archetypeSpawn: NULL or uncreated archetype");
+        return ARCHETYPE_NO_ROW;
+    }
+
+    u32 row = ARCHETYPE_NO_ROW;
+    if (FLAG_CHECK(arch->flags, ARCH_BUFFERED))
+    {
+        row = archetypePoolSpawn(arch);     // logs why when it fails (pool full, ...)
+    }
+    else
+    {
+        u64 handle = 0;
+        if (createEntityInArchetype(arch, &handle))
+        {
+            // The handle packs chunk << 16 | index in chunk; the row is chunk * chunkCapacity + index.
+            row = (u32)((handle >> 16) & 0xFFFFu) * arch->chunkCapacity + (u32)(handle & 0xFFFFu);
+        }
+    }
+    if (row == ARCHETYPE_NO_ROW)
+    {
+        ERROR("archetypeSpawn: could not make a row in '%s'", arch->layout->name);
+        return ARCHETYPE_NO_ROW;
+    }
+
+    // Each step below logs its own reason. On any failure the row is removed again,
+    // which frees the transform / renderable that were already attached.
+    if (archetypeAttachTransform(arch, row, position, quatIdentity(), v3One) == TRANSFORM_INVALID)
+    {
+        ERROR("archetypeSpawn: no transform for a new '%s'; spawn undone", arch->layout->name);
+        despawnRow(arch, row);
+        return ARCHETYPE_NO_ROW;
+    }
+    if (arch->renderField >= 0 && archetypeAttachRenderable(arch, row, modelID) == RENDER_INVALID)
+    {
+        ERROR("archetypeSpawn: no renderable for a new '%s'; spawn undone", arch->layout->name);
+        despawnRow(arch, row);
+        return ARCHETYPE_NO_ROW;
+    }
+    if (arch->bodyField >= 0 && bodyDesc && archetypeAttachBody(arch, row, bodyDesc) == BODY_INVALID)
+    {
+        ERROR("archetypeSpawn: no body for a new '%s'; spawn undone", arch->layout->name);
+        despawnRow(arch, row);
+        return ARCHETYPE_NO_ROW;
+    }
+    return row;
+}
+
+//=====================================================================================================================
 // Chunk query helpers
 
 u32 archetypeEntityCount(Archetype *arch)
@@ -122,6 +415,9 @@ b8 createArchetype(StructLayout *layout, u32 capacity, Archetype *outArchetype)
     outArchetype->layout = layout;
     outArchetype->capacity = capacity;
     outArchetype->id = 0; // caller sets to unique ID
+    outArchetype->transformField = -1;
+    outArchetype->renderField = -1;
+    outArchetype->bodyField = -1;
 
     // enforce single-instance archetype
     if (FLAG_CHECK(outArchetype->flags, ARCH_SINGLE) && capacity > 1)
@@ -275,6 +571,20 @@ b8 createArchetype(StructLayout *layout, u32 capacity, Archetype *outArchetype)
     outArchetype->activeChunkCount = 0;
     outArchetype->capacity = chunksNeeded * perChunk;
 
+    // The one name lookup for store ids; everything else uses these indices.
+    outArchetype->transformField = findStoreIdField(layout, "Transform");
+    outArchetype->renderField    = findStoreIdField(layout, "Render");
+    outArchetype->bodyField      = findStoreIdField(layout, "Body");
+    setChunkIdsInvalid(outArchetype, 0);
+
+    // A header generated before the stores carries PositionX/Y/Z instead of a
+    // Transform field. Nothing reads those any more, so say so instead of silently
+    // drawing and simulating nothing.
+    if (outArchetype->transformField < 0 && layoutHasField(layout, "PositionX"))
+        ERROR("createArchetype: '%s' has the legacy layout (PositionX/Y/Z fields, no Transform "
+              "field), so it is not drawn or simulated. Open it in the editor's Archetypes "
+              "panel, click Edit, then Regenerate.", layout->name);
+
     INFO("createArchetype: '%s' - %u chunks x %u entities, hot=%u bytes/ent, cold=%u bytes/ent",
          layout->name, chunksNeeded, perChunk, hotEntitySize, coldEntitySize);
 
@@ -290,6 +600,17 @@ b8 destroyArchetype(Archetype *arch)
     {
         ERROR("destroyArchetype: Invalid archetype");
         return false;
+    }
+
+    // Give back every store id a row still owns. Dead buffered rows and unused
+    // rows hold INVALID, which the destroy calls skip.
+    if (arch->arena && archetypeHasStoreIds(arch))
+    {
+        for (u32 c = 0; c < arch->arenaCount; c++)
+        {
+            for (u32 i = 0; i < arch->arena[c].count; i++)
+                releaseRowIds(arch, c, i);
+        }
     }
 
     // save counts before zeroing
@@ -444,6 +765,7 @@ static b8 archetypeGrow(Archetype *arch, u32 newChunkCount)
 
     arch->arenaCount = newChunkCount;
     arch->capacity = newTotalCap;
+    setChunkIdsInvalid(arch, oldCount);
 
     return true;
 }
@@ -502,6 +824,7 @@ u8 createEntityInArchetype(Archetype *arch, u64 *outEntity)
         arch->activeChunkCount = chunkIdx + 1;
 
     arch->cachedEntityCount++;
+    setRowIdsInvalid(arch, chunkIdx, localIndex);
 
     *outEntity = ENTITY_PACK(arch->id, chunkIdx, localIndex);
     return true;
@@ -527,11 +850,34 @@ b8 removeEntityFromArchetype(Archetype *arch, u32 arenaIndex, u32 index)
         return false;
     }
 
-    b8 result = removeEntityFromArena(&arch->arena[arenaIndex], index);
+    // The removed row's ids die with it. The swap-remove below then copies the last
+    // row (ids included) into this slot, so the old last slot must stop owning them.
+    EntityArena *chunk = &arch->arena[arenaIndex];
+    if (index >= chunk->count)
+    {
+        // removeEntityFromArena would still swap the last row into this unused slot,
+        // past count, where its ids could never be freed.
+        ERROR("removeEntityFromArchetype: index %u is not in use (chunk %u has %u)",
+              index, arenaIndex, chunk->count);
+        return false;
+    }
+    releaseRowIds(arch, arenaIndex, index);
+    u32 lastIndex = chunk->count - 1;
+
+    b8 result = removeEntityFromArena(chunk, index);
 
     // update count cache, shrink active chunk count
     if (result)
     {
+        // The last row moved into `index` with its body, so the body's owner row moves too
+        // (collision callbacks report it). Read before the old slot is cleared below.
+        if (arch->bodyField >= 0 && index != lastIndex)
+        {
+            BodyID moved = storeIdColumn(arch, arch->bodyField, arenaIndex)[index];
+            if (bodyIsValid(moved))
+                bodies->owner[bodyIndex(moved)].poolIdx = arenaIndex * arch->chunkCapacity + index;
+        }
+        setRowIdsInvalid(arch, arenaIndex, lastIndex);
         arch->cachedEntityCount--;
         while (arch->activeChunkCount > 0
                && arch->arena[arch->activeChunkCount - 1].count == 0)
@@ -561,6 +907,76 @@ void **getArchetypeFields(Archetype *arch, u32 arenaIndex)
     }
 
     return arch->arena[arenaIndex].fields;
+}
+
+void *archetypeColumn(Archetype *arch, u32 chunkIndex, u32 field, u32 elemSize)
+{
+    void **fields = getArchetypeFields(arch, chunkIndex);   // logs a bad archetype or chunk
+    if (!fields) return NULL;
+
+    if (!arch->layout || field >= arch->layout->count)
+    {
+        ERROR("archetypeColumn: field %u is outside archetype '%s'", field,
+              arch->layout ? arch->layout->name : "?");
+        return NULL;
+    }
+    u32 layoutSize = arch->layout->fields[field].size;
+    if (layoutSize != elemSize)
+    {
+        ERROR("archetypeColumn: '%s.%s' is %u bytes per entity but the type asked for is %u bytes",
+              arch->layout->name, arch->layout->fields[field].name, layoutSize, elemSize);
+        return NULL;
+    }
+    return fields[field];
+}
+
+// Size of a generated chunk struct: fieldCount column pointers, then a u32, padded to
+// pointer alignment the way the compiler pads the struct. This is the same for every
+// column type, because a pointer to c8[256] is as big as a pointer to f32.
+static u32 chunkStructSize(u32 fieldCount)
+{
+    u32 unpadded = fieldCount * (u32)sizeof(void *) + (u32)sizeof(u32);
+    u32 align    = (u32)_Alignof(void *);
+    return (unpadded + align - 1) / align * align;
+}
+
+b8 archetypeFillChunk(Archetype *arch, u32 chunkIndex, void *chunkOut, u32 chunkSize)
+{
+    if (!chunkOut || chunkSize == 0)
+    {
+        ERROR("archetypeFillChunk: no output struct");
+        return false;
+    }
+    // Zero first: every early return below leaves NULL columns and count 0, never garbage.
+    memset(chunkOut, 0, chunkSize);
+
+    if (!arch || !arch->layout)
+    {
+        ERROR("archetypeFillChunk: NULL archetype or layout");
+        return false;
+    }
+
+    u32 fieldCount = arch->layout->count;
+    u32 expected   = chunkStructSize(fieldCount);
+    if (chunkSize != expected)
+    {
+        ERROR("archetypeFillChunk: '%s' has %u fields, so its chunk struct must be %u bytes, but the "
+              "struct passed is %u bytes. Regenerate the archetype so the struct and the layout agree.",
+              arch->layout->name, fieldCount, expected, chunkSize);
+        return false;
+    }
+
+    // Not an error: a single or pooled archetype has no chunk until something spawns.
+    if (chunkIndex >= arch->arenaCount) return false;
+    EntityArena *chunk = &arch->arena[chunkIndex];
+    if (!chunk->fields) return false;
+
+    void **columns = (void **)chunkOut;
+    for (u32 i = 0; i < fieldCount; i++) columns[i] = chunk->fields[i];
+
+    // count sits right after the last pointer. memcpy because chunkOut is a plain void *.
+    memcpy((u8 *)chunkOut + fieldCount * sizeof(void *), &chunk->count, sizeof(u32));
+    return true;
 }
 
 //=====================================================================================================================
@@ -598,6 +1014,7 @@ u32 archetypePoolSpawn(Archetype *arch)
         // Mark entity alive
         b8 *alive = (b8 *)arch->arena[chunkIdx].fields[0];
         alive[localIdx] = true;
+        setRowIdsInvalid(arch, chunkIdx, localIdx);
 
         // Buffered archetypes use a stable pool index. Keep chunk count as
         // a high-water mark so chunk iteration can reach this slot.
@@ -632,6 +1049,7 @@ u32 archetypePoolSpawn(Archetype *arch)
 
         b8 *alive = (b8 *)arch->arena[c].fields[0];
         alive[0] = true;
+        setRowIdsInvalid(arch, c, 0);
         return c * arch->chunkCapacity + 0;
     }
 
@@ -676,6 +1094,7 @@ void archetypePoolDespawn(Archetype *arch, u32 poolIndex)
     {
         if (!alive[localIdx]) return;
 
+        releaseRowIds(arch, chunkIdx, localIdx);
         alive[localIdx] = false;
 
         arch->cachedEntityCount--;

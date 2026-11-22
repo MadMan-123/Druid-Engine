@@ -95,16 +95,23 @@ void initInput()
 
 void destroyInput()
 {
-	SDL_QuitSubSystem(SDL_INIT_EVENTS);
-
-	for (u32 i = 0; i < GAMEPAD_MAX; i++) 
+	// Deliberately does NOT SDL_QuitSubSystem(EVENTS|GAMEPAD) here: a single
+	// process can run multiple Application lifecycles back-to-back (the
+	// Editor's hub, then the editor itself), and quitting/reiniting the SDL
+	// event subsystem mid-process between them leaves event delivery to the
+	// next window broken (mouse motion still works, but click events never
+	// reach the app). SDL_Quit() at real process exit handles final teardown;
+	// this just releases the gamepad handles so they don't leak/dangle
+	// between successive Applications in the same process.
+	for (u32 i = 0; i < GAMEPAD_MAX; i++)
 	{
-		if (gamepads[i] != NULL) 
+		if (gamepads[i] != NULL)
 		{
 			SDL_CloseGamepad(gamepads[i]);
 			gamepads[i] = NULL;
 		}
 	}
+	gamepadCount = 0;
 }
 void checkForGamepadConnection(SDL_Event *event)
 {
@@ -160,6 +167,10 @@ void checkForGamepadRemoved(SDL_Event* event)
 	}
 }
 
+// Default event pump: QUIT + gamepad hotplug only, no ImGui/editor concerns.
+// Opt in by wiring app->inputProcess = processInput directly (e.g. a game
+// runtime with no UI needs). Not used by the hub or editor — see
+// hubProcessInput / editorProcessInput, which each pump SDL themselves.
 void processInput(Application* app)
 {
 	SDL_PumpEvents();
@@ -180,7 +191,6 @@ void processInput(Application* app)
 			default: ;
 		}
 	}
-	
 }
 
 
@@ -216,8 +226,18 @@ Vec2 getJoystickAxis(u32 controllerID, JoystickCode axis1, JoystickCode axis2)
 	return axis;
 }
 
+// Mouse movement since the previous frame. SDL hands the movement out only
+// once: whoever asks first gets it and everyone after gets zero. So it is read
+// here, once per frame, and getMouseDelta returns this copy to every caller.
+static f32 s_mouseDeltaX = 0.0f;
+static f32 s_mouseDeltaY = 0.0f;
+
 void updateInputAxes(void)
 {
+	// Always read it, even while the UI has the mouse, so movement does not
+	// pile up and arrive as one big jump later.
+	SDL_GetRelativeMouseState(&s_mouseDeltaX, &s_mouseDeltaY);
+
 	if (imguiCapturingInput)
 	{
 		xInputAxis = 0.0f;
@@ -324,7 +344,16 @@ b8 isMouseDown(u32 button)
 }
 void getMouseDelta(f32*x,f32*y)
 {
-	SDL_GetRelativeMouseState(x,y); 
+	// The copy taken in updateInputAxes: the same for every caller this frame.
+	if (x) *x = s_mouseDeltaX;
+	if (y) *y = s_mouseDeltaY;
+}
+
+Vec2 getMousePosition(void)
+{
+	f32 x = 0.0f, y = 0.0f;
+	SDL_GetMouseState(&x, &y);
+	return (Vec2){ x, y };
 }
 
 void setInputCaptureState(b8 captured)

@@ -41,19 +41,23 @@ void logOutput (LogLevel level, const c8* message, ...)
 
 	snprintf(outBuffer, sizeof(outBuffer), "%s %s", levelStrings[level], buffer);
 
-	if (useCustomOutputSrc)
-	{
+	// Tee to the custom sink (e.g. the editor's in-app console) rather than
+	// routing exclusively to it. This used to `return` here, which meant that
+	// the moment the editor set useCustomOutputSrc every subsequent log line
+	// became invisible to stdout — so redirecting the editor to a file captured
+	// only the pre-editor hub output and nothing from the editor or play mode,
+	// making the app effectively undebuggable from outside its own UI.
+	if (useCustomOutputSrc && logOutputSrc)
 		logOutputSrc(level, outBuffer);
-		return; 
-	}
 
-	//in future we can later add a different output for things like the imgui console
 	if (level < LOG_WARNING)
 	{
 		fprintf(stderr, "%s%s%s\n", colorCodes[level], outBuffer, colorReset);
+		fflush(stderr);
 	}
 	else
 	{
 		printf("%s%s%s\n", colorCodes[level], outBuffer, colorReset);
+		fflush(stdout);
 	}
 }

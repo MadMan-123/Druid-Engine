@@ -35,6 +35,22 @@ static i32 findFieldIndex(StructLayout *layout, const c8 *name)
     return -1;
 }
 
+DAPI u64 archetypeHashFromName(const c8 *name)
+{
+    // 64-bit FNV-1a over lowercase ASCII for stable, case-insensitive IDs.
+    // Saved in scene files, so the constants and the lower-casing must never change.
+    if (!name || name[0] == '\0') return 0ull;
+    u64 hash = 1469598103934665603ull;
+    while (*name)
+    {
+        c8 c = *name++;
+        if (c >= 'A' && c <= 'Z') c = (c8)(c + 32);
+        hash ^= (u8)c;
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
 DAPI SceneRuntime *sceneRuntimeGetData(void)
 {
     return sceneRuntime;
@@ -115,6 +131,113 @@ DAPI u32 sceneRemapModelIDs(SceneData *data)
     }
 
     return remapped;
+}
+
+// Upper bound on texture names a scene file may hold. The engine's material buffer holds 8192
+// materials (MATERIAL_COUNT in application.c), so no real scene comes near this; it stops a
+// corrupt count from asking for gigabytes.
+#define SCENE_MAX_TEX_NAMES (65536u * SCENE_MATERIAL_TEX_SLOTS)
+
+// Handle of a loaded texture name. False when the name is not loaded.
+static b8 textureHandleFromName(const c8 *name, u32 *outHandle)
+{
+    if (!resources || !resources->textureIDs.pairs || resources->textureIDs.capacity == 0)
+        return false;
+
+    u32 index = 0;
+    if (!findInMap(&resources->textureIDs, name, &index) || index >= resources->textureUsed)
+        return false;
+
+    // A name registered without a GL texture counts as missing, so a saved name never
+    // resolves to "no texture" and then gets dropped by the next save.
+    u32 handle = resources->textureHandles[index];
+    if (handle == 0)
+        return false;
+
+    *outHandle = handle;
+    return true;
+}
+
+// Name of a loaded texture handle (same job as texHandleToName, which is static in material.c).
+// False for 0 or a handle that belongs to no loaded texture.
+static b8 textureNameFromHandle(u32 handle, c8 outName[MAX_NAME_SIZE])
+{
+    if (!resources || !resources->textureIDs.pairs || handle == 0)
+        return false;
+
+    for (u32 i = 0; i < resources->textureIDs.capacity; i++)
+    {
+        Pair *pair = &resources->textureIDs.pairs[i];
+        if (!pair->occupied)
+            continue;
+
+        u32 index = *(u32 *)pair->value;
+        if (index < resources->textureUsed && resources->textureHandles[index] == handle)
+        {
+            strncpy(outName, (const c8 *)pair->key, MAX_NAME_SIZE - 1);
+            outName[MAX_NAME_SIZE - 1] = '\0';
+            return true;
+        }
+    }
+    return false;
+}
+
+// True when a slot before refIndex names the same texture, so each missing name is warned once.
+// ponytail: O(slots^2) over missing names only; fine for scene-sized tables, use a set if
+// scenes ever carry thousands of materials with missing textures.
+static b8 texNameAppearsEarlier(const SceneTexRef *refs, u32 refIndex)
+{
+    for (u32 i = 0; i < refIndex; i++)
+    {
+        if (strcmp(refs[i].name, refs[refIndex].name) == 0)
+            return true;
+    }
+    return false;
+}
+
+DAPI u32 sceneResolveMaterialTextures(SceneData *data)
+{
+    if (!data || !data->materials || !data->texRefs)
+        return 0;
+
+    u32 materialsWithNames = data->texRefCount / SCENE_MATERIAL_TEX_SLOTS;
+    if (materialsWithNames > data->materialCount)
+        materialsWithNames = data->materialCount;
+
+    u32 changed = 0;
+    for (u32 m = 0; m < materialsWithNames; m++)
+    {
+        Material *mat = &data->materials[m];
+        u32 *slots[SCENE_MATERIAL_TEX_SLOTS] = { &mat->albedoTex, &mat->normalTex,
+                                                 &mat->metallicTex, &mat->roughnessTex };
+        for (u32 s = 0; s < SCENE_MATERIAL_TEX_SLOTS; s++)
+        {
+            u32 refIndex = m * SCENE_MATERIAL_TEX_SLOTS + s;
+            SceneTexRef *ref = &data->texRefs[refIndex];
+
+            if (ref->name[0] != '\0')
+            {
+                u32 handle = 0;
+                if (textureHandleFromName(ref->name, &handle))
+                {
+                    if (*slots[s] != handle)
+                    {
+                        *slots[s] = handle;
+                        changed++;
+                    }
+                }
+                else if (!texNameAppearsEarlier(data->texRefs, refIndex))
+                {
+                    WARN("Scene texture '%s' is not loaded; material slots naming it keep their old handle",
+                         ref->name);
+                }
+            }
+
+            // saveScene compares against this to tell an untouched slot from an edited one.
+            ref->loadedHandle = *slots[s];
+        }
+    }
+    return changed;
 }
 
 // Find and load the startup scene: checks startup_scene.txt, then scans scenes/.
@@ -207,6 +330,7 @@ b8 sceneRuntimeInit(const c8 *projectDir)
     sceneRuntime->sceneCameraFlags = (b8   *)findField(&sceneRuntime->data, "isSceneCamera");
     sceneRuntime->archetypeIDs     = (u32  *)findField(&sceneRuntime->data, "archetypeID");
     sceneRuntime->ecsSlotIDs       = (u32  *)findField(&sceneRuntime->data, "ecsSlotID");
+    sceneRuntime->archetypeHashes  = (u64  *)findField(&sceneRuntime->data, "archetypeHash");
 
     // Apply scene materials only if ResourceManager has none yet.
     // Editor pre-populates materials (including .drmt presets) before calling runtimeCreate,
@@ -314,6 +438,13 @@ b8 sceneRuntimeLoad(const c8 *filePath)
         sceneRuntime->data.modelRefs = NULL;
         sceneRuntime->data.modelRefCount = 0;
     }
+    if (sceneRuntime->data.texRefs)
+    {
+        dfree(sceneRuntime->data.texRefs,
+              sizeof(SceneTexRef) * sceneRuntime->data.texRefCount, MEM_TAG_SCENE);
+        sceneRuntime->data.texRefs = NULL;
+        sceneRuntime->data.texRefCount = 0;
+    }
 
     // Load new scene
     sceneRuntime->data = loadScene(filePath);
@@ -376,6 +507,7 @@ b8 sceneRuntimeLoad(const c8 *filePath)
     sceneRuntime->sceneCameraFlags = (b8   *)findField(&sceneRuntime->data, "isSceneCamera");
     sceneRuntime->archetypeIDs     = (u32  *)findField(&sceneRuntime->data, "archetypeID");
     sceneRuntime->ecsSlotIDs       = (u32  *)findField(&sceneRuntime->data, "ecsSlotID");
+    sceneRuntime->archetypeHashes  = (u64  *)findField(&sceneRuntime->data, "archetypeHash");
 
     // Apply materials to ResourceManager
     if (sceneRuntime->data.materialCount > 0 && sceneRuntime->data.materials && resources)
@@ -414,6 +546,9 @@ void sceneRuntimeDestroy(void)
     if (sceneRuntime->data.modelRefs)
         dfree(sceneRuntime->data.modelRefs,
               sizeof(c8[MAX_NAME_SIZE]) * sceneRuntime->data.modelRefCount, MEM_TAG_SCENE);
+    if (sceneRuntime->data.texRefs)
+        dfree(sceneRuntime->data.texRefs,
+              sizeof(SceneTexRef) * sceneRuntime->data.texRefCount, MEM_TAG_SCENE);
 
     dfree(sceneRuntime, sizeof(SceneRuntime), MEM_TAG_SCENE);
     sceneRuntime = NULL;
@@ -449,15 +584,68 @@ SceneData bakeScene(Scene *scene)
 //     archetypeName  [MAX_SCENE_NAME bytes]
 //     fieldCount     (u32)
 //     FieldFileHeader * fieldCount
+//     capacity       (u32)
+//     flags          (u8, v4+)
 //     entityCount    (u32)
 //     raw SOA data   (fieldCount blocks, each entityCount * fieldSize bytes)
+//   materialCount    (u32)
+//   Material * materialCount   raw structs; their GL texture handles only mean something in
+//                              the process that saved them
+//   modelRefCount    (u32, v5+)
+//   modelRef [MAX_NAME_SIZE bytes] * modelRefCount      (v5+) archetype-0 model file names
+//   texNameCount     (u32, v6+) materialCount * SCENE_MATERIAL_TEX_SLOTS
+//   texName  [MAX_NAME_SIZE bytes] * texNameCount       (v6+) per material: albedo, normal,
+//                              metallic, roughness; "" = no texture. Loaders re-resolve the
+//                              material handles from these names.
 
+// The texture name saveScene writes for one material slot. First matching rule wins:
+//  1. The slot still holds the handle it had right after the scene loaded and resolved its
+//     names: write the name the file gave it, unchanged. This keeps a texture that is not
+//     loaded right now (empty table, missing file), even when its old handle happens to equal
+//     some other texture's handle.
+//  2. The handle belongs to a loaded texture: write that texture's name (someone picked it).
+//  3. The handle is nonzero but belongs to no loaded texture: keep the file's name rather
+//     than write an empty one.
+//  4. Otherwise write "" (no texture). A slot the file named only gets here when its handle
+//     went from nonzero to 0 after load, i.e. an edit or preset cleared it, so a texture
+//     assignment is never dropped unless someone removed it.
+static void texNameForSave(const SceneData *data, u32 refIndex, u32 handle, c8 outName[MAX_NAME_SIZE])
+{
+    memset(outName, 0, MAX_NAME_SIZE);
+
+    const SceneTexRef *ref = NULL;
+    if (data->texRefs && refIndex < data->texRefCount)
+        ref = &data->texRefs[refIndex];
+
+    if (ref && handle == ref->loadedHandle)
+    {
+        strncpy(outName, ref->name, MAX_NAME_SIZE);
+        outName[MAX_NAME_SIZE - 1] = '\0';
+        return;
+    }
+    if (textureNameFromHandle(handle, outName))
+        return;
+    if (ref && handle != 0)
+    {
+        strncpy(outName, ref->name, MAX_NAME_SIZE);
+        outName[MAX_NAME_SIZE - 1] = '\0';
+    }
+}
 
 b8 saveScene(const c8 *filePath, SceneData *data)
 {
     if (!filePath || !data)
     {
         ERROR("saveScene: NULL path or data");
+        return false;
+    }
+
+    // loadScene refuses more than SCENE_MAX_TEX_NAMES texture names, so refuse to write that
+    // many here, before fopen truncates the old file.
+    if ((u64)data->materialCount * SCENE_MATERIAL_TEX_SLOTS > SCENE_MAX_TEX_NAMES)
+    {
+        ERROR("saveScene: %u materials is more than a scene file can hold (max %u)",
+              data->materialCount, SCENE_MAX_TEX_NAMES / SCENE_MATERIAL_TEX_SLOTS);
         return false;
     }
 
@@ -479,6 +667,9 @@ b8 saveScene(const c8 *filePath, SceneData *data)
                     u64 modelRefsSize = (u64)modelRefCount * sizeof(*modelRefs);
                     modelRefs = (c8 (*)[MAX_NAME_SIZE])dalloc(modelRefsSize, MEM_TAG_SCENE);
                     if (modelRefs) memset(modelRefs, 0, modelRefsSize);
+                    // No buffer: write no refs, not a count with no data behind it (which
+                    // would also shift the v6 texture-name block out of place).
+                    else modelRefCount = 0;
                 }
 
                 u32 cursor = 0;
@@ -588,10 +779,92 @@ b8 saveScene(const c8 *filePath, SceneData *data)
     if (modelRefs)
         dfree(modelRefs, sizeof(*modelRefs) * modelRefCount, MEM_TAG_SCENE);
 
-    fclose(f);
+    // v6+: a texture name for every slot of every material, so a process whose GL handles
+    // differ can re-resolve the raw handles in the material block above.
+    u32 texNameCount = 0;
+    if (data->materialCount > 0 && data->materials)
+        texNameCount = data->materialCount * SCENE_MATERIAL_TEX_SLOTS;
+    fwrite(&texNameCount, sizeof(u32), 1, f);
+    for (u32 m = 0; m < data->materialCount && texNameCount > 0; m++)
+    {
+        const Material *mat = &data->materials[m];
+        u32 handles[SCENE_MATERIAL_TEX_SLOTS] = { mat->albedoTex, mat->normalTex,
+                                                 mat->metallicTex, mat->roughnessTex };
+        for (u32 s = 0; s < SCENE_MATERIAL_TEX_SLOTS; s++)
+        {
+            c8 texName[MAX_NAME_SIZE];
+            texNameForSave(data, m * SCENE_MATERIAL_TEX_SLOTS + s, handles[s], texName);
+            fwrite(texName, MAX_NAME_SIZE, 1, f);
+        }
+    }
+
+    // A failed write (disk full, drive gone) must not be reported as a saved scene.
+    b8 writeFailed = ferror(f) != 0;
+    if (fclose(f) != 0)
+        writeFailed = true;
+    if (writeFailed)
+    {
+        ERROR("saveScene: writing %s failed; the file on disk is incomplete", filePath);
+        return false;
+    }
+
     INFO("Saved scene to %s (%u archetypes, %u materials)",
          filePath, data->archetypeCount, data->materialCount);
     return true;
+}
+
+// Reads the v6 texture-name block into out->texRefs. The block must name exactly
+// SCENE_MATERIAL_TEX_SLOTS textures for each loaded material. On any problem it logs an ERROR,
+// frees what it allocated and leaves out->texRefs NULL, so the materials keep the handles stored
+// in the file rather than being half re-resolved.
+static void readSceneTexRefs(FILE *f, const c8 *filePath, SceneData *out)
+{
+    u32 nameCount = 0;
+    if (fread(&nameCount, sizeof(u32), 1, f) != 1)
+    {
+        ERROR("loadScene: %s ends before its texture-name count; material textures keep their saved handles",
+              filePath);
+        return;
+    }
+
+    u64 expected = 0;
+    if (out->materials)
+        expected = (u64)out->materialCount * SCENE_MATERIAL_TEX_SLOTS;
+    if ((u64)nameCount != expected || nameCount > SCENE_MAX_TEX_NAMES)
+    {
+        ERROR("loadScene: %s has %u texture names, expected %llu (%u materials x %u slots, max %u); "
+              "material textures keep their saved handles",
+              filePath, nameCount, (unsigned long long)expected, out->materialCount,
+              SCENE_MATERIAL_TEX_SLOTS, SCENE_MAX_TEX_NAMES);
+        return;
+    }
+    if (nameCount == 0)
+        return;
+
+    SceneTexRef *refs = (SceneTexRef *)dalloc(sizeof(SceneTexRef) * nameCount, MEM_TAG_SCENE);
+    if (!refs)
+    {
+        ERROR("loadScene: no memory for %u texture names from %s; material textures keep their saved handles",
+              nameCount, filePath);
+        return;
+    }
+    memset(refs, 0, sizeof(SceneTexRef) * nameCount);
+
+    for (u32 i = 0; i < nameCount; i++)
+    {
+        if (fread(refs[i].name, MAX_NAME_SIZE, 1, f) != 1)
+        {
+            ERROR("loadScene: %s is cut short inside its texture names (%u of %u read); "
+                  "material textures keep their saved handles",
+                  filePath, i, nameCount);
+            dfree(refs, sizeof(SceneTexRef) * nameCount, MEM_TAG_SCENE);
+            return;
+        }
+        refs[i].name[MAX_NAME_SIZE - 1] = '\0'; // a corrupt name must not run past its buffer
+    }
+
+    out->texRefs = refs;
+    out->texRefCount = nameCount;
 }
 
 SceneData loadScene(const c8 *filePath)
@@ -751,21 +1024,31 @@ SceneData loadScene(const c8 *filePath)
         }
     }
 
+    // The v6 texture-name block comes after the material and model-ref blocks, so it can only
+    // be found when every byte before it was read.
+    b8 tailInSync = true;
+
     u32 matCount = 0;
-    if (fread(&matCount, sizeof(u32), 1, f) == 1 && matCount > 0)
+    if (fread(&matCount, sizeof(u32), 1, f) != 1)
+    {
+        tailInSync = false;
+    }
+    else if (matCount > 0)
     {
         out.materialCount = matCount;
         out.materials = (Material *)dalloc(sizeof(Material) * matCount, MEM_TAG_SCENE);
-        if (out.materials)
-        {
-            fread(out.materials, sizeof(Material), matCount, f);
-        }
+        if (!out.materials || fread(out.materials, sizeof(Material), matCount, f) != matCount)
+            tailInSync = false;
     }
 
     if (hdr.version >= 5)
     {
         u32 modelRefCount = 0;
-        if (fread(&modelRefCount, sizeof(u32), 1, f) == 1 && modelRefCount > 0)
+        if (fread(&modelRefCount, sizeof(u32), 1, f) != 1)
+        {
+            tailInSync = false;
+        }
+        else if (modelRefCount > 0)
         {
             out.modelRefs = (c8 (*)[MAX_NAME_SIZE])dalloc(sizeof(*out.modelRefs) * modelRefCount, MEM_TAG_SCENE);
             if (out.modelRefs)
@@ -776,19 +1059,34 @@ SceneData loadScene(const c8 *filePath)
                     dfree(out.modelRefs, sizeof(*out.modelRefs) * modelRefCount, MEM_TAG_SCENE);
                     out.modelRefs = NULL;
                     out.modelRefCount = 0;
+                    tailInSync = false;
                 }
                 else
                 {
                     out.modelRefCount = modelRefCount;
                 }
             }
+            else
+            {
+                tailInSync = false;
+            }
         }
+    }
+
+    if (hdr.version >= 6)
+    {
+        if (tailInSync)
+            readSceneTexRefs(f, filePath, &out);
+        else
+            ERROR("loadScene: cannot reach the texture names in %s (an earlier block is cut short or "
+                  "could not be allocated); material textures keep their saved handles", filePath);
     }
 
     fclose(f);
 
     // Opportunistic remap when resources are already available.
     sceneRemapModelIDs(&out);
+    sceneResolveMaterialTextures(&out);
 
     INFO("Loaded scene from %s (%u archetypes, %u materials)",
          filePath, out.archetypeCount, out.materialCount);
