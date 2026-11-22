@@ -27,6 +27,7 @@ IndirectBuffer *indirectBufferCreate(u32 maxCommands)
     glGenBuffers(1, &buf->buffer);
     glBindBuffer(GL_DRAW_INDIRECT_BUFFER, buf->buffer);
     glBufferData(GL_DRAW_INDIRECT_BUFFER, bufferSize, NULL, GL_DYNAMIC_DRAW);
+    gpuLabel(GL_BUFFER, buf->buffer, "Indirect draw commands");
     glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
 
     DEBUG("IndirectBuffer created (maxCommands=%u, bufferSize=%u bytes)", maxCommands, bufferSize);
@@ -88,11 +89,17 @@ void indirectBufferDispatch(IndirectBuffer *buf, u32 shaderProgram)
     if (!buf || buf->commandCount == 0 || shaderProgram == 0) return;
 
     glUseProgram(shaderProgram);
+    profileCountShaderBind();
     glBindBuffer(GL_DRAW_INDIRECT_BUFFER, buf->buffer);
 
     // Single multi-draw call: replaces N individual draws with 1 GPU submission
     // glMultiDrawElementsIndirect(mode, type, indirect, drawcount, stride)
     glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT, (const void *)0, buf->commandCount, 0);
+
+    u32 triangles = 0;
+    for (u32 c = 0; c < buf->commandCount; c++)
+        triangles += (buf->commands[c].count / 3) * buf->commands[c].instanceCount;
+    profileCountIndirectDraw(buf->commandCount, triangles);
 
     glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
     TRACE("IndirectBuffer dispatched (%u commands)", buf->commandCount);

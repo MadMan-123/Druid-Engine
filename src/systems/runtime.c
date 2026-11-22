@@ -138,6 +138,7 @@ static void runtimeDrawScene_(const GameRuntime *rt)
     u32 shader = renderer->defaultShader;
     if (shader == 0) return;  // runtimeCreate already logged why there is no shader
     glUseProgram(shader);
+    profileCountShaderBind();
 
     for (u32 id = 0; id < sceneRuntime->entityCount; id++)
     {
@@ -518,6 +519,10 @@ DAPI void runtimeUpdate(GameRuntime *rt, f32 dt)
         rendererBeginFrame(renderer, dt);
 }
 
+// True when runtimeBeginScenePass opened the Geometry GPU pass itself (forward rendering).
+// With deferred rendering rendererBeginDeferredPass opens it and rendererEndDeferredPass closes it.
+static b8 s_forwardGeometryOpen = false;
+
 DAPI void runtimeBeginScenePass(GameRuntime *rt, f32 dt)
 {
     (void)dt;
@@ -530,6 +535,8 @@ DAPI void runtimeBeginScenePass(GameRuntime *rt, f32 dt)
     }
     else
     {
+        profileGpuPassBegin(GPU_PASS_GEOMETRY);
+        s_forwardGeometryOpen = true;
         renderer->defaultShader = rt->forwardShader;
     }
 
@@ -550,10 +557,16 @@ DAPI void runtimeEndScenePass(GameRuntime *rt)
         // Restore default forward shader for anything drawn after (gizmos, UI, etc.)
         renderer->defaultShader = rt->forwardShader;
     }
+    if (s_forwardGeometryOpen)
+    {
+        s_forwardGeometryOpen = false;
+        profileGpuPassEnd();
+    }
 
     // Skybox
     if (rt->skyboxMesh && rt->skyboxTex && rt->skyboxShader)
     {
+        profileGpuPassBegin(GPU_PASS_SKYBOX);
         glDepthFunc(GL_LEQUAL);
         glDepthMask(GL_FALSE);
         glUseProgram(rt->skyboxShader);
@@ -563,6 +576,12 @@ DAPI void runtimeEndScenePass(GameRuntime *rt)
         glBindVertexArray(0);
         glDepthMask(GL_TRUE);
         glDepthFunc(GL_LESS);
+        profileCountShaderBind();
+        profileCountTextureBind();
+        g_drawCalls++;
+        g_triangles += 12;
+        g_vertices  += 36;
+        profileGpuPassEnd();
     }
 }
 

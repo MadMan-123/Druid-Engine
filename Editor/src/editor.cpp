@@ -389,6 +389,7 @@ static void renderMaterialPreview(u32 matIdx)
     {
         g_matPreviewGBuffer   = createGBuffer(MATPREVIEW_SIZE, MATPREVIEW_SIZE);
         g_matPreviewOutputFBO = createFramebuffer(MATPREVIEW_SIZE, MATPREVIEW_SIZE, GL_RGBA8, false);
+        framebufferSetName(&g_matPreviewOutputFBO, "Material preview FB");
         g_matPreviewSphere    = createSphereMesh();
         g_matPreviewReady = (g_matPreviewGBuffer.fbo != 0
                            && g_matPreviewOutputFBO.fbo != 0
@@ -1543,6 +1544,10 @@ static void resizeViewportFramebuffers(u32 width, u32 height)
         if (viewportFBs[i].fbo == 0)
         {
             viewportFBs[i] = createFramebuffer(viewportWidth, viewportHeight, GL_RGBA8, true);
+            c8 name[32];
+            if (i == ID_FBO_INDEX) snprintf(name, sizeof(name), "Picking ID FB");
+            else                   snprintf(name, sizeof(name), "Viewport FB %u", i);
+            framebufferSetName(&viewportFBs[i], name);
         }
         else
         {
@@ -1560,6 +1565,7 @@ static void resizeViewportFramebuffers(u32 width, u32 height)
     if (finalDisplayFB.fbo == 0)
     {
         finalDisplayFB = createFramebuffer(viewportWidth, viewportHeight, GL_RGBA8, false);
+        framebufferSetName(&finalDisplayFB, "Final display FB");
     }
     else
     {
@@ -1666,6 +1672,7 @@ static void renderGameScene()
         // Draw skybox (always forward — doesn't write to GBuffer)
         if (!deferred)
         {
+            profileGpuPassBegin(GPU_PASS_SKYBOX);
             glDepthFunc(GL_LEQUAL);
             glDepthMask(GL_FALSE);
             glUseProgram(skyboxShader);
@@ -1675,6 +1682,7 @@ static void renderGameScene()
             glBindVertexArray(0);
             glDepthMask(GL_TRUE);
             glDepthFunc(GL_LESS);
+            profileGpuPassEnd();
         }
 
         // Draw scene entities
@@ -1783,6 +1791,7 @@ static void renderGameScene()
             rendererLightingPass(renderer, deferredLightingShader);
 
             // Draw skybox after lighting (writes directly to viewport FBO)
+            profileGpuPassBegin(GPU_PASS_SKYBOX);
             glDepthFunc(GL_LEQUAL);
             glDepthMask(GL_FALSE);
             glUseProgram(skyboxShader);
@@ -1792,6 +1801,7 @@ static void renderGameScene()
             glBindVertexArray(0);
             glDepthMask(GL_TRUE);
             glDepthFunc(GL_LESS);
+            profileGpuPassEnd();
         }
 
         // Collider gizmos in play mode: every live body, read from the body store.
@@ -1907,6 +1917,7 @@ static void renderGameScene()
         rendererLightingPass(renderer, deferredLightingShader);
 
         // Skybox after lighting — GBuffer depth was blitted by rendererLightingPass
+        profileGpuPassBegin(GPU_PASS_SKYBOX);
         glDepthFunc(GL_LEQUAL);
         glDepthMask(GL_FALSE);
         glUseProgram(skyboxShader);
@@ -1916,10 +1927,12 @@ static void renderGameScene()
         glBindVertexArray(0);
         glDepthMask(GL_TRUE);
         glDepthFunc(GL_LESS);
+        profileGpuPassEnd();
     }
     else
     {
         // Forward fallback: draw skybox first
+        profileGpuPassBegin(GPU_PASS_SKYBOX);
         glDepthFunc(GL_LEQUAL);
         glDepthMask(GL_FALSE);
         glUseProgram(skyboxShader);
@@ -1929,6 +1942,7 @@ static void renderGameScene()
         glBindVertexArray(0);
         glDepthMask(GL_TRUE);
         glDepthFunc(GL_LESS);
+        profileGpuPassEnd();
     }
 
     // Draw collider gizmos for all scene entities with a configured collider (edit mode)
@@ -2205,14 +2219,16 @@ static void drawViewportWindow()
         b8 activeFBOReady = (viewportFBs[activeFBO].fbo != 0);    // Post-processing pipeline: render active FBO through shader to final display FBO
     if (shaderReady && finalFBOReady && activeFBOReady) {
         // Bind final display FBO as render target
+        profileGpuPassBegin(GPU_PASS_POST);
         bindFramebuffer(&finalDisplayFB);
         glClear(GL_COLOR_BUFFER_BIT);
-        
+
         // Render active FBO through post-processing shader
         renderFBOToScreen(activeFBO, fboShader);
-        
+
         // Unbind FBO
         unbindFramebuffer();
+        profileGpuPassEnd();
         
         // Display the processed result
         ImGui::Image((void *)(intptr_t)finalDisplayFB.texture, ImVec2(targetW, targetH),
@@ -4692,6 +4708,229 @@ static f32 profilerAvgFrameTime = 0.0f;
 static f32 profilerMinFrameTime = 9999.0f;
 static f32 profilerMaxFrameTime = 0.0f;
 
+// ── GPU section of the Profiler ──────────────────────────────────────────────────────────────
+//
+// Lines here are kept under about 32 characters: the panel is about 330 px wide at 1920.
+
+// The pass times are read back a frame or two late and jump around from frame to frame, so
+// the bars show a running average: each new value moves the average a tenth of the way.
+static const f32 GPU_SMOOTHING = 0.1f;
+static f32 g_gpuSmoothPassUs[GPU_PASS_COUNT] = {0};
+static f32 g_gpuSmoothFrameUs = 0.0f;
+
+static void smoothToward(f32 *average, f32 value)
+{
+    if (*average <= 0.0f) { *average = value; return; }   // first value: start there, not at 0
+    *average += (value - *average) * GPU_SMOOTHING;
+}
+
+// A bar with the name on the left and "ms  share" on the right, in the editor's green.
+static void drawGpuBar(const c8 *name, f32 ms, f32 share)
+{
+    const ImU32 BAR_BACK = IM_COL32(27, 31, 37, 255);
+    const ImU32 BAR_FILL = IM_COL32(47, 107, 74, 255);
+    const ImU32 TEXT_COL = IM_COL32(197, 202, 209, 255);
+
+    f32 width  = ImGui::GetContentRegionAvail().x;
+    f32 height = ImGui::GetFrameHeight();
+    ImVec2 topLeft = ImGui::GetCursorScreenPos();
+    ImVec2 bottomRight = ImVec2(topLeft.x + width, topLeft.y + height);
+
+    if (share < 0.0f) share = 0.0f;
+    if (share > 1.0f) share = 1.0f;
+
+    ImDrawList *draw = ImGui::GetWindowDrawList();
+    draw->AddRectFilled(topLeft, bottomRight, BAR_BACK, 3.0f);
+    if (share > 0.0f)
+        draw->AddRectFilled(topLeft, ImVec2(topLeft.x + width * share, bottomRight.y), BAR_FILL, 3.0f);
+
+    f32 textY = topLeft.y + (height - ImGui::GetTextLineHeight()) * 0.5f;
+    draw->AddText(ImVec2(topLeft.x + 6.0f, textY), TEXT_COL, name);
+
+    c8 right[32];
+    snprintf(right, sizeof(right), "%.2f ms %3.0f%%", ms, share * 100.0f);
+    f32 rightWidth = ImGui::CalcTextSize(right).x;
+    draw->AddText(ImVec2(bottomRight.x - rightWidth - 6.0f, textY), TEXT_COL, right);
+
+    ImGui::Dummy(ImVec2(width, height));
+}
+
+// The colour key for the current debug view. Only drawn when it is not Lit.
+static void drawDebugViewLegend()
+{
+    if (!renderer || renderer->debugView == DEBUG_VIEW_LIT) return;
+
+    u32 view = renderer->debugView;
+    ImGui::Text("View: %s", debugViewName(view));
+
+    if (view == DEBUG_VIEW_ALBEDO)
+    {
+        ImGui::TextDisabled("Flat colour of each surface.");
+        return;
+    }
+    if (view == DEBUG_VIEW_NORMALS)
+    {
+        ImGui::TextDisabled("Colour = direction the");
+        ImGui::TextDisabled("surface faces (xyz = rgb).");
+        return;
+    }
+    if (view == DEBUG_VIEW_DEPTH)
+    {
+        ImGui::TextDisabled("White = at the camera,");
+        ImGui::TextDisabled("black = 50 units or more.");
+        return;
+    }
+    if (view == DEBUG_VIEW_ROUGH_METAL)
+    {
+        ImGui::TextDisabled("Red = roughness,");
+        ImGui::TextDisabled("green = metallic.");
+        return;
+    }
+
+    // Heat maps: black for 0, then a ramp that reaches red at DEBUG_HEAT_MAX.
+    if (view == DEBUG_VIEW_LIGHT_COUNT) ImGui::TextDisabled("Lights reaching each pixel.");
+    else                                ImGui::TextDisabled("Fragments drawn on each pixel.");
+
+    const f32 SWATCH_W = 20.0f;
+    f32 height = ImGui::GetFrameHeight() * 0.7f;
+    f32 rampWidth = ImGui::GetContentRegionAvail().x - SWATCH_W - 6.0f;
+    if (rampWidth < 40.0f) rampWidth = 40.0f;
+
+    ImVec2 origin = ImGui::GetCursorScreenPos();
+    ImDrawList *draw = ImGui::GetWindowDrawList();
+
+    // The black swatch is "0".
+    draw->AddRectFilled(origin, ImVec2(origin.x + SWATCH_W, origin.y + height), IM_COL32(0, 0, 0, 255), 2.0f);
+    draw->AddRect(origin, ImVec2(origin.x + SWATCH_W, origin.y + height), IM_COL32(60, 66, 76, 255), 2.0f);
+
+    // The ramp: one gradient quad per segment of debugHeatColour.
+    const u32 SEGMENTS = 16;
+    f32 rampLeft = origin.x + SWATCH_W + 6.0f;
+    for (u32 s = 0; s < SEGMENTS; s++)
+    {
+        f32 t0 = (f32)s / (f32)SEGMENTS;
+        f32 t1 = (f32)(s + 1) / (f32)SEGMENTS;
+        Vec3 c0 = debugHeatColour(t0);
+        Vec3 c1 = debugHeatColour(t1);
+        ImU32 col0 = IM_COL32((int)(c0.x * 255), (int)(c0.y * 255), (int)(c0.z * 255), 255);
+        ImU32 col1 = IM_COL32((int)(c1.x * 255), (int)(c1.y * 255), (int)(c1.z * 255), 255);
+        ImVec2 a = ImVec2(rampLeft + rampWidth * t0, origin.y);
+        ImVec2 b = ImVec2(rampLeft + rampWidth * t1, origin.y + height);
+        draw->AddRectFilledMultiColor(a, b, col0, col1, col1, col0);
+    }
+
+    // Labels under the key: 0 under the swatch, then 1 and DEBUG_HEAT_MAX+ at the ends of the ramp.
+    ImGui::Dummy(ImVec2(rampWidth + SWATCH_W + 6.0f, height));
+    ImVec2 labelPos = ImGui::GetCursorScreenPos();
+    const ImU32 LABEL_COL = IM_COL32(111, 119, 131, 255);
+    draw->AddText(ImVec2(origin.x + 4.0f, labelPos.y), LABEL_COL, "0");
+    draw->AddText(ImVec2(rampLeft, labelPos.y), LABEL_COL, "1");
+    c8 top[8];
+    snprintf(top, sizeof(top), "%d+", DEBUG_HEAT_MAX);
+    draw->AddText(ImVec2(rampLeft + rampWidth - ImGui::CalcTextSize(top).x, labelPos.y), LABEL_COL, top);
+    ImGui::Dummy(ImVec2(0.0f, ImGui::GetTextLineHeight()));
+}
+
+static void drawRenderTargetList()
+{
+    const GpuRenderTarget *targets = NULL;
+    u32 count = profileRenderTargetList(&targets);
+
+    u64 totalBytes = 0;
+    for (u32 i = 0; i < count; i++)
+        totalBytes += targets[i].bytes;
+
+    c8 header[64];
+    snprintf(header, sizeof(header), "Render targets: %u, %.1f MB###rtlist", count, (f32)totalBytes / (1024.0f * 1024.0f));
+    if (!ImGui::TreeNode(header)) return;
+
+    // Two lines per target so a long name still fits: the name, then size, format and memory.
+    for (u32 i = 0; i < count; i++)
+    {
+        ImGui::TextUnformatted(targets[i].name);
+        ImGui::TextDisabled("  %ux%u %s %.2f MB", targets[i].width, targets[i].height,
+                            targets[i].format, (f32)targets[i].bytes / (1024.0f * 1024.0f));
+    }
+    ImGui::TextDisabled("Sizes are width x height x bytes");
+    ImGui::TextDisabled("per pixel; no mips or padding.");
+    ImGui::TreePop();
+}
+
+static void drawGpuProfilerSection(const ProfileFrame *prof)
+{
+    if (!ImGui::CollapsingHeader("GPU", ImGuiTreeNodeFlags_DefaultOpen)) return;
+    if (!prof)
+    {
+        ImGui::TextDisabled("(no data)");
+        return;
+    }
+
+    // Smooth the numbers.
+    smoothToward(&g_gpuSmoothFrameUs, (f32)prof->gpuFrameTime_us);
+    f32 passSumUs = 0.0f;
+    for (u32 p = 0; p < GPU_PASS_COUNT; p++)
+    {
+        smoothToward(&g_gpuSmoothPassUs[p], (f32)prof->gpuPassTime_us[p]);
+        passSumUs += g_gpuSmoothPassUs[p];
+    }
+
+    // Shares are of the frame's GPU time. If the passes add up to more than the frame (the
+    // frame query and the pass timestamps are read at different frames), use their sum so no
+    // bar passes 100%.
+    f32 denominator = (g_gpuSmoothFrameUs > passSumUs) ? g_gpuSmoothFrameUs : passSumUs;
+    if (denominator <= 0.0f)
+    {
+        ImGui::TextDisabled("(waiting for GPU timers)");
+    }
+    else
+    {
+        // The frame figure is the GPU's clock from the start of the frame to the end of it, so it
+        // includes time the GPU sat idle (waiting for vsync or for the CPU). The passes are the work.
+        ImGui::Text("GPU frame:  %.2f ms", g_gpuSmoothFrameUs / 1000.0f);
+        ImGui::TextDisabled("In passes:  %.2f ms", passSumUs / 1000.0f);
+
+        for (u32 p = 0; p < GPU_PASS_COUNT; p++)
+        {
+            f32 us = g_gpuSmoothPassUs[p];
+            drawGpuBar(profileGpuPassName((GpuPass)p), us / 1000.0f, us / denominator);
+        }
+
+        // The rest of the frame: GPU work outside any named pass, and idle time between them.
+        f32 unattributedUs = g_gpuSmoothFrameUs - passSumUs;
+        if (unattributedUs < 0.0f) unattributedUs = 0.0f;
+        drawGpuBar("Idle or unnamed", unattributedUs / 1000.0f, unattributedUs / denominator);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Time the GPU sat idle (vsync, or waiting\nfor the CPU) plus work outside a named pass.");
+    }
+
+    ImGui::Spacing();
+    if (ImGui::BeginTable("##gpucounters", 2, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg))
+    {
+        ImGui::TableSetupColumn("Counter", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Count",   ImGuiTableColumnFlags_WidthFixed, 90.0f);
+        ImGui::TableHeadersRow();
+
+        auto row = [](const char *label, u32 value)
+        {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(label);
+            ImGui::TableSetColumnIndex(1); ImGui::Text("%u", value);
+        };
+        row("Draw calls",       prof->drawCalls);
+        row("  instanced",      prof->instancedDraws);
+        row("  indirect",       prof->indirectDraws);
+        row("  indirect cmds",  prof->indirectCommands);
+        row("Triangles",        prof->triangles);
+        row("Shader binds",     prof->shaderBinds);
+        row("Texture binds",    prof->textureBinds);
+        ImGui::EndTable();
+    }
+
+    ImGui::Spacing();
+    drawDebugViewLegend();
+    drawRenderTargetList();
+}
+
 static void drawProfilerWindow()
 {
     if (!showProfiler) return;
@@ -4771,6 +5010,10 @@ static void drawProfilerWindow()
             ImGui::TextDisabled("(no data)");
         }
     }
+
+    ImGui::Separator();
+
+    drawGpuProfilerSection(prof);
 
     ImGui::Separator();
 
@@ -8369,6 +8612,181 @@ static void selfTestScrollInspector(f32 fraction)
     ImGui::SetScrollY(window, window->ScrollMax.y * fraction);
 }
 
+// GPU self-test, switched on by DRUID_EDITOR_SELFTEST_GPU=1: four lights in the scene, one
+// viewport picture per debug view in edit mode and again in play mode, GPU pass times and
+// GPU object labels in the log.
+static b8 g_selfTestGpu = false;
+
+static void selfTestScrollWindow(const c8 *windowName, f32 fraction)
+{
+    ImGuiWindow *window = ImGui::FindWindowByName(windowName);
+    if (!window) return;
+    ImGui::SetScrollY(window, window->ScrollMax.y * fraction);
+}
+
+// Lights with overlapping ranges, so the light count view has different counts to show.
+static void selfTestAddGpuLights(void)
+{
+    struct TestLight { Vec3 pos; f32 range; f32 r, g, b; u32 type; };
+    const TestLight lights[] = {
+        {{-4.0f, 2.0f,  2.0f},  8.0f, 1.0f, 0.3f, 0.2f, LIGHT_TYPE_POINT},
+        {{ 3.0f, 2.0f,  1.0f},  6.0f, 0.2f, 0.4f, 1.0f, LIGHT_TYPE_POINT},
+        {{ 0.0f, 3.0f,  3.0f}, 12.0f, 1.0f, 1.0f, 0.9f, LIGHT_TYPE_POINT},
+        {{ 0.0f, 5.0f,  0.0f}, 10.0f, 0.3f, 1.0f, 0.3f, LIGHT_TYPE_SPOT},
+    };
+    const u32 count = (u32)(sizeof(lights) / sizeof(lights[0]));
+    for (u32 i = 0; i < count; i++)
+    {
+        addSceneLight();
+        u32 id = entityCount - 1;
+        positions[id] = lights[i].pos;
+        if (lightRanges)      lightRanges[id]      = lights[i].range;
+        if (lightColorRs)     lightColorRs[id]     = lights[i].r;
+        if (lightColorGs)     lightColorGs[id]     = lights[i].g;
+        if (lightColorBs)     lightColorBs[id]     = lights[i].b;
+        if (lightIntensities) lightIntensities[id] = 3.0f;
+        if (lightTypes)       lightTypes[id]       = lights[i].type;
+    }
+}
+
+// A few coloured boxes standing behind each other, so the albedo and roughness/metallic views
+// have different values to show and the overdraw view has pixels covered more than once.
+// The materials are added in memory only: the self-test never saves.
+static void selfTestAddGpuBoxes(void)
+{
+    struct TestBox { Vec3 pos; f32 size; Vec3 colour; f32 roughness; f32 metallic; };
+    const TestBox boxes[] = {
+        {{-4.0f, 1.5f, -2.0f}, 1.5f, {0.9f, 0.2f, 0.2f}, 0.2f, 0.0f},   // red, smooth, in front
+        {{-4.0f, 1.0f, -5.0f}, 1.0f, {0.2f, 0.8f, 0.2f}, 0.8f, 0.0f},   // green, rough, behind it
+        {{-4.0f, 1.0f, -8.0f}, 1.0f, {0.9f, 0.8f, 0.2f}, 0.5f, 0.5f},   // yellow, behind both
+        {{ 4.0f, 1.0f, -3.0f}, 1.0f, {0.3f, 0.4f, 1.0f}, 0.3f, 1.0f},   // blue metal
+    };
+    const u32 count = (u32)(sizeof(boxes) / sizeof(boxes[0]));
+    for (u32 i = 0; i < count; i++)
+    {
+        if (resources->materialUsed >= resources->materialCount) return;
+        u32 materialIndex = resources->materialUsed++;
+        Material material = {0};
+        material.colour       = boxes[i].colour;
+        material.roughness    = boxes[i].roughness;
+        material.metallic     = boxes[i].metallic;
+        material.transparency = 1.0f;
+        resources->materialBuffer[materialIndex] = material;
+
+        u32 id = addSceneEntity("Test box", "Box", SCENE_COLLIDER_NONE);
+        if (id == NO_ENTITY) return;
+        positions[id]         = boxes[i].pos;
+        scales[id]            = {boxes[i].size, boxes[i].size, boxes[i].size};
+        entityMaterialIDs[id] = materialIndex;
+    }
+}
+
+static void selfTestLogGpuTimes(const c8 *tag)
+{
+    const ProfileFrame *prof = profileGetCurrentFrame();
+    if (!prof) return;
+    INFO("selftest: gpu [%s] frame %.3f ms, passes %.3f ms: geometry %.3f lighting %.3f skybox %.3f post %.3f gizmos %.3f ui %.3f other %.3f",
+         tag, prof->gpuFrameTime_us / 1000.0, prof->gpuPassSum_us / 1000.0,
+         prof->gpuPassTime_us[GPU_PASS_GEOMETRY] / 1000.0, prof->gpuPassTime_us[GPU_PASS_LIGHTING] / 1000.0,
+         prof->gpuPassTime_us[GPU_PASS_SKYBOX] / 1000.0, prof->gpuPassTime_us[GPU_PASS_POST] / 1000.0,
+         prof->gpuPassTime_us[GPU_PASS_GIZMOS] / 1000.0, prof->gpuPassTime_us[GPU_PASS_UI] / 1000.0,
+         prof->gpuPassTime_us[GPU_PASS_OTHER] / 1000.0);
+    INFO("selftest: counters [%s] draws %u (instanced %u, indirect %u/%u cmds) tris %u shader binds %u texture binds %u",
+         tag, prof->drawCalls, prof->instancedDraws, prof->indirectDraws, prof->indirectCommands,
+         prof->triangles, prof->shaderBinds, prof->textureBinds);
+}
+
+// Reads GPU labels back from the driver: the proof they exist without a capture tool.
+static void selfTestLogGpuLabels(void)
+{
+    if (!gpuDebugAvailable())
+    {
+        INFO("selftest: KHR_debug is not available, no labels to read back");
+        return;
+    }
+    c8 label[128];
+    struct { const c8 *what; GLenum identifier; u32 name; } probes[8];
+    u32 probeCount = 0;
+    GBuffer *gb = (renderer && renderer->activeGBuffer != (u32)-1)
+                  ? (GBuffer *)bufferGet(&renderer->gBuffers, renderer->activeGBuffer) : NULL;
+    if (gb)
+    {
+        probes[probeCount++] = {"G-buffer FBO",        GL_FRAMEBUFFER, gb->fbo};
+        probes[probeCount++] = {"G-buffer normal tex", GL_TEXTURE,     gb->normalTex};
+    }
+    probes[probeCount++] = {"lighting program",  GL_PROGRAM,     deferredLightingShader};
+    probes[probeCount++] = {"viewport FBO 0",    GL_FRAMEBUFFER, viewportFBs[0].fbo};
+    probes[probeCount++] = {"final display FBO", GL_FRAMEBUFFER, finalDisplayFB.fbo};
+    if (renderer) probes[probeCount++] = {"light SSBO", GL_BUFFER, renderer->lightSSBO};
+    for (u32 i = 0; i < probeCount; i++)
+    {
+        if (gpuGetLabel(probes[i].identifier, probes[i].name, label, sizeof(label)))
+            INFO("selftest: label of %s (GL name %u) = \"%s\"", probes[i].what, probes[i].name, label);
+        else
+            ERROR("selftest: %s (GL name %u) has no label", probes[i].what, probes[i].name);
+    }
+}
+
+static void selfTestLogRenderTargets(void)
+{
+    const GpuRenderTarget *targets = NULL;
+    u32 count = profileRenderTargetList(&targets);
+    u64 total = 0;
+    for (u32 i = 0; i < count; i++)
+    {
+        INFO("selftest: render target \"%s\" %ux%u %s %.2f MB", targets[i].name, targets[i].width,
+             targets[i].height, targets[i].format, (f64)targets[i].bytes / (1024.0 * 1024.0));
+        total += targets[i].bytes;
+    }
+    INFO("selftest: %u render targets, %.2f MB", count, (f64)total / (1024.0 * 1024.0));
+}
+
+// One picture per debug view, a few frames each (set it, let it settle, log, save it), then back to Lit.
+static const u32 SELFTEST_VIEW_STEP_FRAMES = 8;
+static const u32 SELFTEST_VIEW_LOG_STEP = 6;     // GPU times are logged well after the view was set and after the last picture read-back
+static const u32 SELFTEST_VIEW_SHOT_STEP = 7;
+static const u32 SELFTEST_VIEW_BLOCK_FRAMES = DEBUG_VIEW_COUNT * SELFTEST_VIEW_STEP_FRAMES + 2;
+
+static void selfTestViewBlock(u32 frame, u32 blockStart, const c8 *modeTag, const c8 *outDir)
+{
+    static const c8 *const slugs[DEBUG_VIEW_COUNT] =
+        { "lit", "albedo", "normals", "depth", "roughmetal", "lightcount", "overdraw" };
+
+    if (!renderer || frame < blockStart) return;
+    u32 offset = frame - blockStart;
+    if (offset == DEBUG_VIEW_COUNT * SELFTEST_VIEW_STEP_FRAMES)
+    {
+        renderer->debugView = DEBUG_VIEW_LIT;
+        return;
+    }
+    if (offset > DEBUG_VIEW_COUNT * SELFTEST_VIEW_STEP_FRAMES) return;
+
+    u32 view = offset / SELFTEST_VIEW_STEP_FRAMES;
+    u32 step = offset % SELFTEST_VIEW_STEP_FRAMES;
+    if (step == 0)
+    {
+        renderer->debugView = view;
+        ImGui::SetWindowFocus("Profiler");
+    }
+    if (step == 1 && view == DEBUG_VIEW_LIT)
+        selfTestScrollWindow("Profiler", 0.2f);    // the top of the GPU section: frame time and the pass bars
+    if (step == 1 && (view == DEBUG_VIEW_LIGHT_COUNT || view == DEBUG_VIEW_OVERDRAW))
+        selfTestScrollWindow("Profiler", 0.3f);    // further down: the counters and the heat map key
+    if (step == SELFTEST_VIEW_LOG_STEP)
+        selfTestLogGpuTimes(slugs[view]);
+    if (step == SELFTEST_VIEW_SHOT_STEP)
+    {
+        c8 file[96];
+        snprintf(file, sizeof(file), "selftest_%s_view_%u_%s.bmp", modeTag, view, slugs[view]);
+        selfTestSaveViewport(outDir, file);
+        if (view == DEBUG_VIEW_LIT || view == DEBUG_VIEW_LIGHT_COUNT || view == DEBUG_VIEW_OVERDRAW)
+        {
+            snprintf(file, sizeof(file), "selftest_%s_window_%s.bmp", modeTag, slugs[view]);
+            g_selfTestWindowShotName = strdup(file);   // leaks a few bytes in a test run; the name must outlive this call
+        }
+    }
+}
+
 // Called once per frame. Does nothing unless the self-test is switched on.
 static void editorSelfTestTick(void)
 {
@@ -8382,6 +8800,7 @@ static void editorSelfTestTick(void)
     {
         checked = true;
         active  = (getenv("DRUID_EDITOR_SELFTEST") != NULL);
+        g_selfTestGpu = (getenv("DRUID_EDITOR_SELFTEST_GPU") != NULL);
         outDir  = getenv("DRUID_EDITOR_SELFTEST_OUT");
         if (!outDir) outDir = ".";
         g_selfTestOutDir = outDir;
@@ -8406,10 +8825,14 @@ static void editorSelfTestTick(void)
     const u32 FRAME_PROFILER_SHOT  = 64;   // Profiler tab brought forward
     const u32 FRAME_INSPECTOR_BACK = 65;
     const u32 FRAME_RUNTIME_IDLE   = 66;   // Entities > Runtime while the game is not running
-    const u32 FRAME_PLAY           = 70;
-    const u32 FRAME_PLAY_SHOT      = 245;  // about 3 seconds of play
-    const u32 FRAME_PLAY_END       = 248;  // Inspector scrolled down to the archetype fields
-    const u32 FRAME_EXIT           = 252;
+    // With the GPU self-test, a block of debug view pictures runs before Play and another after it.
+    const u32 viewBlock            = g_selfTestGpu ? SELFTEST_VIEW_BLOCK_FRAMES : 0;
+    const u32 FRAME_VIEWS_EDIT     = 70;
+    const u32 FRAME_PLAY           = 70 + viewBlock;
+    const u32 FRAME_PLAY_SHOT      = 245 + viewBlock;  // about 3 seconds of play
+    const u32 FRAME_PLAY_END       = 248 + viewBlock;  // Inspector scrolled down to the archetype fields
+    const u32 FRAME_VIEWS_PLAY     = FRAME_PLAY_END + 2;
+    const u32 FRAME_EXIT           = 252 + viewBlock * 2;
 
     if (frame == FRAME_BUILD_SCENE)
     {
@@ -8439,7 +8862,18 @@ static void editorSelfTestTick(void)
             currentInspectorState = ENTITY_VIEW;
             inspectorEntityID     = playerEntity;
         }
+        if (g_selfTestGpu && playerEntity != NO_ENTITY)
+        {
+            selfTestAddGpuLights();
+            selfTestAddGpuBoxes();
+            inspectorEntityID = playerEntity;   // adding lights selected the last one
+        }
         INFO("selftest: scene built, %u entities", entityCount);
+    }
+    if (g_selfTestGpu && frame == FRAME_BUILD_SCENE + 10)
+    {
+        selfTestLogGpuLabels();
+        selfTestLogRenderTargets();
     }
     // The Inspector shares a tab strip with other panels. Bring it forward for the pictures.
     if (frame == FRAME_BUILD_SCENE + 1) ImGui::SetWindowFocus("Inspector");
@@ -8496,6 +8930,7 @@ static void editorSelfTestTick(void)
     if (frame == FRAME_RUNTIME_IDLE)     g_entitiesTabRequest = ENTITIES_TAB_RUNTIME;
     if (frame == FRAME_RUNTIME_IDLE + 2) g_selfTestWindowShotName = "selftest_window_runtime_idle.bmp";
     if (frame == FRAME_RUNTIME_IDLE + 3) g_entitiesTabRequest = ENTITIES_TAB_SCENE;
+    if (g_selfTestGpu) selfTestViewBlock(frame, FRAME_VIEWS_EDIT, "edit", outDir);
     if (frame == FRAME_PLAY)      doBuildAndRun();
     if (frame > FRAME_PLAY && frame % 30 == 0 && playerEntity != NO_ENTITY && playerEntity < entityCount)
     {
@@ -8513,6 +8948,12 @@ static void editorSelfTestTick(void)
     }
     if (frame == FRAME_PLAY_SHOT + 1) selfTestScrollInspector(1.0f);
     if (frame == FRAME_PLAY_END)      g_selfTestWindowShotName = "selftest_window_play_end.bmp";
+    if (g_selfTestGpu && frame >= FRAME_VIEWS_PLAY) selfTestViewBlock(frame, FRAME_VIEWS_PLAY, "play", outDir);
+    if (g_selfTestGpu && frame == FRAME_EXIT - 1)
+    {
+        selfTestLogGpuTimes("end");
+        selfTestLogRenderTargets();
+    }
     if (frame == FRAME_EXIT)
     {
         selfTestSaveLog(outDir);
@@ -8629,6 +9070,19 @@ void drawDockspaceAndPanels()
             if (ImGui::MenuItem("Draw Lights", NULL, showLightGizmos))
             {
                 showLightGizmos = !showLightGizmos;
+            }
+            if (renderer)
+            {
+                // The lighting pass draws this instead of the lit frame (see DebugView in druid.h).
+                ImGui::Separator();
+                int view = (int)renderer->debugView;
+                const c8 *viewNames[DEBUG_VIEW_COUNT];
+                for (u32 v = 0; v < DEBUG_VIEW_COUNT; v++)
+                    viewNames[v] = debugViewName(v);
+                ImGui::SetNextItemWidth(170.0f);
+                if (ImGui::Combo("Debug view", &view, viewNames, DEBUG_VIEW_COUNT))
+                    renderer->debugView = (u32)view;
+                ImGui::Separator();
             }
             if (ImGui::MenuItem("Debug", NULL, showDebug))
                 showDebug = !showDebug;

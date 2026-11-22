@@ -15,7 +15,17 @@ void initIDFramebuffer()
 
 u32 count = 0;
 
+static void renderIDPassBody();
+
+// The picking pass is GPU work the user never sees; time it as "Other".
 void renderIDPass()
+{
+    profileGpuPassBegin(GPU_PASS_OTHER);
+    renderIDPassBody();
+    profileGpuPassEnd();
+}
+
+static void renderIDPassBody()
 {
     // Ensure ID framebuffer exists in multi-FBO system
     if (viewportFBs[ID_FBO_INDEX].fbo == 0)

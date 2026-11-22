@@ -24,6 +24,7 @@ void instanceBufferCreate(InstanceBuffer* buf, u32 capacity)
         glBufferStorage(GL_SHADER_STORAGE_BUFFER, size, NULL, storageFlags);
         buf->maps[i] = (Mat4 *)glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, size, mapFlags);
         buf->fences[i] = NULL;
+        gpuLabelf(GL_BUFFER, buf->buffer[i], "Instance buffer %u (frame %u)", buf->buffer[i], i);
 
         if (!buf->maps[i])
         {

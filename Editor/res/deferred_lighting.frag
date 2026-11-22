@@ -8,6 +8,17 @@ uniform sampler2D gNormal;
 uniform sampler2D gAlbedoSpec;
 uniform samplerCube envMap;
 
+// The geometry pass's stencil byte: how many fragments were drawn on each pixel (Overdraw view).
+// Bound by rendererLightingPass in that view only. The binding is fixed in the shader, so a
+// caller that does not know about this sampler (the editor's preview renderer) still leaves
+// it on a unit of its own instead of unit 0, where two sampler types would clash.
+layout (binding = 4) uniform usampler2D gStencil;
+
+// What to draw instead of the lit frame. Set by rendererLightingPass from Renderer.debugView.
+// The numbers are the DebugView enum in druid.h.
+//   0 lit  1 albedo  2 normals  3 depth  4 roughness/metallic  5 light count  6 overdraw
+uniform int u_debugView = 0;
+
 layout (std140, binding = 0) uniform CoreShaderData
 {
     vec3 camPos;
@@ -37,6 +48,44 @@ layout (std430, binding = 3) buffer LightBuffer
 };
 
 const float PI = 3.14159265359;
+
+// Debug view constants. HEAT_MAX is DEBUG_HEAT_MAX in druid.h and the colour ramp is
+// debugHeatColour there: keep all three in step, the editor's legend draws that ramp.
+const float HEAT_MAX         = 8.0;
+const float DEPTH_VIEW_RANGE = 50.0;   // the depth view goes from white at the camera to black here
+
+// 0 is black, 1..HEAT_MAX run blue, cyan, green, yellow, red. More than HEAT_MAX stays red.
+vec3 heatColour(float count)
+{
+    if (count < 0.5)
+        return vec3(0.0);
+    float t = clamp((count - 1.0) / (HEAT_MAX - 1.0), 0.0, 1.0);
+    if (t < 0.25) return mix(vec3(0.0, 0.0, 1.0), vec3(0.0, 1.0, 1.0), t / 0.25);
+    if (t < 0.50) return mix(vec3(0.0, 1.0, 1.0), vec3(0.0, 1.0, 0.0), (t - 0.25) / 0.25);
+    if (t < 0.75) return mix(vec3(0.0, 1.0, 0.0), vec3(1.0, 1.0, 0.0), (t - 0.50) / 0.25);
+    return mix(vec3(1.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), (t - 0.75) / 0.25);
+}
+
+// Does this light reach the pixel? The same range and cone tests as evalLight, which is the
+// cost the light count view is meant to show.
+bool lightReaches(Light l, vec3 fragPos)
+{
+    if (l.type == 1u) // directional: reaches everything
+        return true;
+
+    vec3 toLight = vec3(l.posX, l.posY, l.posZ) - fragPos;
+    float dist = length(toLight);
+    if (dist >= l.range)
+        return false;
+
+    if (l.type == 2u) // spot
+    {
+        vec3 L = toLight / max(dist, 0.0001);
+        float theta = dot(L, normalize(-vec3(l.dirX, l.dirY, l.dirZ)));
+        return theta > l.outerCone;
+    }
+    return true;
+}
 
 float distributionGGX(vec3 N, vec3 H, float roughness)
 {
@@ -130,8 +179,56 @@ void main()
     vec3  albedo       = albedoEmiss.rgb;
     float emissiveVal  = albedoEmiss.a;
 
+    // Overdraw: the geometry pass counted fragments in the stencil byte, so it is the only
+    // view that does not depend on what the G-buffer colour targets hold.
+    if (u_debugView == 6)
+    {
+        ivec2 pixel = ivec2(TexCoords * vec2(textureSize(gStencil, 0)));
+        uint drawn = texelFetch(gStencil, pixel, 0).r;
+        if (drawn == 0u)
+            discard;
+        FragColor = vec4(heatColour(float(drawn)), 1.0);
+        return;
+    }
+
     if (normRough.rgb == vec3(0.0))
         discard;
+
+    // The other debug views show a G-buffer channel, or count lights. Sky pixels (no normal)
+    // were discarded above, so the skybox still shows behind them.
+    if (u_debugView == 1)
+    {
+        FragColor = vec4(albedo, 1.0);
+        return;
+    }
+    if (u_debugView == 2)
+    {
+        FragColor = vec4(N * 0.5 + 0.5, 1.0);
+        return;
+    }
+    if (u_debugView == 3)
+    {
+        float viewDepth = -(view * vec4(FragPos, 1.0)).z;
+        float grey = 1.0 - clamp(viewDepth / DEPTH_VIEW_RANGE, 0.0, 1.0);
+        FragColor = vec4(vec3(grey), 1.0);
+        return;
+    }
+    if (u_debugView == 4)
+    {
+        FragColor = vec4(roughnessVal, metallicVal, 0.0, 1.0);
+        return;
+    }
+    if (u_debugView == 5)
+    {
+        float reaching = 0.0;
+        for (uint i = 0u; i < lightCount; i++)
+        {
+            if (lightReaches(lights[i], FragPos))
+                reaching += 1.0;
+        }
+        FragColor = vec4(heatColour(reaching), 1.0);
+        return;
+    }
 
     if (emissiveVal > 0.0)
     {

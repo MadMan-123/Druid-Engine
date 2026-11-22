@@ -82,6 +82,7 @@ u32 createComputeProgram(const c8 *computePath)
     glDetachShader(program, shader);
     glDeleteShader(shader);
 
+    gpuLabel(GL_PROGRAM, program, computePath);
     return program;
 }
 
@@ -174,6 +175,8 @@ u32 createGraphicsProgram(const c8 *vertPath, const c8 *fragPath)
         }
     }
 
+    // The fragment shader's file name: in a GPU capture the program reads "res/engine/gbuffer.frag".
+    gpuLabel(GL_PROGRAM, program, fragPath);
     return program;
 }
 
@@ -300,6 +303,7 @@ u32 createGraphicsProgramWithGeometry(const c8 *vertPath,
         glUniformBlockBinding(program, blockIndex, CORE_UBO_BINDING);
     }
 
+    gpuLabel(GL_PROGRAM, program, fragPath);
     return program;
 }
 

@@ -1060,7 +1060,9 @@ void render(f32 dt)
     }
 
     ImGui::Render();
+    profileGpuPassBegin(GPU_PASS_UI);
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    profileGpuPassEnd();
     editorSelfTestCaptureWindow();
 
     // multi-viewport support
