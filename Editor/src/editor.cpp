@@ -6,6 +6,7 @@
 #include "hub.h"
 #include "project_builder.h"
 #include "archetype_header.h"
+#include "changes.h"
 #include "../deps/imgui/imgui.h"
 #include "../deps/imgui/imgui_impl_opengl3.h"
 #include "../deps/imgui/imgui_impl_sdl3.h"
@@ -5117,6 +5118,15 @@ static void drawProfilerWindow()
 }
 static Vec3 EulerAnglesDegrees = v3Zero;
 
+void editorRefreshInspectorRotation(void)
+{
+    if (currentInspectorState != ENTITY_VIEW || inspectorEntityID >= entityCount || !rotations) return;
+    Vec3 eulerRadians = eulerFromQuat(rotations[inspectorEntityID]);
+    EulerAnglesDegrees.x = degrees(eulerRadians.x);
+    EulerAnglesDegrees.y = degrees(eulerRadians.y);
+    EulerAnglesDegrees.z = degrees(eulerRadians.z);
+}
+
 // Helper: create a blank scene, resetting all editor state.
 static void createBlankScene(u32 capacity)
 {
@@ -5144,12 +5154,13 @@ static void createBlankScene(u32 capacity)
     inspectorEntityID    = 0;
     currentInspectorState = EMPTY_VIEW;
     manipulateTransform  = false;
+    changesSceneReplaced();
 
     INFO("Created blank scene with capacity %u", entitySizeCache);
 }
 
 // Helper: load a scene file into the editor, replacing the current scene.
-static void editorLoadSceneFile(const c8 *filePath)
+void editorLoadSceneFile(const c8 *filePath)
 {
     SceneData sd = loadScene(filePath);
     if (sd.archetypeCount > 0 && sd.archetypes)
@@ -5203,6 +5214,7 @@ static void editorLoadSceneFile(const c8 *filePath)
         inspectorEntityID    = 0;
         currentInspectorState = EMPTY_VIEW;
         manipulateTransform  = false;
+        changesSceneReplaced();
 
         INFO("Loaded scene from %s (%u entities)", filePath, entityCount);
     }
@@ -8393,6 +8405,7 @@ static void buildDefaultLayout(ImGuiID dockspaceID, ImVec2 size)
 
     ImGui::DockBuilderDockWindow("Build Log", rightBottom);
     ImGui::DockBuilderDockWindow("Output", rightBottom);
+    ImGui::DockBuilderDockWindow("Changes", rightBottom);
 
     ImGui::DockBuilderFinish(dockspaceID);
 }
@@ -8558,6 +8571,121 @@ static void selfTestScrollInspector(f32 fraction)
     ImGui::SetScrollY(window, window->ScrollMax.y * fraction);
 }
 
+// Undo / redo through the same calls the UI makes (Create menu, gizmo-style
+// moves, the name box, Delete, Edit > Undo / Redo, a click in the Changes panel,
+// Ctrl+Z / Ctrl+Y as ImGui key events). Runs after play, so the play pictures
+// and the player's landing are unchanged. Every check logs INFO when it holds
+// and ERROR when it does not.
+static void selfTestUndoRedo(u32 frame, u32 framePlay, u32 frameStart)
+{
+    static u32 historyBeforePlay = 0;
+    static u32 historyAtStart    = 0;
+    static u32 countAtStart      = 0;
+    static u32 boxA = NO_ENTITY;
+    static u32 boxB = NO_ENTITY;
+    static UndoSnapshot startState;
+    static UndoSnapshot endState;
+
+    const u32 MOVE_FRAMES    = 10;     // one gizmo drag, held this many frames
+    const f32 MOVE_PER_FRAME = 0.3f;
+    const u32 CHANGES_MADE   = 5;      // add, add, move, rename, delete
+
+    if (frame == framePlay - 1) historyBeforePlay = changesHistory()->historyCount;
+    if (frame < frameStart) return;
+    u32 step = frame - frameStart;
+    ImGuiIO &io = ImGui::GetIO();
+
+    if (step == 0) doStopGame();
+    if (step == 2)
+    {
+        u32 afterStop = changesHistory()->historyCount;
+        if (afterStop == historyBeforePlay)
+            INFO("selftest: undo history %u entries before play and after stop (play adds none)", afterStop);
+        else
+            ERROR("selftest: undo history %u entries before play but %u after stop", historyBeforePlay, afterStop);
+
+        showChangesPanel = true;
+        historyAtStart = afterStop;
+        countAtStart   = entityCount;
+        UndoScene live = changesLiveScene();
+        undoSnapshotTake(&startState, &live);
+    }
+    if (step == 3) boxA = addSceneEntity("Box", "Box", SCENE_COLLIDER_BOX);
+    if (step == 4) boxB = addSceneEntity("Box", "Box", SCENE_COLLIDER_BOX);
+    if (step == 5) g_changesSelfTestBusy = true;   // like holding the gizmo
+    if (step >= 5 && step < 5 + MOVE_FRAMES && boxA != NO_ENTITY) positions[boxA].x += MOVE_PER_FRAME;
+    if (step == 5 + MOVE_FRAMES) g_changesSelfTestBusy = false;
+    if ((step == 16 || step == 17) && boxA != NO_ENTITY)
+    {
+        // What the name box writes. The second time it is the same name: no entry.
+        c8 *name = &names[boxA * MAX_NAME_SIZE];
+        memset(name, 0, MAX_NAME_SIZE);
+        snprintf(name, MAX_NAME_SIZE, "Crate");
+    }
+    if (step == 18 && boxB != NO_ENTITY) deleteSceneEntity(boxB);
+    if (step == 19)
+    {
+        const UndoHistory *h = changesHistory();
+        if (h->historyCount == historyAtStart + CHANGES_MADE)
+            INFO("selftest: %u scene changes recorded as %u entries (a 10-frame drag is one entry, a same-name rename none)",
+                 CHANGES_MADE, CHANGES_MADE);
+        else
+            ERROR("selftest: expected %u new undo entries, got %u", CHANGES_MADE, h->historyCount - historyAtStart);
+        for (u32 i = historyAtStart; i < h->historyCount; i++)
+            INFO("selftest: undo entry %u: %s", i, h->history[i].label);
+        UndoScene live = changesLiveScene();
+        undoSnapshotTake(&endState, &live);
+    }
+    if (step >= 20 && step < 20 + CHANGES_MADE) changesUndo();
+    if (step == 25)
+    {
+        UndoScene live = changesLiveScene();
+        if (undoSceneEquals(&startState, &live) && entityCount == countAtStart)
+            INFO("selftest: after %u undos the scene equals the start state byte for byte", CHANGES_MADE);
+        else
+            ERROR("selftest: after %u undos the scene differs from the start state", CHANGES_MADE);
+    }
+    if (step >= 26 && step < 26 + CHANGES_MADE) changesRedo();
+    if (step == 31)
+    {
+        UndoScene live = changesLiveScene();
+        if (undoSceneEquals(&endState, &live))
+            INFO("selftest: after %u redos the scene equals the end state byte for byte", CHANGES_MADE);
+        else
+            ERROR("selftest: after %u redos the scene differs from the end state", CHANGES_MADE);
+    }
+    if (step == 32)
+    {
+        changesJump(-3);   // the Changes panel row "Add Box ...": back past delete, rename and move
+        if (entityCount == countAtStart + 2 && changesHistory()->redoCount == 3)
+            INFO("selftest: jump to an entry: %u entities, 3 to redo", entityCount);
+        else
+            ERROR("selftest: jump to an entry left %u entities and %u to redo", entityCount, changesHistory()->redoCount);
+        ImGui::SetWindowFocus("Changes");
+    }
+    if (step == 34) g_selfTestWindowShotName = "selftest_window_changes.bmp";
+    if (step == 35) { io.AddKeyEvent(ImGuiMod_Ctrl, true);  io.AddKeyEvent(ImGuiKey_Z, true); }
+    if (step == 36) { io.AddKeyEvent(ImGuiKey_Z, false);    io.AddKeyEvent(ImGuiMod_Ctrl, false); }
+    if (step == 37)
+    {
+        if (changesHistory()->historyCount == historyAtStart + 1)
+            INFO("selftest: Ctrl+Z undid one change");
+        else
+            ERROR("selftest: Ctrl+Z: history has %u new entries, expected 1", changesHistory()->historyCount - historyAtStart);
+    }
+    if (step == 38) { io.AddKeyEvent(ImGuiMod_Ctrl, true);  io.AddKeyEvent(ImGuiKey_Y, true); }
+    if (step == 39) { io.AddKeyEvent(ImGuiKey_Y, false);    io.AddKeyEvent(ImGuiMod_Ctrl, false); }
+    if (step == 40)
+    {
+        if (changesHistory()->historyCount == historyAtStart + 2)
+            INFO("selftest: Ctrl+Y redid one change");
+        else
+            ERROR("selftest: Ctrl+Y: history has %u new entries, expected 2", changesHistory()->historyCount - historyAtStart);
+        undoSnapshotFree(&startState);
+        undoSnapshotFree(&endState);
+    }
+}
+
 // Called once per frame. Does nothing unless the self-test is switched on.
 static void editorSelfTestTick(void)
 {
@@ -8598,7 +8726,8 @@ static void editorSelfTestTick(void)
     const u32 FRAME_PLAY           = 70;
     const u32 FRAME_PLAY_SHOT      = 245;  // about 3 seconds of play
     const u32 FRAME_PLAY_END       = 248;  // Inspector scrolled down to the archetype fields
-    const u32 FRAME_EXIT           = 252;
+    const u32 FRAME_UNDO_TEST      = 252;  // Stop, then undo / redo checks (selfTestUndoRedo)
+    const u32 FRAME_EXIT           = FRAME_UNDO_TEST + 42;
 
     if (frame == FRAME_BUILD_SCENE)
     {
@@ -8775,6 +8904,7 @@ static void editorSelfTestTick(void)
              sceneCam.pos.x, sceneCam.pos.y, sceneCam.pos.z,
              gameCam ? gameCam->pos.x : 0.0f, gameCam ? gameCam->pos.y : 0.0f, gameCam ? gameCam->pos.z : 0.0f);
     }
+    selfTestUndoRedo(frame, FRAME_PLAY, FRAME_UNDO_TEST);
     if (frame == FRAME_EXIT)
     {
         selfTestSaveLog(outDir);
@@ -8848,6 +8978,7 @@ void drawDockspaceAndPanels()
             ImGui::Separator();
             ImGui::EndMenu();
         }
+        changesDrawEditMenu();
         // Everything you can add, in one place.
         if (ImGui::BeginMenu("Create"))
         {
@@ -8899,6 +9030,8 @@ void drawDockspaceAndPanels()
                 showDebug = !showDebug;
             if (ImGui::MenuItem("Resource Manager", NULL, showResourceManager))
                 showResourceManager = !showResourceManager;
+            if (ImGui::MenuItem("Changes", NULL, showChangesPanel))
+                showChangesPanel = !showChangesPanel;
             ImGui::EndMenu();
         }
 
@@ -9015,6 +9148,7 @@ void drawDockspaceAndPanels()
     drawBuildLogWindow();
     drawConsoleWindow();
     drawResourceManagerWindow();
+    changesDrawPanel();
     checkForResourceChanges();
     focusGameTabIfAsked();    // after every panel: see focusGameTabIfAsked
 
@@ -9224,6 +9358,9 @@ void drawDockspaceAndPanels()
         if (ImGui::Button("Cancel")) { ImGui::CloseCurrentPopup(); }
         ImGui::EndPopup();
     }
+
+    // Last, so every edit made this frame (panels, modals, self-test) is seen.
+    changesFrameEnd();
 }
 
 void editorLog(LogLevel level, const c8 *msg)

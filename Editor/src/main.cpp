@@ -3,6 +3,7 @@
 #include "../deps/imgui/imgui_impl_sdl3.h"
 #include "../deps/imgui/imgui_internal.h"
 #include "editor.h"
+#include "changes.h"
 #include "entitypicker.h"
 #include "hub.h"
 #include "project_builder.h"
@@ -715,6 +716,9 @@ void init()
         }
     }
 
+    // .druidmeta: editor settings, last scene, changed-files list; starts the undo history.
+    changesProjectOpened();
+
     //set vsync off
     SDL_GL_SetSwapInterval(0);
 }
@@ -1076,6 +1080,8 @@ void render(f32 dt)
 
 void destroy()
 {
+    changesShutdown();   // saves .druidmeta/editor.settings
+
     if (hubProjectDir[0] != '\0')
     {
         c8 projTexMetaPath[MAX_PATH_LENGTH];
