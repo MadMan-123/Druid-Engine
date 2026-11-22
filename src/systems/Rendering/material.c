@@ -158,6 +158,7 @@ static u32 whiteTexture(void)
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, whitePixel);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gpuLabel(GL_TEXTURE, handle, "Default white texture");
     return handle;
 }
 
@@ -212,6 +213,7 @@ void updateMaterial(Material *material, const MaterialUniforms *uniforms)
     glActiveTexture(GL_TEXTURE3);
     glBindTexture(GL_TEXTURE_2D, material->roughnessTex);
     glUniform1i(uniforms->roughnessTex, 3);
+    for (u32 t = 0; t < 4; t++) profileCountTextureBind();   // the four binds above
 
     // Set scalar material properties
     glUniform1f(uniforms->metallic, material->metallic);

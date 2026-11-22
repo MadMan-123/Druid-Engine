@@ -1708,6 +1708,23 @@ extern "C"
     typedef struct { f32 a, b, c, d; } FrustumPlane;
     typedef struct { FrustumPlane p[6]; } Frustum;
 
+    // Pictures the lighting pass can draw instead of the lit frame. The numbers are sent to
+    // the lighting shader (u_debugView), so keep them in step with deferred_lighting.frag.
+    typedef enum DebugView
+    {
+        DEBUG_VIEW_LIT = 0,
+        DEBUG_VIEW_ALBEDO,
+        DEBUG_VIEW_NORMALS,
+        DEBUG_VIEW_DEPTH,            // distance from the camera, white = near
+        DEBUG_VIEW_ROUGH_METAL,      // red = roughness, green = metallic
+        DEBUG_VIEW_LIGHT_COUNT,      // heat map: lights that reach the pixel
+        DEBUG_VIEW_OVERDRAW,         // heat map: fragments drawn on the pixel by the geometry pass
+        DEBUG_VIEW_COUNT
+    } DebugView;
+
+    // Both heat maps run from 0 to this many (colour ramp below), and stay at the top colour above it.
+    #define DEBUG_HEAT_MAX 8
+
     typedef struct Renderer
     {
         // pointers (8-byte aligned)
@@ -1736,6 +1753,9 @@ extern "C"
         // lights SSBO
         u32 lightSSBO;
         u32 lightCount;
+
+        // Which picture the lighting pass draws (a DebugView value). Lit is the normal frame.
+        u32 debugView;
 
         // 1-byte fields
         b8  useDeferredRendering;
@@ -1847,6 +1867,13 @@ extern "C"
     DAPI void rendererBeginDeferredPass(Renderer *r);
     DAPI void rendererEndDeferredPass(Renderer *r);
     DAPI void rendererLightingPass(Renderer *r, u32 lightingShader);
+
+    // Debug views (see DebugView). The name is for menus and logs; the "from name" lookup
+    // accepts that name or the number, ignoring case, and returns false when it is neither.
+    DAPI const c8 *debugViewName(u32 view);
+    DAPI b8        debugViewFromName(const c8 *text, u32 *outView);
+    // Heat map colour for 0..1 (blue, cyan, green, yellow, red). The lighting shader has the same ramp.
+    DAPI Vec3      debugHeatColour(f32 t);
 
     // convenience: set which camera rendererBeginFrame uploads to the UBO
     DAPI void rendererSetActiveCamera(Renderer *r, u32 index);
@@ -2157,6 +2184,7 @@ extern "C"
         u32 height;
         GLenum internalFormat;
         b8 hasDepth;
+        c8 name[32];       // for GPU captures and the render target list; see framebufferSetName
 
     } Framebuffer;
 
@@ -2178,6 +2206,10 @@ extern "C"
     } GBuffer;
   
     DAPI GBuffer createGBuffer(u32 width, u32 height);
+    DAPI void    destroyGBuffer(GBuffer *gb);
+    // Names the framebuffer, its image and its depth buffer for GPU captures and the
+    // render target list. createFramebuffer names them "Framebuffer <id>" until this is called.
+    DAPI void    framebufferSetName(Framebuffer *fb, const c8 *name);
 
     typedef struct
     {
@@ -2557,6 +2589,20 @@ extern "C"
     #endif
     }
 
+    // GPU passes that get their own timer. One fixed list: the profiler panel, the debug
+    // groups in a RenderDoc capture and the per-pass counters all use these names.
+    typedef enum GpuPass
+    {
+        GPU_PASS_GEOMETRY = 0,   // G-buffer fill (or the forward draw when deferred is off)
+        GPU_PASS_LIGHTING,       // full-screen lighting + the depth blit after it
+        GPU_PASS_SKYBOX,
+        GPU_PASS_POST,           // post-processing / blit into the picture the UI shows
+        GPU_PASS_GIZMOS,
+        GPU_PASS_UI,             // Dear ImGui
+        GPU_PASS_OTHER,          // anything else that wants a name (picking, previews)
+        GPU_PASS_COUNT
+    } GpuPass;
+
     typedef struct
     {
         const c8 *name;
@@ -2613,6 +2659,17 @@ extern "C"
         u64          estL1Misses;             // estimated L1 misses (working set > L1)
         u64          estL2Misses;             // estimated L2 misses (working set > L2)
         u64          estL3Misses;             // estimated L3 misses → RAM accesses
+
+        // Per-pass GPU time (microseconds), from timestamp queries (see profileGpuPassBegin).
+        // Nested passes are timed exclusively, so the passes add up without double counting.
+        // Like gpuFrameTime_us this is read back one or two frames late.
+        f64          gpuPassTime_us[GPU_PASS_COUNT];
+        f64          gpuPassSum_us;           // all passes added up; the rest of gpuFrameTime_us is unattributed
+
+        // More draw counters (drawCalls and triangles above include these draws too)
+        u32          instancedDraws;          // glDraw*Instanced calls
+        u32          indirectDraws;           // glMultiDrawElementsIndirect calls
+        u32          indirectCommands;        // draw commands inside those calls
     } ProfileFrame;
 
     //=====================================================================================================================
@@ -2664,6 +2721,85 @@ extern "C"
     DAPI void               profileCountUniformUpload(void);
     DAPI void               profileCountFBOBind(void);
     DAPI void               profileCountBufferUpload(u64 bytes);
+    DAPI void               profileCountInstancedDraw(void);
+    DAPI void               profileCountIndirectDraw(u32 commands, u32 triangles);
+
+    // ---- GPU pass timers ----
+    //
+    // profileGpuPassBegin(GPU_PASS_LIGHTING); ...GL calls...; profileGpuPassEnd();
+    //
+    // Also opens/closes a debug group of the same name (see gpuPushGroup), so a RenderDoc
+    // capture shows the same passes. Passes may nest: the outer pass stops its clock while the
+    // inner one runs. Beginning the pass that is already innermost is allowed (it just counts
+    // up), so a function that is a pass by itself can be called from inside that pass.
+    // Call only between profileBeginFrame and profileEndFrame (outside, only the debug group
+    // is made). Every Begin needs an End.
+    DAPI void               profileGpuPassBegin(GpuPass pass);
+    DAPI void               profileGpuPassEnd(void);
+    DAPI const c8          *profileGpuPassName(GpuPass pass);
+
+    // ---- Render target list ----
+    //
+    // Every colour/depth image the engine renders into registers here (G-buffer, framebuffers).
+    // The size is width * height * bytes per pixel of the format: no mip levels, no driver
+    // padding or compression, so treat it as approximate.
+    typedef enum GpuTargetKind { GPU_TARGET_TEXTURE = 0, GPU_TARGET_RENDERBUFFER } GpuTargetKind;
+
+    typedef struct GpuRenderTarget
+    {
+        c8   name[48];
+        c8   format[16];      // "RGBA16F", or "0x1234" for a format the profiler does not know
+        u32  width;
+        u32  height;
+        u64  bytes;           // approximate
+    } GpuRenderTarget;
+
+    // Add a target, or update it when (kind, glName) is already registered.
+    DAPI void profileRenderTargetSet(GpuTargetKind kind, u32 glName, const c8 *name,
+                                     u32 width, u32 height, GLenum internalFormat);
+    DAPI void profileRenderTargetRemove(GpuTargetKind kind, u32 glName);
+    // Number of targets; *out points at an array of that many (valid until the next Set/Remove).
+    // Drops entries whose GL object no longer exists, so a target freed behind the engine's
+    // back does not stay in the list.
+    DAPI u32  profileRenderTargetList(const GpuRenderTarget **out);
+
+    //=====================================================================================================================
+    // GPU debug: object labels, debug groups and driver messages (KHR_debug, GL 4.3)
+    //
+    // Labels and groups make a RenderDoc / Nsight capture read as named passes and named
+    // resources. Driver messages (errors, performance warnings) go to the engine log.
+    // All of it quietly does nothing when the context has no KHR_debug.
+
+    typedef enum GpuDebugMode
+    {
+        GPU_DEBUG_MESSAGES_OFF = 0,   // no driver messages
+        GPU_DEBUG_MESSAGES_ON,        // default: errors, performance, portability... not notifications
+        GPU_DEBUG_MESSAGES_VERBOSE,   // ON plus the driver's notifications (very noisy on NVIDIA)
+        GPU_DEBUG_MESSAGES_SYNC       // ON, but called inside the offending GL call, so a debugger
+                                      // breakpoint in the callback shows who made it. Slower.
+    } GpuDebugMode;
+
+    // Called by initDisplay once glewInit has worked. Reads DRUID_GL_DEBUG = off|on|verbose|sync.
+    DAPI void gpuDebugInit(void);
+    DAPI b8   gpuDebugAvailable(void);
+    DAPI void gpuDebugSetMessages(GpuDebugMode mode);
+    DAPI GpuDebugMode gpuDebugGetMessages(void);
+    // Moves queued driver messages into the log. Call on the main thread; profileBeginFrame does.
+    DAPI void gpuDebugDrainMessages(void);
+
+    // identifier is GL_BUFFER, GL_SHADER, GL_PROGRAM, GL_VERTEX_ARRAY, GL_FRAMEBUFFER,
+    // GL_RENDERBUFFER or GL_TEXTURE. The object must exist (generated AND bound once, for buffers).
+    DAPI void gpuLabel(GLenum identifier, u32 name, const c8 *label);
+#if defined(__GNUC__)
+    #define GPU_PRINTF_CHECK __attribute__((format(printf, 3, 4)))   // MSVC has no such attribute
+#else
+    #define GPU_PRINTF_CHECK
+#endif
+    DAPI void gpuLabelf(GLenum identifier, u32 name, const c8 *fmt, ...) GPU_PRINTF_CHECK;
+    // Reads a label back (for tests). False when there is none or KHR_debug is missing.
+    DAPI b8   gpuGetLabel(GLenum identifier, u32 name, c8 *out, u32 outSize);
+    DAPI void gpuPushGroup(const c8 *name);
+    DAPI void gpuPopGroup(void);
 
     // memory tracking
     DAPI void               profileCountAlloc(u64 bytes);

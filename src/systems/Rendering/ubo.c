@@ -20,6 +20,7 @@ u32 createCoreShaderUBO()
     if (g_coreUBO != 0) return g_coreUBO;
     CoreShaderData data = {0};
     g_coreUBO = createUBO(sizeof(CoreShaderData), &data, GL_DYNAMIC_DRAW);
+    gpuLabel(GL_BUFFER, g_coreUBO, "Core UBO (camera, time)");
     // bind to base 0
     bindUBOBase(g_coreUBO, 0);
     return g_coreUBO;

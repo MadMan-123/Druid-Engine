@@ -52,6 +52,8 @@ void initDisplay(const c8* title, f32 width, f32 height)
     if (error != GLEW_OK)
         returnError("GLEW failed to initialise");
 
+    gpuDebugInit();   // labels, debug groups and driver messages, if the driver has KHR_debug
+
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_CULL_FACE);
     glClearColor(0.0f, 1.0f, 1.0f, 1.0f);

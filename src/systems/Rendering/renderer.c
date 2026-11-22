@@ -1,6 +1,7 @@
 #include "../../../include/druid.h"
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <omp.h>
 
 // Forward declarations for static helpers
@@ -8,6 +9,78 @@ static void frustumExtract(const Mat4 *vp, Frustum *out);
 static b8   frustumTestSphere(const Frustum *f, f32 cx, f32 cy, f32 cz, f32 r);
 
 Renderer *renderer = NULL;
+
+//=====================================================================================================================
+// Debug views
+
+static const c8 *const g_debugViewNames[DEBUG_VIEW_COUNT] =
+{
+    "Lit", "Albedo", "Normals", "Depth", "Roughness/Metallic", "Light count", "Overdraw"
+};
+
+const c8 *debugViewName(u32 view)
+{
+    if (view >= DEBUG_VIEW_COUNT) return "?";
+    return g_debugViewNames[view];
+}
+
+static b8 equalsIgnoreCase(const c8 *a, const c8 *b)
+{
+    while (*a && *b)
+    {
+        if (tolower((u8)*a) != tolower((u8)*b)) return false;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+// Accepts the number, or the whole name with case ignored ("light count", "Overdraw").
+b8 debugViewFromName(const c8 *text, u32 *outView)
+{
+    if (!text || !outView) return false;
+
+    // A plain number.
+    c8 *end = NULL;
+    long number = strtol(text, &end, 10);
+    if (end != text && *end == '\0')
+    {
+        if (number < 0 || number >= DEBUG_VIEW_COUNT) return false;
+        *outView = (u32)number;
+        return true;
+    }
+
+    for (u32 v = 0; v < DEBUG_VIEW_COUNT; v++)
+    {
+        if (equalsIgnoreCase(text, g_debugViewNames[v]))
+        {
+            *outView = v;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Blue, cyan, green, yellow, red. The same five stops as heatColour in deferred_lighting.frag.
+Vec3 debugHeatColour(f32 t)
+{
+    static const Vec3 stops[5] =
+    {
+        {0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 1.0f}, {0.0f, 1.0f, 0.0f}, {1.0f, 1.0f, 0.0f}, {1.0f, 0.0f, 0.0f}
+    };
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+
+    f32 scaled = t * 4.0f;
+    u32 low = (u32)scaled;
+    if (low > 3) low = 3;
+    f32 mixAmount = scaled - (f32)low;
+
+    Vec3 a = stops[low];
+    Vec3 b = stops[low + 1];
+    Vec3 out = { a.x + (b.x - a.x) * mixAmount, a.y + (b.y - a.y) * mixAmount, a.z + (b.z - a.z) * mixAmount };
+    return out;
+}
 
 Renderer *createRenderer(Display *display, f32 fov, f32 nearClip, f32 farClip,
                          u32 maxCameras, u32 maxIBuffers, u32 maxGBuffers)
@@ -46,6 +119,18 @@ Renderer *createRenderer(Display *display, f32 fov, f32 nearClip, f32 farClip,
 
     // core UBO shared by all shaders
     r->coreUBO = createCoreShaderUBO();
+
+    // A game with no editor can still pick a debug view: DRUID_DEBUG_VIEW=albedo (or 1).
+    r->debugView = DEBUG_VIEW_LIT;
+    const c8 *viewEnv = getenv("DRUID_DEBUG_VIEW");
+    if (viewEnv)
+    {
+        if (debugViewFromName(viewEnv, &r->debugView))
+            INFO("Debug view from DRUID_DEBUG_VIEW: %s", debugViewName(r->debugView));
+        else
+            WARN("DRUID_DEBUG_VIEW=\"%s\" is not a debug view (0-%d or a name such as albedo); using Lit",
+                 viewEnv, DEBUG_VIEW_COUNT - 1);
+    }
 
     r->time = 0.0f;
     r->defaultShader = 0;
@@ -206,11 +291,7 @@ void destroyRenderer(Renderer *r)
         if (bufferIsOccupied(&r->gBuffers, i))
         {
             GBuffer *gb = (GBuffer *)bufferGet(&r->gBuffers, i);
-            glDeleteFramebuffers(1, &gb->fbo);
-            glDeleteTextures(1, &gb->positionTex);
-            glDeleteTextures(1, &gb->normalTex);
-            glDeleteTextures(1, &gb->albedoSpecTex);
-            glDeleteTextures(1, &gb->depthTex);
+            destroyGBuffer(gb);
         }
     }
 
@@ -315,11 +396,7 @@ void rendererReleaseGBuffer(Renderer *r, u32 index)
     if (!r || !bufferIsOccupied(&r->gBuffers, index)) return;
 
     GBuffer *gb = (GBuffer *)bufferGet(&r->gBuffers, index);
-    glDeleteFramebuffers(1, &gb->fbo);
-    glDeleteTextures(1, &gb->positionTex);
-    glDeleteTextures(1, &gb->normalTex);
-    glDeleteTextures(1, &gb->albedoSpecTex);
-    glDeleteTextures(1, &gb->depthTex);
+    destroyGBuffer(gb);
 
     bufferRelease(&r->gBuffers, index);
 
@@ -362,6 +439,13 @@ DAPI void rendererDisableDeferred(Renderer *r)
     INFO("Deferred rendering disabled");
 }
 
+// True between rendererBeginDeferredPass and rendererEndDeferredPass when the Overdraw view
+// changed the GL state, so the End call knows to undo it.
+static b8 s_overdrawStateOn = false;
+// Begin calls that opened the Geometry GPU pass and are waiting for their End. End closes only
+// those: Begin returns early without a G-buffer, and End must not then pop someone else's pass.
+static u32 s_geometryPassOpen = 0;
+
 DAPI void rendererBeginDeferredPass(Renderer *r)
 {
     if (!r || r->activeGBuffer == (u32)-1) return;
@@ -369,18 +453,49 @@ DAPI void rendererBeginDeferredPass(Renderer *r)
     GBuffer *gb = (GBuffer *)bufferGet(&r->gBuffers, r->activeGBuffer);
     if (!gb) return;
 
+    profileGpuPassBegin(GPU_PASS_GEOMETRY);
+    s_geometryPassOpen++;
+
     glBindFramebuffer(GL_FRAMEBUFFER, gb->fbo);
 
     GLenum attachments[3] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2 };
     glDrawBuffers(3, attachments);
 
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glStencilMask(0xFF);          // the clear below must reach the stencil byte
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+
+    // Overdraw view: every fragment that is rasterised on a pixel adds one to that pixel's
+    // stencil byte, hidden behind something nearer or not (the stencil op for "depth test
+    // failed" counts too). Depth test and depth writes stay on, so the G-buffer depth the
+    // later passes use is still right. A stencil counter instead of additive blending because
+    // it needs no help from the fragment shader: the G-buffer shader, a project's own shader
+    // or a plugin's custom draw all count the same way. It counts rasterised fragments, so it
+    // is the cost with no early-Z help; a front-to-back draw order shades fewer than it shows.
+    // GL_INCR stops at 255, which is far above the colour ramp's top.
+    if (r->debugView == DEBUG_VIEW_OVERDRAW)
+    {
+        glEnable(GL_STENCIL_TEST);
+        glStencilFunc(GL_ALWAYS, 0, 0xFF);
+        glStencilOp(GL_KEEP, GL_INCR, GL_INCR);   // stencil fail, depth fail, depth pass
+        s_overdrawStateOn = true;
+    }
 }
 
 DAPI void rendererEndDeferredPass(Renderer *r)
 {
     if (!r) return;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    if (s_overdrawStateOn)
+    {
+        glDisable(GL_STENCIL_TEST);
+        s_overdrawStateOn = false;
+    }
+    if (s_geometryPassOpen > 0)
+    {
+        s_geometryPassOpen--;
+        profileGpuPassEnd();
+    }
 }
 
 DAPI void rendererLightingPass(Renderer *r, u32 lightingShader)
@@ -390,11 +505,14 @@ DAPI void rendererLightingPass(Renderer *r, u32 lightingShader)
     GBuffer *gb = (GBuffer *)bufferGet(&r->gBuffers, r->activeGBuffer);
     if (!gb) return;
 
+    profileGpuPassBegin(GPU_PASS_LIGHTING);
+
     glUseProgram(lightingShader);
+    profileCountShaderBind();
 
     // Cache uniform locations — only query GL when shader changes
     static u32 s_cachedLightShader = 0;
-    static i32 s_locGPos = -1, s_locGNorm = -1, s_locGAlbedo = -1, s_locEnvMap = -1;
+    static i32 s_locGPos = -1, s_locGNorm = -1, s_locGAlbedo = -1, s_locEnvMap = -1, s_locDebugView = -1;
     if (lightingShader != s_cachedLightShader)
     {
         s_cachedLightShader = lightingShader;
@@ -402,6 +520,21 @@ DAPI void rendererLightingPass(Renderer *r, u32 lightingShader)
         s_locGNorm   = glGetUniformLocation(lightingShader, "gNormal");
         s_locGAlbedo = glGetUniformLocation(lightingShader, "gAlbedoSpec");
         s_locEnvMap  = glGetUniformLocation(lightingShader, "envMap");
+        s_locDebugView = glGetUniformLocation(lightingShader, "u_debugView");
+    }
+
+    // Debug view. A lighting shader without u_debugView (an old copy in a project's res/engine)
+    // cannot show it: say so once instead of silently drawing the lit frame.
+    if (r->debugView != DEBUG_VIEW_LIT)
+    {
+        static b8 s_reportedNoDebugUniform = false;
+        if (s_locDebugView == -1 && !s_reportedNoDebugUniform)
+        {
+            WARN("rendererLightingPass: the lighting shader has no u_debugView; debug view %s is not shown. "
+                 "Update the project's res/engine/deferred_lighting.frag.", debugViewName(r->debugView));
+            s_reportedNoDebugUniform = true;
+        }
+        if (s_locDebugView != -1) glUniform1i(s_locDebugView, (GLint)r->debugView);
     }
 
     // Bind GBuffer textures to sequential texture units
@@ -424,6 +557,18 @@ DAPI void rendererLightingPass(Renderer *r, u32 lightingShader)
     else
         glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
     glUniform1i(s_locEnvMap, 3);
+    for (u32 t = 0; t < 4; t++) profileCountTextureBind();   // the four binds above
+
+    // Overdraw view: the stencil byte of the G-buffer depth texture is read as a texture
+    // (unit 4, fixed by layout(binding = 4) in the shader). Texture mode is restored below.
+    b8 readStencil = (r->debugView == DEBUG_VIEW_OVERDRAW);
+    if (readStencil)
+    {
+        glActiveTexture(GL_TEXTURE4);
+        glBindTexture(GL_TEXTURE_2D, gb->depthTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+        profileCountTextureBind();
+    }
 
     // Ensure light SSBO is bound for the lighting shader
     if (r->lightSSBO)
@@ -450,6 +595,8 @@ DAPI void rendererLightingPass(Renderer *r, u32 lightingShader)
         glBindVertexArray(quadVAO);
         glBindBuffer(GL_ARRAY_BUFFER, quadVBO);
         glBufferData(GL_ARRAY_BUFFER, sizeof(quadVertices), quadVertices, GL_STATIC_DRAW);
+        gpuLabel(GL_VERTEX_ARRAY, quadVAO, "Full-screen quad VAO");
+        gpuLabel(GL_BUFFER, quadVBO, "Full-screen quad VBO");
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(f32), (void *)0);
         glEnableVertexAttribArray(1);
@@ -460,6 +607,20 @@ DAPI void rendererLightingPass(Renderer *r, u32 lightingShader)
     glBindVertexArray(quadVAO);
     glDrawArrays(GL_TRIANGLES, 0, 6);
     glBindVertexArray(0);
+    g_drawCalls++;
+    g_triangles += 2;
+    g_vertices  += 6;
+
+    // Put the depth texture back to reading depth, and leave the lighting shader with the
+    // lit view: the editor's preview renderer uses the same program and does not set u_debugView.
+    if (readStencil)
+    {
+        glActiveTexture(GL_TEXTURE4);
+        glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_DEPTH_COMPONENT);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    if (r->debugView != DEBUG_VIEW_LIT && s_locDebugView != -1)
+        glUniform1i(s_locDebugView, DEBUG_VIEW_LIT);
 
     glEnable(GL_DEPTH_TEST);
 
@@ -480,6 +641,7 @@ DAPI void rendererLightingPass(Renderer *r, u32 lightingShader)
     }
 
     glActiveTexture(GL_TEXTURE0);
+    profileGpuPassEnd();
 }
 
 
@@ -542,6 +704,7 @@ static void drawMeshInstanced(Mesh *mesh, u32 instanceCount)
         else           glDrawArraysInstanced(GL_TRIANGLES, 0, (GLsizei)mesh->drawCount, (GLsizei)instanceCount);
     }
     g_drawCalls++;
+    profileCountInstancedDraw();
     g_triangles += (mesh->drawCount / 3) * instanceCount;
     g_vertices  += mesh->drawCount * instanceCount;
 }
@@ -899,7 +1062,7 @@ static void drawRenderablesOneByOne(u32 shader, i32 modelBaseLoc, MaterialUnifor
     s_lastBoundVAO = 0;     // drawMesh bound VAOs behind the cache's back
 }
 
-void rendererDrawRenderables(Renderer *r)
+static void drawRenderablesBody(Renderer *r)
 {
     if (!r || !resources)
     {
@@ -970,6 +1133,16 @@ void rendererDrawRenderables(Renderer *r)
                                  visibleSlots, visibleGroup, visibleCount);
     else
         drawRenderablesOneByOne(shader, modelBaseLoc, &unis, visibleSlots, visibleCount);
+}
+
+// The renderable draw is a pass by itself. Inside rendererBeginDeferredPass it is part of
+// that Geometry pass (a repeated Begin of the same pass only counts); in forward mode it is the
+// whole Geometry pass.
+void rendererDrawRenderables(Renderer *r)
+{
+    profileGpuPassBegin(GPU_PASS_GEOMETRY);
+    drawRenderablesBody(r);
+    profileGpuPassEnd();
 }
 
 void rendererSetActiveCamera(Renderer *r, u32 index)
@@ -1053,6 +1226,7 @@ void rendererUploadLights(Renderer *r, const GPULight *lights, u32 count)
         glGenBuffers(1, &r->lightSSBO);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, r->lightSSBO);
         glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(LightSSBOData), NULL, GL_DYNAMIC_DRAW);
+        gpuLabel(GL_BUFFER, r->lightSSBO, "Light SSBO");
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     }
 

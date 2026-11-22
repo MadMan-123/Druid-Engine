@@ -30,6 +30,7 @@ ModelSSBO *modelSSBOCreate(u32 capacity)
     glBufferStorage(GL_SHADER_STORAGE_BUFFER, byteSize, NULL, storageFlags);
 
     ssbo->data = (Mat4 *)glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, byteSize, mapFlags);
+    gpuLabel(GL_BUFFER, ssbo->buffer, "Model matrix SSBO");
 
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 

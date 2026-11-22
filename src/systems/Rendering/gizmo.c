@@ -92,6 +92,9 @@ void gizmoInit(void)
     glBindVertexArray(0);
 
     gizmo.shader = compileGizmoShader();
+    gpuLabel(GL_PROGRAM, gizmo.shader, "gizmo lines (built-in)");
+    gpuLabel(GL_VERTEX_ARRAY, gizmo.vao, "Gizmo VAO");
+    gpuLabel(GL_BUFFER, gizmo.vbo, "Gizmo vertices");
     gizmo.initialized = true;
 }
 
@@ -114,10 +117,12 @@ void gizmoEndFrame(Mat4 viewProj)
 {
     if (!gizmo.initialized || gizmo.count == 0) return;
 
+    profileGpuPassBegin(GPU_PASS_GIZMOS);
     glBindBuffer(GL_ARRAY_BUFFER, gizmo.vbo);
     glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(GizmoVertex) * gizmo.count, gizmo.vertices);
 
     glUseProgram(gizmo.shader);
+    profileCountShaderBind();
     i32 loc = glGetUniformLocation(gizmo.shader, "uViewProj");
     glUniformMatrix4fv(loc, 1, GL_FALSE, &viewProj.m[0][0]);
 
@@ -126,8 +131,11 @@ void gizmoEndFrame(Mat4 viewProj)
     glDrawArrays(GL_LINES, 0, gizmo.count);
     glBindVertexArray(0);
     glEnable(GL_DEPTH_TEST);
+    g_drawCalls++;
+    g_vertices += gizmo.count;
 
     gizmo.count = 0;
+    profileGpuPassEnd();
 }
 
 //=====================================================================================================================

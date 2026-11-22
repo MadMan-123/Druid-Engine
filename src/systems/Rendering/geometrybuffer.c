@@ -49,6 +49,10 @@ GeometryBuffer *geometryBufferCreate(u32 maxVertices, u32 maxIndices)
     glEnableVertexAttribArray(2);
     glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, (void *)(sizeof(Vec3) + sizeof(Vec2)));
 
+    gpuLabel(GL_VERTEX_ARRAY, gb->vao, "Geometry buffer VAO");
+    gpuLabel(GL_BUFFER, gb->vbo, "Geometry buffer vertices");
+    gpuLabel(GL_BUFFER, gb->ebo, "Geometry buffer indices");
+
     glBindVertexArray(0);
 
     INFO("GeometryBuffer created (verts=%u [%.1f MB], indices=%u [%.1f MB])",
