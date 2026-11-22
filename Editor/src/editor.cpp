@@ -1650,7 +1650,9 @@ static void drawSkybox()
     glDepthMask(GL_FALSE);
     glUseProgram(skyboxShader);
     glBindVertexArray(skyboxMesh->vao);
-    glBindTexture(GL_TEXTURE_CUBE_MAP, cubeMapTexture);
+    // Unit 0: the skybox sampler's default. A plain glBindTexture used whichever unit was
+    // active, which the engine no longer resets to 0 (the previews leave unit 3 active).
+    glBindTextureUnit(0, cubeMapTexture);
     glDrawArrays(GL_TRIANGLES, 0, 36);
     glBindVertexArray(0);
     glDepthMask(GL_TRUE);
@@ -7233,7 +7235,7 @@ static void drawResourceTab_Textures()
                     u32 nw = wi == 1 ? GL_CLAMP_TO_EDGE : wi == 2 ? GL_MIRRORED_REPEAT : GL_REPEAT;
                     resources->textureWrapModes[idx] = nw;
                     u32 gh = resources->textureHandles[idx];
-                    if (gh) { glBindTexture(GL_TEXTURE_2D, gh); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, nw); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, nw); glBindTexture(GL_TEXTURE_2D, 0); }
+                    if (gh) { glTextureParameteri(gh, GL_TEXTURE_WRAP_S, nw); glTextureParameteri(gh, GL_TEXTURE_WRAP_T, nw); }
                 }
             }
             if (resources->textureFilterModes)
@@ -7245,7 +7247,7 @@ static void drawResourceTab_Textures()
                     u32 nf = fi == 1 ? GL_NEAREST : GL_LINEAR;
                     resources->textureFilterModes[idx] = nf;
                     u32 gh = resources->textureHandles[idx];
-                    if (gh) { glBindTexture(GL_TEXTURE_2D, gh); glTexParameteri(GL_TEXTURE_2D, GL_MIN_FILTER, nf); glTexParameteri(GL_TEXTURE_2D, GL_MAG_FILTER, nf); glBindTexture(GL_TEXTURE_2D, 0); }
+                    if (gh) { glTextureParameteri(gh, GL_MIN_FILTER, nf); glTextureParameteri(gh, GL_MAG_FILTER, nf); }
                 }
             }
             ImGui::PopID();
@@ -7325,10 +7327,8 @@ static void drawResourceTab_Textures()
                 u32 glHandle = resources->textureHandles[idx];
                 if (glHandle != 0)
                 {
-                    glBindTexture(GL_TEXTURE_2D, glHandle);
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, newWrap);
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, newWrap);
-                    glBindTexture(GL_TEXTURE_2D, 0);
+                    glTextureParameteri(glHandle, GL_TEXTURE_WRAP_S, newWrap);
+                    glTextureParameteri(glHandle, GL_TEXTURE_WRAP_T, newWrap);
                 }
             }
             if (ImGui::IsItemHovered())
@@ -7355,10 +7355,8 @@ static void drawResourceTab_Textures()
                 u32 glHandle = resources->textureHandles[idx];
                 if (glHandle != 0)
                 {
-                    glBindTexture(GL_TEXTURE_2D, glHandle);
-                    glTexParameteri(GL_TEXTURE_2D, GL_MIN_FILTER, newFilter);
-                    glTexParameteri(GL_TEXTURE_2D, GL_MAG_FILTER, newFilter);
-                    glBindTexture(GL_TEXTURE_2D, 0);
+                    glTextureParameteri(glHandle, GL_MIN_FILTER, newFilter);
+                    glTextureParameteri(glHandle, GL_MAG_FILTER, newFilter);
                 }
             }
             if (ImGui::IsItemHovered())
@@ -8915,8 +8913,8 @@ static void selfTestLogGpuTimes(const c8 *tag)
 {
     const ProfileFrame *prof = profileGetCurrentFrame();
     if (!prof) return;
-    INFO("selftest: gpu [%s] frame %.3f ms, passes %.3f ms: geometry %.3f lighting %.3f skybox %.3f post %.3f gizmos %.3f ui %.3f other %.3f",
-         tag, prof->gpuFrameTime_us / 1000.0, prof->gpuPassSum_us / 1000.0,
+    INFO("selftest: gpu [%s] cpu frame %.3f ms, gpu frame %.3f ms, passes %.3f ms: geometry %.3f lighting %.3f skybox %.3f post %.3f gizmos %.3f ui %.3f other %.3f",
+         tag, prof->frameTime_us / 1000.0, prof->gpuFrameTime_us / 1000.0, prof->gpuPassSum_us / 1000.0,
          prof->gpuPassTime_us[GPU_PASS_GEOMETRY] / 1000.0, prof->gpuPassTime_us[GPU_PASS_LIGHTING] / 1000.0,
          prof->gpuPassTime_us[GPU_PASS_SKYBOX] / 1000.0, prof->gpuPassTime_us[GPU_PASS_POST] / 1000.0,
          prof->gpuPassTime_us[GPU_PASS_GIZMOS] / 1000.0, prof->gpuPassTime_us[GPU_PASS_UI] / 1000.0,
@@ -9017,6 +9015,80 @@ static void selfTestViewBlock(u32 frame, u32 blockStart, const c8 *modeTag, cons
     }
 }
 
+// Window resize at the end of the self-test, switched on by DRUID_EDITOR_SELFTEST_RESIZE=WIDTHxHEIGHT:
+// the window is made that size, then put back. Every panel framebuffer and the G-buffers are
+// recreated both times (immutable texture storage cannot be resized in place); the render target
+// list, the labels and a Viewport picture after each step show that the new objects are in use.
+static b8  g_selfTestResize  = false;
+static i32 g_selfTestResizeW = 0;
+static i32 g_selfTestResizeH = 0;
+static const u32 SELFTEST_RESIZE_SETTLE_FRAMES = 10;   // the docked panels follow the window a frame or two later
+static const u32 SELFTEST_RESIZE_BLOCK_FRAMES  = 2 * SELFTEST_RESIZE_SETTLE_FRAMES + 4;
+
+static void selfTestResizeBlock(u32 frame, u32 blockStart, const c8 *outDir)
+{
+    static i32 originalW = 0;
+    static i32 originalH = 0;
+    if (!g_selfTestResize || frame < blockStart) return;
+    u32 step = frame - blockStart;
+
+    SDL_Window *window = display ? display->sdlWindow : NULL;
+    if (!window)
+    {
+        if (step == 0) ERROR("selftest: no window to resize");
+        return;
+    }
+
+    const u32 STEP_SHRUNK   = SELFTEST_RESIZE_SETTLE_FRAMES;
+    const u32 STEP_RESTORE  = STEP_SHRUNK + 2;
+    const u32 STEP_RESTORED = STEP_RESTORE + SELFTEST_RESIZE_SETTLE_FRAMES;
+    if (step == 0)
+    {
+        // The Game panel draws (and so resizes its targets) only when it is in front and the
+        // scene has a camera. The self-test removed its camera earlier; put one back.
+        u32 camEntity = addSceneEntity("Camera", NULL, SCENE_COLLIDER_NONE);
+        if (camEntity != NO_ENTITY && sceneCameraFlags)
+        {
+            positions[camEntity] = {6.0f, 4.0f, 6.0f};
+            rotations[camEntity] = quatNormalize(quatMul(quatFromAxisAngle(v3Up, radians(45.0f)),
+                                                         quatFromAxisAngle(v3Right, radians(-25.0f))));
+            setSceneCameraEntity(camEntity);
+        }
+        else
+        {
+            ERROR("selftest: resize: could not add a scene camera, the Game panel will not resize");
+        }
+        ImGui::SetWindowFocus("Game");
+
+        SDL_GetWindowSize(window, &originalW, &originalH);
+        INFO("selftest: resize: render targets before");
+        selfTestLogRenderTargets();
+        if (!SDL_SetWindowSize(window, g_selfTestResizeW, g_selfTestResizeH))
+            ERROR("selftest: SDL_SetWindowSize(%d, %d) failed: %s", g_selfTestResizeW, g_selfTestResizeH, SDL_GetError());
+        INFO("selftest: resize: window %dx%d -> %dx%d", originalW, originalH, g_selfTestResizeW, g_selfTestResizeH);
+    }
+    if (step == STEP_SHRUNK || step == STEP_RESTORED)
+    {
+        const c8 *tag = (step == STEP_SHRUNK) ? "resized" : "restored";
+        INFO("selftest: resize: %s, Viewport %ux%u; render targets now", tag, viewportWidth, viewportHeight);
+        selfTestLogRenderTargets();
+        selfTestLogGpuLabels();
+        selfTestLogGpuTimes(tag);
+        c8 file[64];
+        snprintf(file, sizeof(file), "selftest_%s_viewport.bmp", tag);
+        selfTestSaveViewport(outDir, file);
+        snprintf(file, sizeof(file), "selftest_%s_game.bmp", tag);
+        selfTestSaveGameView(outDir, file);
+        g_selfTestWindowShotName = (step == STEP_SHRUNK) ? "selftest_window_resized.bmp" : "selftest_window_restored.bmp";
+    }
+    if (step == STEP_RESTORE)
+    {
+        if (!SDL_SetWindowSize(window, originalW, originalH))
+            ERROR("selftest: SDL_SetWindowSize(%d, %d) failed: %s", originalW, originalH, SDL_GetError());
+        INFO("selftest: resize: window back to %dx%d", originalW, originalH);
+    }
+}
+
 // Called once per frame. Does nothing unless the self-test is switched on.
 static void editorSelfTestTick(void)
 {
@@ -9034,6 +9106,15 @@ static void editorSelfTestTick(void)
         outDir  = getenv("DRUID_EDITOR_SELFTEST_OUT");
         if (!outDir) outDir = ".";
         g_selfTestOutDir = outDir;
+
+        const c8 *resizeText = getenv("DRUID_EDITOR_SELFTEST_RESIZE");
+        if (resizeText)
+        {
+            g_selfTestResize = (sscanf(resizeText, "%dx%d", &g_selfTestResizeW, &g_selfTestResizeH) == 2
+                                && g_selfTestResizeW > 0 && g_selfTestResizeH > 0);
+            if (!g_selfTestResize)
+                ERROR("selftest: DRUID_EDITOR_SELFTEST_RESIZE=\"%s\" is not WIDTHxHEIGHT; no resize step", resizeText);
+        }
     }
     if (!active) return;
     frame++;
@@ -9065,7 +9146,8 @@ static void editorSelfTestTick(void)
     // and finish before the undo test stops the game, so no two steps share a frame.
     const u32 FRAME_VIEWS_PLAY     = FRAME_PLAY_END + 4;
     const u32 FRAME_UNDO_TEST      = FRAME_VIEWS_PLAY + viewBlock;  // Stop, then undo / redo checks (selfTestUndoRedo)
-    const u32 FRAME_EXIT           = FRAME_UNDO_TEST + 42;
+    const u32 FRAME_RESIZE         = FRAME_UNDO_TEST + 42;  // optional (selfTestResizeBlock)
+    const u32 FRAME_EXIT           = FRAME_RESIZE + (g_selfTestResize ? SELFTEST_RESIZE_BLOCK_FRAMES : 0);
 
     if (frame == FRAME_BUILD_SCENE)
     {
@@ -9261,6 +9343,7 @@ static void editorSelfTestTick(void)
         selfTestLogRenderTargets();
     }
     selfTestUndoRedo(frame, FRAME_PLAY, FRAME_UNDO_TEST);
+    selfTestResizeBlock(frame, FRAME_RESIZE, outDir);
     if (frame == FRAME_EXIT)
     {
         selfTestSaveLog(outDir);

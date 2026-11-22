@@ -15,7 +15,7 @@ ModelSSBO *modelSSBOCreate(u32 capacity)
     // Use GL_MAP_FLUSH_EXPLICIT_BIT instead of GL_MAP_COHERENT_BIT.
     // Coherent mapping forces per-cacheline write-combining buffer drains on every
     // store, which stalls the CPU when writing 1M+ Mat4 transforms per frame.
-    // Explicit flush lets us batch all writes into a single glFlushMappedBufferRange
+    // Explicit flush lets us batch all writes into a single glFlushMappedNamedBufferRange
     // call, which is significantly faster for large sequential writes.
     const GLbitfield storageFlags = GL_MAP_WRITE_BIT
                                   | GL_MAP_PERSISTENT_BIT
@@ -25,18 +25,15 @@ ModelSSBO *modelSSBOCreate(u32 capacity)
                                   | GL_MAP_FLUSH_EXPLICIT_BIT;
     const GLsizeiptr byteSize = (GLsizeiptr)(capacity * sizeof(Mat4));
 
-    glGenBuffers(1, &ssbo->buffer);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo->buffer);
-    glBufferStorage(GL_SHADER_STORAGE_BUFFER, byteSize, NULL, storageFlags);
+    glCreateBuffers(1, &ssbo->buffer);
+    glNamedBufferStorage(ssbo->buffer, byteSize, NULL, storageFlags);
 
-    ssbo->data = (Mat4 *)glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, byteSize, mapFlags);
+    ssbo->data = (Mat4 *)glMapNamedBufferRange(ssbo->buffer, 0, byteSize, mapFlags);
     gpuLabel(GL_BUFFER, ssbo->buffer, "Model matrix SSBO");
-
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 
     if (!ssbo->data)
     {
-        ERROR("modelSSBOCreate: glMapBufferRange failed (capacity=%u)", capacity);
+        ERROR("modelSSBOCreate: glMapNamedBufferRange failed (capacity=%u)", capacity);
         glDeleteBuffers(1, &ssbo->buffer);
         dfree(ssbo, sizeof(ModelSSBO), MEM_TAG_RENDERER);
         return NULL;
@@ -50,9 +47,7 @@ void modelSSBODestroy(ModelSSBO *ssbo)
     if (!ssbo) return;
     if (ssbo->buffer)
     {
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo->buffer);
-        glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+        glUnmapNamedBuffer(ssbo->buffer);
         glDeleteBuffers(1, &ssbo->buffer);
     }
     dfree(ssbo, sizeof(ModelSSBO), MEM_TAG_RENDERER);
@@ -82,11 +77,9 @@ void modelSSBOEndFrame(ModelSSBO *ssbo)
 {
     if (!ssbo || !ssbo->buffer || ssbo->count == 0) return;
 
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo->buffer);
-    glFlushMappedBufferRange(GL_SHADER_STORAGE_BUFFER,
+    glFlushMappedNamedBufferRange(ssbo->buffer,
         0,
         (GLsizeiptr)(ssbo->count * sizeof(Mat4)));
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 }
 
 void modelSSBOBind(ModelSSBO *ssbo, u32 bindingPoint)

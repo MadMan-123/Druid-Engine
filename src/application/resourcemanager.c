@@ -769,12 +769,10 @@ DAPI void loadTextureMetadata(const c8 *filePath)
             u32 glHandle = resources->textureHandles[texIdx];
             if (glHandle != 0)
             {
-                glBindTexture(GL_TEXTURE_2D, glHandle);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapMode);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapMode);
-                glTexParameteri(GL_TEXTURE_2D, GL_MIN_FILTER, filterMode);
-                glTexParameteri(GL_TEXTURE_2D, GL_MAG_FILTER, filterMode);
-                glBindTexture(GL_TEXTURE_2D, 0);
+                glTextureParameteri(glHandle, GL_TEXTURE_WRAP_S, wrapMode);
+                glTextureParameteri(glHandle, GL_TEXTURE_WRAP_T, wrapMode);
+                glTextureParameteri(glHandle, GL_MIN_FILTER, filterMode);
+                glTextureParameteri(glHandle, GL_MAG_FILTER, filterMode);
             }
         }
         else
