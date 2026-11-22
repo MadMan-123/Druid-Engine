@@ -11031,6 +11031,7 @@ static void selfTestMaterialBlock(u32 frame, u32 blockStart, const c8 *outDir)
     static u32 boxA = NO_ENTITY;
     static u32 boxB = NO_ENTITY;
     static u32 sharedMaterial = (u32)-1;
+    static f32 sharedRoughnessAfterEdit = 0.0f;   // what the material-only edit below wrote
     static u32 copyMaterial   = (u32)-1;
     static u32 usedBefore     = 0;
     static u32 historyBefore  = 0;
@@ -11194,7 +11195,17 @@ static void selfTestMaterialBlock(u32 frame, u32 blockStart, const c8 *outDir)
     }
     // A material-only edit (no entity data changes): the scene must count as unsaved.
     if (step == MAT_STEP_EDIT_SHARED)
-        resources->materialBuffer[sharedMaterial].roughness = 0.65f;
+    {
+        // Move the value by a fixed step instead of writing a fixed number: a
+        // material that already had that number would make this edit a no-op,
+        // and the "unsaved" check below would fail for the wrong reason.
+        const f32 ROUGHNESS_STEP = 0.25f;
+        f32 *roughness = &resources->materialBuffer[sharedMaterial].roughness;
+        INFO("selftest: materials: shared material %u roughness was %.2f", sharedMaterial, *roughness);
+        if (*roughness > 0.5f) *roughness -= ROUGHNESS_STEP;
+        else                   *roughness += ROUGHNESS_STEP;
+        sharedRoughnessAfterEdit = *roughness;
+    }
     if (step == MAT_STEP_CHECK_DIRTY)
         selfTestCheck(changesHasUnsavedChanges(), "materials: a material-only edit makes the scene unsaved");
     if (step == MAT_STEP_SAVE2)
@@ -11233,7 +11244,7 @@ static void selfTestMaterialBlock(u32 frame, u32 blockStart, const c8 *outDir)
             selfTestCheck(entityMaterialIDs[boxB] == copyMaterial, "materials: reload: BoxB points at its copy");
             selfTestCheck(copy->colour.x > 0.99f && copy->colour.y < 0.11f && copy->colour.z < 0.11f && fabsf(copy->roughness - 0.2f) < 1e-4f,
                           "materials: reload: the copy still has the edited colour and roughness");
-            selfTestCheck(fabsf(resources->materialBuffer[sharedMaterial].roughness - 0.65f) < 1e-4f,
+            selfTestCheck(fabsf(resources->materialBuffer[sharedMaterial].roughness - sharedRoughnessAfterEdit) < 1e-4f,
                           "materials: reload: the shared material still has its edit");
             selfTestCheck(!changesHasUnsavedChanges(), "materials: a freshly loaded scene is clean");
         }
