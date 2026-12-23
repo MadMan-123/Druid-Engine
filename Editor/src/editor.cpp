@@ -7,6 +7,7 @@
 #include "project_builder.h"
 #include "archetype_header.h"
 #include "changes.h"
+#include "settings.h"
 #include "console.h"
 #include "../deps/imgui/imgui.h"
 #include "../deps/imgui/imgui_impl_opengl3.h"
@@ -161,10 +162,10 @@ static b8 showProfiler = true;    // the panel the user opens every session
 static b8 showDebug = false;      // rarely wanted; View > Debug turns it on
 static b8 showScenesPanel = true;
 b8 showSkyboxSettings = false;
-static b8 showCameraSettings = false;
+// The camera sliders moved into Settings > Viewport Camera (settings.cpp).
 b8 showColliders = true;
-static b8 showLightGizmos = true;
-static b8 showGizmosInPlayMode = false;
+b8 showLightGizmos = true;
+b8 showGizmosInPlayMode = false;
 
 // The Entities panel has a "Scene" tab and a "Runtime" tab. Setting the request
 // makes the panel switch to that tab on its next draw (Play and Stop use this).
@@ -173,9 +174,9 @@ static EntitiesTab g_entitiesTabRequest = ENTITIES_TAB_NONE;
 static void drawRuntimeEntitiesTab(void);
 
 // Editor camera clip/fov settings — adjusted via Camera Settings panel
-static f32 g_editorFov  = 70.0f;
-static f32 g_editorNear = 0.1f;
-static f32 g_editorFar  = 1000.0f;
+f32 g_editorFov  = 70.0f;
+f32 g_editorNear = 0.1f;
+f32 g_editorFar  = 1000.0f;
 
 // Skybox face paths (6 faces: right, left, top, bottom, front, back)
 static c8 g_skyboxFaces[6][512] = {
@@ -323,6 +324,8 @@ ManipulateTransformState manipulateState = MANIPULATE_POSITION;
 // During play mode, the editor auto-discovers ECS system entry points from
 // the game DLL and calls their update/render callbacks each frame.
 static ECSSystemPlugin g_ecsSystems[MAX_ARCHETYPE_SYSTEMS] = {0};
+// True once a system's ready function has run this play session. Cleared by populateEcsArchetypes.
+static b8 g_ecsReadyCalled[MAX_ARCHETYPE_SYSTEMS] = {0};
 static b8              g_ecsSystemLoaded[MAX_ARCHETYPE_SYSTEMS] = {0};
 static u32             g_ecsSystemCount = 0;
 
@@ -1176,6 +1179,7 @@ static void populateEcsArchetypes()
         free(g_ecsSceneMap[a]);
         g_ecsSceneMap[a] = nullptr;
         g_ecsArchEntityCount[a] = 0;
+        g_ecsReadyCalled[a] = false;
         memset(g_ecsFieldMap[a], -1, sizeof(g_ecsFieldMap[a]));
     }
 
@@ -2519,6 +2523,20 @@ static void drawGameWindow()
     f32 targetW = (avail.x > MIN_GAME_SIDE) ? avail.x : MIN_GAME_SIDE;
     f32 targetH = (avail.y > MIN_GAME_SIDE) ? avail.y : MIN_GAME_SIDE;
 
+    // Settings > Render: shrink one side so the picture has the built game's shape.
+    // The panel then shows what the player's window will show, with bars beside it.
+    f32 gameAspect = settingsGameTabAspect();   // 0 = fill the panel
+    if (gameAspect > 0.0f)
+    {
+        if (targetW / targetH > gameAspect) targetW = targetH * gameAspect;
+        else                                targetH = targetW / gameAspect;
+        if (targetW < MIN_GAME_SIDE) targetW = MIN_GAME_SIDE;
+        if (targetH < MIN_GAME_SIDE) targetH = MIN_GAME_SIDE;
+    }
+    ImVec2 pictureTopLeft = ImGui::GetCursorPos();
+    pictureTopLeft.x += (avail.x > targetW) ? (avail.x - targetW) * 0.5f : 0.0f;
+    pictureTopLeft.y += (avail.y > targetH) ? (avail.y - targetH) * 0.5f : 0.0f;
+
     Camera scratch;
     Camera *cam = gameViewCamera(&scratch, targetW / targetH);
     if (cam)
@@ -2560,6 +2578,7 @@ static void drawGameWindow()
         profileGpuPassEnd();
         shownTexture = display->texture;
     }
+    ImGui::SetCursorPos(pictureTopLeft);
     ImGui::Image((void *)(intptr_t)shownTexture, ImVec2(targetW, targetH), ImVec2(0, 1), ImVec2(1, 0));
     g_gameDrawnFrame = ImGui::GetFrameCount();
 
@@ -2591,14 +2610,6 @@ static void drawDebugWindow()
     default: break;
     }
     ImGui::Begin("Debug", &showDebug);
-
-    // VSync toggle
-    {
-        static bool vsyncOn = false;
-        if (ImGui::Checkbox("VSync", &vsyncOn))
-            setVSync(vsyncOn ? 1 : 0);
-    }
-    ImGui::Separator();
 
     ImGui::Text("FPS %lf", editor->fps);
     ImGui::Text("Entity Count: %d", entityCount);
@@ -9268,38 +9279,6 @@ void doStopGame()
     INFO("Game stopped");
 }
 
-static void drawCameraSettingsWindow()
-{
-    if (!showCameraSettings) return;
-
-    ImGui::SetNextWindowSize(ImVec2(320, 220), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Camera Settings", &showCameraSettings);
-
-    ImGui::SliderFloat("FOV",      &g_editorFov,  10.0f,  170.0f, "%.1f deg");
-    ImGui::SliderFloat("Near Clip",&g_editorNear,  0.001f, 10.0f,  "%.3f",  ImGuiSliderFlags_Logarithmic);
-    ImGui::SliderFloat("Far Clip", &g_editorFar,   10.0f,  100000.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Text("Movement");
-    ImGui::SliderFloat("Move Speed", &camMoveSpeed, CAM_SPEED_MIN, CAM_SPEED_MAX, "%.2f",
-                       ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
-    ImGui::TextDisabled("(Scroll the mouse wheel over the Viewport to adjust)");
-
-    ImGui::Spacing();
-    ImGui::TextDisabled("Current: FOV %.1f  Near %.4f  Far %.0f", g_editorFov, g_editorNear, g_editorFar);
-
-    if (ImGui::Button("Reset to defaults"))
-    {
-        g_editorFov  = 70.0f;
-        g_editorNear = 0.1f;
-        g_editorFar  = 1000.0f;
-        camMoveSpeed = CAM_SPEED_DEFAULT;
-    }
-
-    ImGui::End();
-}
-
 // A saved layout from before the Profiler became a default panel may never have
 // placed it. Dock it beside the Inspector, once per start, if it has no dock
 // node. A saved layout that already docked it is left alone.
@@ -12236,10 +12215,6 @@ void drawDockspaceAndPanels()
             {
                 showScenesPanel = !showScenesPanel;
             }
-            if (ImGui::MenuItem("Camera Settings", NULL, showCameraSettings))
-            {
-                showCameraSettings = !showCameraSettings;
-            }
             if (ImGui::MenuItem("Draw Colliders", NULL, showColliders))
             {
                 showColliders = !showColliders;
@@ -12355,6 +12330,8 @@ void drawDockspaceAndPanels()
             ImGui::EndMenu();
         }
 
+        settingsDrawMenu();
+
         // run/stop buttons
         ImGui::Separator();
         // Soft green for Play, soft red for Stop: clear, but not glaring.
@@ -12402,7 +12379,7 @@ void drawDockspaceAndPanels()
     drawInspectorWindow();
     drawProfilerWindow();
     drawSkyboxSettingsWindow();
-    drawCameraSettingsWindow();
+    settingsDrawWindow();
     consoleDraw();
     drawResourceManagerWindow();
     changesDrawPanel();
@@ -12426,6 +12403,14 @@ void drawDockspaceAndPanels()
         // Run ECS system update callbacks on per-system archetypes
         {
         PROFILE_SCOPE("ECS Update");
+        // Ready: once per system, before any system's first update. Same moment as
+        // runtimeUpdate in the standalone game: every archetype has its scene entities.
+        for (u32 a = 0; a < g_archRegistry.count && a < MAX_ARCHETYPE_SYSTEMS; a++)
+        {
+            if (!g_ecsSystemLoaded[a] || g_ecsReadyCalled[a]) continue;
+            g_ecsReadyCalled[a] = true;
+            if (g_ecsSystems[a].ready) g_ecsSystems[a].ready(&g_ecsArchetypes[a]);
+        }
         for (u32 a = 0; a < g_archRegistry.count && a < MAX_ARCHETYPE_SYSTEMS; a++)
         {
             if (!g_ecsSystemLoaded[a] || !g_ecsSystems[a].update) continue;

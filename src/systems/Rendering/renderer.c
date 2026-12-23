@@ -498,6 +498,42 @@ DAPI void rendererEndDeferredPass(Renderer *r)
     }
 }
 
+// Stand-in textures for the lighting pass, so no sampler is ever left on an empty unit.
+
+// 1x1 black cube map, used when the renderer has no environment map.
+static u32 defaultBlackCubeMap(void)
+{
+    static u32 handle = 0;
+    if (handle != 0) return handle;
+
+    const u8 blackPixel[4] = {0, 0, 0, 255};
+    glCreateTextures(GL_TEXTURE_CUBE_MAP, 1, &handle);
+    glTextureStorage2D(handle, 1, GL_RGBA8, 1, 1);
+    for (GLint face = 0; face < 6; face++)
+        glTextureSubImage3D(handle, 0, 0, 0, face, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, blackPixel);
+    glTextureParameteri(handle, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTextureParameteri(handle, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gpuLabel(GL_TEXTURE, handle, "Default black cube map");
+    return handle;
+}
+
+// 1x1 unsigned-integer texture holding 0, for the lighting shader's stencil sampler
+// (a usampler2D) whenever the overdraw view is not on.
+static u32 defaultStencilTexture(void)
+{
+    static u32 handle = 0;
+    if (handle != 0) return handle;
+
+    const u8 zero = 0;
+    glCreateTextures(GL_TEXTURE_2D, 1, &handle);
+    glTextureStorage2D(handle, 1, GL_R8UI, 1, 1);
+    glTextureSubImage2D(handle, 0, 0, 0, 1, 1, GL_RED_INTEGER, GL_UNSIGNED_BYTE, &zero);
+    glTextureParameteri(handle, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTextureParameteri(handle, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gpuLabel(GL_TEXTURE, handle, "Default stencil stand-in texture");
+    return handle;
+}
+
 DAPI void rendererLightingPass(Renderer *r, u32 lightingShader)
 {
     if (!r || r->activeGBuffer == (u32)-1 || lightingShader == 0) return;
@@ -547,20 +583,29 @@ DAPI void rendererLightingPass(Renderer *r, u32 lightingShader)
     glBindTextureUnit(2, gb->albedoSpecTex);
     glUniform1i(s_locGAlbedo, 2);
 
-    // Bind environment cubemap for IBL reflections (unit 3). 0 leaves the unit empty
-    // (all targets; this shader samples only the cube map there), which samples black.
-    glBindTextureUnit(3, r->envMapTex);
+    // Bind environment cubemap for IBL reflections (unit 3). With no environment map a
+    // black cube map is bound: it samples black like an empty unit did, without the
+    // driver's "texture object (0)" message on every frame.
+    u32 envMapTex = r->envMapTex;
+    if (envMapTex == 0) envMapTex = defaultBlackCubeMap();
+    glBindTextureUnit(3, envMapTex);
     glUniform1i(s_locEnvMap, 3);
     for (u32 t = 0; t < 4; t++) profileCountTextureBind();   // the four binds above
 
     // Overdraw view: the stencil byte of the G-buffer depth texture is read as a texture
     // (unit 4, fixed by layout(binding = 4) in the shader). Texture mode is restored below.
+    // Every other view does not read it, but the sampler is still in the shader, so the
+    // unit gets a 1x1 stand-in instead of nothing (same driver message otherwise).
     b8 readStencil = (r->debugView == DEBUG_VIEW_OVERDRAW);
     if (readStencil)
     {
         glTextureParameteri(gb->depthTex, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
         glBindTextureUnit(4, gb->depthTex);
         profileCountTextureBind();
+    }
+    else
+    {
+        glBindTextureUnit(4, defaultStencilTexture());
     }
 
     // Ensure light SSBO is bound for the lighting shader
@@ -610,7 +655,7 @@ DAPI void rendererLightingPass(Renderer *r, u32 lightingShader)
     if (readStencil)
     {
         glTextureParameteri(gb->depthTex, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_DEPTH_COMPONENT);
-        glBindTextureUnit(4, 0);
+        glBindTextureUnit(4, defaultStencilTexture());
     }
     if (r->debugView != DEBUG_VIEW_LIT && s_locDebugView != -1)
         glUniform1i(s_locDebugView, DEBUG_VIEW_LIT);

@@ -855,6 +855,14 @@ inline Vec3 eulerFromQuat(Vec4 q)
     return angles;
 }
 
+f32 quatYaw(Vec4 q)
+{
+    // Turn the +Z direction by q, then measure its angle on the ground plane.
+    // A turn of `angle` about Y sends +Z to (sin angle, 0, cos angle).
+    Vec3 turned = quatRotateVec3(q, (Vec3){0.0f, 0.0f, 1.0f});
+    return atan2f(turned.x, turned.z);
+}
+
 inline Vec4 quatSlerp(Vec4 q0, Vec4 q1, f32 t)
 {
     // Clamp t to [0, 1]

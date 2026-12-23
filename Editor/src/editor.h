@@ -120,6 +120,12 @@ extern u32 deferredLightingShader;
 extern b8 canMoveAxis;
 extern b8 showSkyboxSettings;
 extern b8 showColliders;
+extern b8 showLightGizmos;
+extern b8 showGizmosInPlayMode;
+// The Viewport camera's lens (Settings > Viewport Camera).
+extern f32 g_editorFov;    // degrees
+extern f32 g_editorNear;
+extern f32 g_editorFar;
 extern Vec3 manipulateAxis;
 
 extern c8 scenePathBuffer[512];

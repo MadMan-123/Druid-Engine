@@ -32,6 +32,9 @@ void getEngineRoot(c8 *out, u32 size);
 // write default project files into projectDir (src/, res/, CMakeLists.txt)
 b8 generateProjectFiles(const c8 *projectDir);
 
+// write only .clangd (the code-completion config) into projectDir
+b8 writeClangdConfig(const c8 *projectDir);
+
 // copy engine headers, libs, and DLLs into projectDir/deps/
 b8 copyEngineFiles(const c8 *projectDir);
 

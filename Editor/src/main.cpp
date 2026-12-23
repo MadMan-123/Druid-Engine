@@ -5,6 +5,7 @@
 #include "editor.h"
 #include "console.h"
 #include "changes.h"
+#include "settings.h"
 #include "entitypicker.h"
 #include "hub.h"
 #include "project_builder.h"
@@ -402,6 +403,10 @@ void migrateSceneArchetypeIfNeeded()
 
     // Restore live count
     sceneArchetype.arena[0].count = liveCount;
+    // createArchetype starts with no active chunks. Code that walks the chunks
+    // (sceneRemapModelIDs) then sees an empty scene and leaves every entity on its
+    // old model number, so a migrated scene drew the wrong models.
+    if (liveCount > 0) sceneArchetype.activeChunkCount = 1;
 
     // Free temp copies
     for (u32 i = 0; i < loadedFields; i++)
@@ -747,6 +752,9 @@ void init()
 
     //set vsync off
     SDL_GL_SetSwapInterval(0);
+
+    // After the line above: the user's saved choice (Settings > Viewport Camera) wins.
+    settingsProjectOpened();
 }
 
 Vec2 cacheMouse = {0, 0};
@@ -1117,6 +1125,7 @@ void render(f32 dt)
 void destroy()
 {
     editorSelfTestFinish();   // self-test only: keeps the log of a run that ended by quitting
+    settingsShutdown();  // hands its values to changes.cpp, so it goes first
     changesShutdown();   // saves .druidmeta/editor.settings
 
     if (hubProjectDir[0] != '\0')

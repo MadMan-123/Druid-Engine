@@ -162,6 +162,25 @@ static u32 whiteTexture(void)
     return handle;
 }
 
+// 1x1 black texture for a material with no normal, metallic or roughness map. The shaders
+// read a black sample there as "no texture, use the scalar". Binding 0 (no texture) samples
+// black as well, but the driver then reports "texture object (0) ... cannot be used for
+// texture mapping" on every draw, which floods the log and hides real messages.
+static u32 blackTexture(void)
+{
+    static u32 handle = 0;
+    if (handle != 0) return handle;
+
+    const u8 blackPixel[4] = {0, 0, 0, 255};
+    glCreateTextures(GL_TEXTURE_2D, 1, &handle);
+    glTextureStorage2D(handle, 1, GL_RGBA8, 1, 1);
+    glTextureSubImage2D(handle, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, blackPixel);
+    glTextureParameteri(handle, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTextureParameteri(handle, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gpuLabel(GL_TEXTURE, handle, "Default black texture");
+    return handle;
+}
+
 void updateMaterial(Material *material, const MaterialUniforms *uniforms)
 {
     // NULL means "this mesh has no material". Draw it plain white rather than
@@ -193,22 +212,28 @@ void updateMaterial(Material *material, const MaterialUniforms *uniforms)
 
     // A material with no albedo texture samples black, which hides the object
     // completely (colour is multiplied by the sample). Use white instead so an
-    // untextured material shows its colour. The other three slots are fine at 0:
+    // untextured material shows its colour. The other three slots get a black texture:
     // the shaders treat a black sample there as "no texture, use the scalar".
     u32 albedoTex = material->albedoTex;
     if (albedoTex == 0) albedoTex = whiteTexture();
 
-    // A handle of 0 unbinds the unit (every target on it), which samples black as before.
+    u32 normalTex    = material->normalTex;
+    u32 metallicTex  = material->metallicTex;
+    u32 roughnessTex = material->roughnessTex;
+    if (normalTex == 0)    normalTex    = blackTexture();
+    if (metallicTex == 0)  metallicTex  = blackTexture();
+    if (roughnessTex == 0) roughnessTex = blackTexture();
+
     glBindTextureUnit(0, albedoTex);
     glUniform1i(uniforms->albedoTex, 0);
 
-    glBindTextureUnit(1, material->normalTex);
+    glBindTextureUnit(1, normalTex);
     glUniform1i(uniforms->normalTex, 1);
 
-    glBindTextureUnit(2, material->metallicTex);
+    glBindTextureUnit(2, metallicTex);
     glUniform1i(uniforms->metallicTex, 2);
 
-    glBindTextureUnit(3, material->roughnessTex);
+    glBindTextureUnit(3, roughnessTex);
     glUniform1i(uniforms->roughnessTex, 3);
     for (u32 t = 0; t < 4; t++) profileCountTextureBind();   // the four binds above
 

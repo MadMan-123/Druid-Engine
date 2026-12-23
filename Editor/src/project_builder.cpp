@@ -439,6 +439,11 @@ static const c8 *TPL_CLANGD =
 
 // ============================================================================
 
+b8 writeClangdConfig(const c8 *projectDir)
+{
+    return writeTemplate(projectDir, ".clangd", TPL_CLANGD);
+}
+
 b8 generateProjectFiles(const c8 *projectDir)
 {
     if (!projectDir || projectDir[0] == '\0')

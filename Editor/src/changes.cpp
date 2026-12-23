@@ -324,6 +324,23 @@ static void applyLastSceneSetting(void)
     editorLoadSceneFile(fullPath);
 }
 
+// Set when changesSettingSet changed a value that is not on disk yet.
+static b8 g_extraSettingsChanged = false;
+
+const c8 *changesSettingGet(const c8 *key)
+{
+    if (!g_settingsUsable) return NULL;
+    return metaSettingsGet(&g_settings, key);
+}
+
+void changesSettingSet(const c8 *key, const c8 *value)
+{
+    if (!g_settingsUsable) return;
+    const c8 *saved = metaSettingsGet(&g_settings, key);
+    if (saved && strcmp(saved, value) == 0) return;
+    if (metaSettingsSet(&g_settings, key, value)) g_extraSettingsChanged = true;
+}
+
 // Writes the settings when they changed, at most once per interval unless forced.
 static void saveSettingsIfChanged(b8 force)
 {
@@ -332,7 +349,8 @@ static void saveSettingsIfChanged(b8 force)
     u64 now = SDL_GetTicks();
     if (!force && now - g_lastSettingsSaveMs < SETTINGS_SAVE_INTERVAL_MS) return;
 
-    b8 changed = false;
+    b8 changed = g_extraSettingsChanged;
+    g_extraSettingsChanged = false;
     c8 speedText[32];
     snprintf(speedText, sizeof(speedText), "%.3f", camMoveSpeed);
     const c8 *savedSpeed = metaSettingsGet(&g_settings, KEY_CAMERA_SPEED);

@@ -217,11 +217,53 @@ void initSystems(const Application* app)
 
 	profileCalibrate();
 
-	initDisplay(app->title, width, height);
+	// A built game starts in its project folder, where the editor's Settings menu keeps
+	// project.settings. The editor's own folder has no such file, so it is not affected.
+	// The window is made at the asked size from the start, so it never shows at one
+	// size and then jumps to another.
+	ProjectSettings projectSettings = projectSettingsRead(".");
+	const c8 *title = app->title;
+	if (projectSettings.found)
+	{
+		if (projectSettings.windowWidth > 0 && projectSettings.windowHeight > 0)
+		{
+			width  = (f32)projectSettings.windowWidth;
+			height = (f32)projectSettings.windowHeight;
+		}
+		if (projectSettings.windowTitle[0] != '\0')
+			title = projectSettings.windowTitle;
+	}
+
+	initDisplay(title, width, height);
 	if (!display)
 	{
 		ERROR("Display not created correctly");
 		exit(EXIT_FAILURE);
+	}
+
+	if (projectSettings.found)
+	{
+		if (projectSettings.fullscreen)
+		{
+			if (!SDL_SetWindowFullscreen(display->sdlWindow, true))
+				WARN("project.settings: could not go fullscreen: %s", SDL_GetError());
+			// Fullscreen takes the monitor's size. Ask what the window really got.
+			SDL_SyncWindow(display->sdlWindow);
+			i32 pixelWidth = 0, pixelHeight = 0;
+			if (SDL_GetWindowSizeInPixels(display->sdlWindow, &pixelWidth, &pixelHeight) &&
+			    pixelWidth > 0 && pixelHeight > 0)
+			{
+				display->screenWidth  = (f32)pixelWidth;
+				display->screenHeight = (f32)pixelHeight;
+				glViewport(0, 0, pixelWidth, pixelHeight);
+			}
+		}
+		setVSync(projectSettings.vsync ? 1 : 0);
+		INFO("project.settings: window %.0fx%.0f, %s, vsync %s, %s pipeline",
+		     display->screenWidth, display->screenHeight,
+		     projectSettings.fullscreen ? "fullscreen" : "windowed",
+		     projectSettings.vsync ? "on" : "off",
+		     projectSettings.forwardPipeline ? "forward" : "deferred");
 	}
 
 

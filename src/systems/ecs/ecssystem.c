@@ -583,11 +583,13 @@ b8 generateArchetypeFiles(const c8 *projectDir,
         fprintf(sf, "}\n\n");
     }
 
-    fprintf(sf, "// Optional render: define it, then use DRUID_SYSTEM_WITH_RENDER below instead.\n");
-    fprintf(sf, "/*\nvoid %sRender(Archetype *arch, Renderer *r) { (void)arch; (void)r; }\n*/\n\n", camelCaseName);
-    // Three hint lines for touch handling; the full story is in druid.h above DRUID_SYSTEM.
-    fprintf(sf, "// Optional start, runs once: static void %sStart(Archetype *arch) { archetypeOnTriggerEnter(arch, onTouched); }\n", camelCaseName);
-    fprintf(sf, "//   then use DRUID_SYSTEM_WITH_START below (DRUID_SYSTEM_WITH_START_AND_RENDER with a render too).\n");
+    // Hint lines for the optional functions; the full story is in druid.h above DRUID_SYSTEM.
+    fprintf(sf, "// Optional functions. Write the ones you need, then name them in DRUID_SYSTEM below,\n");
+    fprintf(sf, "// e.g. DRUID_SYSTEM(%s, %s, .start = %sStart, .ready = %sReady, .render = %sRender)\n",
+            archetypeName, camelCaseName, camelCaseName, camelCaseName, camelCaseName);
+    fprintf(sf, "//   start:  static void %sStart(Archetype *arch)   once, archetype still empty: archetypeOnTriggerEnter(arch, onTouched);\n", camelCaseName);
+    fprintf(sf, "//   ready:  static void %sReady(Archetype *arch)   once, the scene's entities are in: read them here\n", camelCaseName);
+    fprintf(sf, "//   render: void %sRender(Archetype *arch, Renderer *r)   every frame, for drawing of your own\n", camelCaseName);
     fprintf(sf, "// In a callback: %sChunk e = %sEntity(info->other); if (e.count == 0) return; ... entityDespawn(info->self);\n\n",
             archetypeName, camelCaseName);
 

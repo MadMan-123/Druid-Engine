@@ -308,6 +308,9 @@ extern "C"
     DAPI Vec4 quatConjugate(const Vec4 q);
     DAPI Vec4 quatFromEuler(const Vec3 axis);
     DAPI Vec3 eulerFromQuat(Vec4 quat);
+    // How far q turns about the up (Y) axis, in radians, from -PI to PI. Any tilt is ignored.
+    // The opposite of quatFromAxisAngle(v3Up, angle): quatYaw of that gives angle back.
+    DAPI f32  quatYaw(Vec4 q);
     DAPI Vec4 quatSlerp(Vec4 q0, Vec4 q1, f32 t);
 
     // Matrix methods
@@ -960,7 +963,7 @@ extern "C"
     DAPI void archetypeSetCollisionCallbacks(Archetype *arch, CollisionCallbacks cbs);
 
     // One callback at a time; the other three are left alone. Call them from nameStart
-    // (DRUID_SYSTEM_WITH_START), where the archetype exists and the callbacks live as long
+    // (DRUID_SYSTEM .start), where the archetype exists and the callbacks live as long
     // as it does. NULL clears that callback. A NULL arch is an ERROR.
     // The two Trigger ones also turn the trigger flag on (a trigger archetype's bodies
     // detect overlaps but are not pushed apart); passing NULL leaves the flag alone.
@@ -1016,6 +1019,9 @@ extern "C"
     typedef struct Renderer Renderer;  // forward declaration
     typedef void (*ECSSystemRenderFn)(Archetype *arch, Renderer *r);
     typedef void (*ECSSystemDestroyFn)(void);
+    // Called once, after the scene's entities are in every archetype and just before the
+    // first update. The first place a system can read its rows (and other archetypes' rows).
+    typedef void (*ECSSystemReadyFn)(Archetype *arch);
 
     typedef struct
     {
@@ -1023,47 +1029,83 @@ extern "C"
         ECSSystemUpdateFn   update;
         ECSSystemRenderFn   render;   // optional — NULL means no custom rendering
         ECSSystemDestroyFn  destroy;
+        // optional — NULL means nothing to do. Kept last: whoever calls GetECSSystemFn zeroes
+        // the struct first, so a game DLL built before this field existed leaves it NULL.
+        ECSSystemReadyFn    ready;
     } ECSSystemPlugin;
 
     // the DLL must export this
     typedef void (*GetECSSystemFn)(ECSSystemPlugin *out);
 
-    // DRUID_SYSTEM(Player, player)                        uses playerUpdate
-    // DRUID_SYSTEM_WITH_RENDER(Player, player)            also uses playerRender
-    // DRUID_SYSTEM_WITH_START(Player, player)             also calls playerStart(arch) once
-    // DRUID_SYSTEM_WITH_START_AND_RENDER(Player, player)  both
+    // DRUID_SYSTEM is the one macro every archetype system ends with.
     //
-    // Writes the plumbing every archetype system needs. Define playerUpdate (and
-    // playerRender, playerStart) before it; the generated header already declares
-    // playerUpdate. playerStart is `static void playerStart(Archetype *arch)`: the place to
-    // register collision callbacks once, e.g. archetypeOnTriggerEnter(arch, onTouched).
-    // To write your own Init, copy this expansion into your .c / .cpp and edit it:
+    //   DRUID_SYSTEM(Player, player)
+    //       playerUpdate only. It is always used; the generated header declares it.
+    //   DRUID_SYSTEM(Player, player, .ready = playerReady)
+    //   DRUID_SYSTEM(Player, player, .start = playerStart, .render = playerRender)
+    //       add the optional functions you wrote, by name. Leave out the ones you do not have.
+    //       In C++ keep them in this order: .start, .ready, .render.
+    //
+    // The optional functions, and when each runs (on every Play and every standalone start):
+    //   1. .start   void playerStart(Archetype *arch)   once. The archetype exists but is
+    //        EMPTY: the scene's entities are not in yet. Register things on the archetype
+    //        here, e.g. archetypeOnTriggerEnter(arch, onTouched). Do not spawn or read rows.
+    //   2. the scene's entities are copied into every archetype
+    //   3. .ready   void playerReady(Archetype *arch)   once, just before the first update.
+    //        Every archetype has its scene entities, so this is where to read them: remember
+    //        which way the player faces, find the nearest door, count the pickups.
+    //   4. playerUpdate(arch, dt) every frame
+    //      .render  void playerRender(Archetype *arch, Renderer *r)   every frame, for
+    //        drawing of your own. Models on a Render field are drawn without it.
+    //
+    // Every Play loads the game DLL again and runs all of this again, so nothing is stale.
+    // Define the functions above the macro; they can be static.
+    //
+    // No macro at all: this is what it writes. Copy it into your .c / .cpp and edit it.
     //
     //   static Archetype *s_arch = NULL;
-    //   void playerInit(Archetype *arch)  { s_arch = arch; playerStart(arch); }  // no playerStart for DRUID_SYSTEM
-    //   void playerDestroy(void)          { s_arch = NULL; }
+    //   void playerInit(Archetype *arch)    { s_arch = arch; playerStart(arch); }
+    //   void playerDestroy(void)            { s_arch = NULL; }
     //   Archetype *playerGetArchetype(void) { return s_arch; }
     //   void druidGetECSSystem_Player(ECSSystemPlugin *out)
     //   {
-    //       out->init    = playerInit;
+    //       out->init    = playerInit;      // s_arch is set here, before any Spawn
     //       out->update  = playerUpdate;
-    //       out->render  = NULL;          // playerRender for the *_WITH_RENDER macros
+    //       out->render  = NULL;            // or playerRender
     //       out->destroy = playerDestroy;
+    //       out->ready   = NULL;            // or playerReady
     //   }
-    //
-    // The runtime and the editor both call init with the archetype before the first
-    // update, once the archetype itself has been created, so s_arch is set before any Spawn
-    // and playerStart can change the archetype (callbacks, trigger flag) without anything
-    // wiping it. Init runs BEFORE the scene's entities are copied in: do not spawn or read
-    // rows in playerStart. Every Play loads the game DLL again and calls init again, so
-    // nothing registered there is stale.
-    // DRUID_SYSTEM_BODY is the shared part: use the four macros below it.
-    #define DRUID_SYSTEM_BODY(Name, name, renderFn, startCall)               static Archetype *s_arch = NULL;                                     void name##Init(Archetype *arch) { s_arch = arch; startCall }        void name##Destroy(void) { s_arch = NULL; }                          Archetype *name##GetArchetype(void) { return s_arch; }               void druidGetECSSystem_##Name(ECSSystemPlugin *out)                  {                                                                        out->init    = name##Init;                                           out->update  = name##Update;                                         out->render  = (renderFn);                                           out->destroy = name##Destroy;                                    }
 
-    #define DRUID_SYSTEM(Name, name)                       DRUID_SYSTEM_BODY(Name, name, NULL, )
-    #define DRUID_SYSTEM_WITH_RENDER(Name, name)           DRUID_SYSTEM_BODY(Name, name, name##Render, )
-    #define DRUID_SYSTEM_WITH_START(Name, name)            DRUID_SYSTEM_BODY(Name, name, NULL, name##Start(arch);)
-    #define DRUID_SYSTEM_WITH_START_AND_RENDER(Name, name) DRUID_SYSTEM_BODY(Name, name, name##Render, name##Start(arch);)
+    // The optional functions DRUID_SYSTEM takes by name. NULL means "I do not have one".
+    typedef struct
+    {
+        ECSSystemInitFn   start;
+        ECSSystemReadyFn  ready;
+        ECSSystemRenderFn render;
+    } DruidSystemHooks;
+
+    #define DRUID_SYSTEM(Name, name, ...)                                    \
+        static Archetype *s_arch = NULL;                                     \
+        /* Leaving a function out is the point, so it is not worth a warning. */ \
+        _Pragma("GCC diagnostic push")                                       \
+        _Pragma("GCC diagnostic ignored \"-Wmissing-field-initializers\"")   \
+        static const DruidSystemHooks s_hooks = { __VA_ARGS__ };             \
+        _Pragma("GCC diagnostic pop")                                        \
+        void name##Init(Archetype *arch)                                     \
+        {                                                                    \
+            s_arch = arch;                                                   \
+            if (s_hooks.start) s_hooks.start(arch);                          \
+        }                                                                    \
+        void name##Destroy(void) { s_arch = NULL; }                          \
+        Archetype *name##GetArchetype(void) { return s_arch; }               \
+        void druidGetECSSystem_##Name(ECSSystemPlugin *out)                  \
+        {                                                                    \
+            out->init    = name##Init;                                       \
+            out->update  = name##Update;                                     \
+            out->render  = s_hooks.render;                                   \
+            out->destroy = name##Destroy;                                    \
+            out->ready   = s_hooks.ready;                                    \
+        }
 
     //=====================================================================================================================
     // Chunk structs, as the generated archetype headers write them
@@ -3066,6 +3108,7 @@ extern "C"
         Archetype       arch;      // created and filled by runtimeAddSystem
         ECSSystemPlugin plugin;    // init/update/render/destroy from the game code
         u64             nameHash;  // archetypeHashFromName(layout->name), matches scene "archetypeHash"
+        b8              readyCalled; // plugin.ready has run (runtimeUpdate calls it before the first update)
     } RuntimeSystem;
 
     typedef struct
@@ -3111,6 +3154,24 @@ extern "C"
     } GameRuntime;
 
     DAPI extern GameRuntime *runtime;
+
+    // <project>/project.settings: what the built game must agree with the editor on.
+    // The editor's Settings menu writes it. A built game reads it twice at start:
+    // initSystems makes the window from it, runtimeCreate picks the pipeline.
+    typedef struct
+    {
+        i32 windowWidth;     // pixels; 0 = keep the size main.cpp asked for
+        i32 windowHeight;
+        b8  fullscreen;
+        b8  vsync;
+        b8  forwardPipeline; // false = deferred (the default)
+        b8  found;           // the file exists; without it nothing is changed
+        c8  windowTitle[128];// empty = keep the title main.cpp gave
+    } ProjectSettings;
+
+    // Reads projectDir/project.settings. A missing file gives found = false. A bad value
+    // is a WARN and keeps the default for that key.
+    DAPI ProjectSettings projectSettingsRead(const c8 *projectDir);
 
     DAPI RuntimeConfig  runtimeDefaultConfig(void);
     // Create the runtime. In standalone mode ("." projectDir): inits physics, loads scene

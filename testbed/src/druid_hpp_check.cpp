@@ -219,6 +219,17 @@ int main()
     // lerp: the two ends, and half way
     assert((v3Lerp(a, b, 0.0f) == a) && (v3Lerp(a, b, 1.0f) == b));
     assert((v3Lerp(Vec3{0, 0, 0}, Vec3{2, 4, 6}, 0.5f) == Vec3{1, 2, 3}));
+
+    // quatYaw gives back the angle quatFromAxisAngle(v3Up, angle) was made from,
+    // and ignores a tilt put on top of it.
+    const f32 yawAngles[] = {0.0f, 0.5f, -2.0f, 3.0f};
+    for (f32 yawAngle : yawAngles)
+    {
+        Vec4 turn = quatFromAxisAngle(v3Up, yawAngle);
+        Vec4 tilt = quatFromAxisAngle(v3Right, 0.4f);
+        assert(fabsf(quatYaw(turn) - yawAngle) < 0.0001f);
+        assert(fabsf(quatYaw(quatMul(turn, tilt)) - yawAngle) < 0.0001f);
+    }
     assert((v2Lerp(Vec2{0, 0}, Vec2{2, 4}, 0.5f) == Vec2{1, 2}));
     assert((v4Lerp(Vec4{0, 0, 0, 0}, Vec4{2, 4, 6, 8}, 0.5f) == Vec4{1, 2, 3, 4}));
     // matrix add, subtract and scale match the C functions

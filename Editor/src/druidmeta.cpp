@@ -29,7 +29,7 @@ static const c8 *TEMP_SUFFIX     = ".tmp";
 static const c8 *TRACKED_FOLDERS[]     = { "src", "res", "scenes", "prefabs" };
 static const MetaFileKind FOLDER_KINDS[] = { META_KIND_CODE, META_KIND_ASSET, META_KIND_SCENE, META_KIND_PREFAB };
 static const c8 *SKIPPED_FOLDERS[]     = { "build", "bin", "deps", "export", ".cache", ".git", META_DIR_NAME };
-static const c8 *ROOT_SETTINGS_FILES[] = { "CMakeLists.txt", ".clangd", "startup_scene.txt" };
+static const c8 *ROOT_SETTINGS_FILES[] = { "CMakeLists.txt", ".clangd", "startup_scene.txt", "project.settings" };
 static const c8 *SKIPPED_FILES[]       = { "__play_snapshot__.drsc" };
 static const c8 *SETTINGS_EXTENSIONS[] = { ".conf", ".meta" };
 

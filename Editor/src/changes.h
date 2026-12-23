@@ -60,6 +60,11 @@ void changesDrawPanel(void);
 // destroy(): saves the editor settings and frees the history.
 void changesShutdown(void);
 
+// One value in .druidmeta/editor.settings (per user, not shared with the game).
+// Get returns NULL when the key is not set. Set is saved with the other settings.
+const c8 *changesSettingGet(const c8 *key);
+void changesSettingSet(const c8 *key, const c8 *value);
+
 // The same actions as Ctrl+Z, Ctrl+Y and clicking an entry in the panel.
 // steps < 0 undoes that many changes, steps > 0 redoes. Return false if nothing was done.
 b8 changesUndo(void);

@@ -171,6 +171,88 @@ static void runtimeDrawScene_(const GameRuntime *rt)
     }
 }
 
+// ---- project.settings ----
+// The editor's Settings menu writes this file in the project root: "key = value" lines.
+// ProjectSettings and what reads it are described in druid.h. Unknown keys are skipped,
+// so an older engine can read a newer file.
+#define PROJECT_SETTINGS_FILE     "project.settings"
+#define PROJECT_WINDOW_SIDE_MIN   320      // pixels; smaller is a typing mistake
+#define PROJECT_WINDOW_SIDE_MAX   16384    // pixels; larger than any GPU target
+
+// Reads a whole number in [lo, hi]. A bad value is a WARN and leaves *out alone.
+static void projectSettingInt_(const c8 *key, const c8 *value, i32 lo, i32 hi, i32 *out)
+{
+    c8 *end = NULL;
+    long n = strtol(value, &end, 10);
+    if (end == value || *end != '\0' || n < lo || n > hi)
+    {
+        WARN("project.settings: %s = '%.40s' is not a whole number from %d to %d, ignored", key, value, lo, hi);
+        return;
+    }
+    *out = (i32)n;
+}
+
+DAPI ProjectSettings projectSettingsRead(const c8 *projectDir)
+{
+    ProjectSettings ps;
+    memset(&ps, 0, sizeof(ps));
+    ps.vsync = true;
+
+    c8 path[MAX_PATH_LENGTH];
+    snprintf(path, sizeof(path), "%s/%s", projectDir, PROJECT_SETTINGS_FILE);
+    FILE *f = fopen(path, "rb");
+    if (!f) return ps;
+    ps.found = true;
+
+    c8 line[512];
+    while (fgets(line, sizeof(line), f))
+    {
+        c8 *equals = strchr(line, '=');
+        if (line[0] == '#' || !equals) continue;
+
+        // Cut the line into a key and a value with the spaces around each removed.
+        *equals = '\0';
+        c8 *key = line;
+        while (*key == ' ' || *key == '\t') key++;
+        c8 *keyEnd = equals;
+        while (keyEnd > key && (keyEnd[-1] == ' ' || keyEnd[-1] == '\t')) keyEnd--;
+        *keyEnd = '\0';
+
+        c8 *value = equals + 1;
+        while (*value == ' ' || *value == '\t') value++;
+        c8 *valueEnd = value + strlen(value);
+        while (valueEnd > value && (valueEnd[-1] == ' ' || valueEnd[-1] == '\t' ||
+                                    valueEnd[-1] == '\r' || valueEnd[-1] == '\n')) valueEnd--;
+        *valueEnd = '\0';
+
+        i32 flag = -1;
+        if (strcmp(key, "window_width") == 0)
+            projectSettingInt_(key, value, PROJECT_WINDOW_SIDE_MIN, PROJECT_WINDOW_SIDE_MAX, &ps.windowWidth);
+        else if (strcmp(key, "window_height") == 0)
+            projectSettingInt_(key, value, PROJECT_WINDOW_SIDE_MIN, PROJECT_WINDOW_SIDE_MAX, &ps.windowHeight);
+        else if (strcmp(key, "fullscreen") == 0)
+        {
+            projectSettingInt_(key, value, 0, 1, &flag);
+            if (flag >= 0) ps.fullscreen = (b8)flag;
+        }
+        else if (strcmp(key, "vsync") == 0)
+        {
+            projectSettingInt_(key, value, 0, 1, &flag);
+            if (flag >= 0) ps.vsync = (b8)flag;
+        }
+        else if (strcmp(key, "pipeline") == 0)
+        {
+            if (strcmp(value, "forward") == 0)       ps.forwardPipeline = true;
+            else if (strcmp(value, "deferred") == 0) ps.forwardPipeline = false;
+            else WARN("project.settings: pipeline = '%.40s' is not 'deferred' or 'forward', ignored", value);
+        }
+        else if (strcmp(key, "window_title") == 0)
+            snprintf(ps.windowTitle, sizeof(ps.windowTitle), "%s", value);
+    }
+    fclose(f);
+    return ps;
+}
+
 DAPI GameRuntime *runtimeCreate(const c8 *projectDir, RuntimeConfig cfg)
 {
     if (runtime) return runtime;
@@ -189,8 +271,12 @@ DAPI GameRuntime *runtimeCreate(const c8 *projectDir, RuntimeConfig cfg)
         resRegisterBuiltinPrimitives(resources);
 
     // Renderer — created before the scene loads so sceneRuntimeInit can apply the scene camera.
+    ProjectSettings projectSettings;
+    memset(&projectSettings, 0, sizeof(projectSettings));
     if (runtime->standaloneMode)
     {
+        // The window itself was already made from this file (initSystems). Only the pipeline is left.
+        projectSettings = projectSettingsRead(projectDir);
         runtime->forwardShader = runtimeFindForwardShader_();
         if (!renderer && display)
         {
@@ -241,11 +327,16 @@ DAPI GameRuntime *runtimeCreate(const c8 *projectDir, RuntimeConfig cfg)
         if (renderer)
         {
             b8 haveDeferredShaders = runtime->gbufferShader != 0 && runtime->lightingShader != 0;
-            if (haveDeferredShaders && !renderer->useDeferredRendering)
+            if (haveDeferredShaders && !projectSettings.forwardPipeline && !renderer->useDeferredRendering)
                 rendererEnableDeferred(renderer, (u32)display->screenWidth, (u32)display->screenHeight);
             if (!haveDeferredShaders)
             {
                 ERROR("runtimeCreate: deferred rendering off, using the forward 'default' shader");
+                rendererDisableDeferred(renderer);
+            }
+            else if (projectSettings.forwardPipeline && renderer->useDeferredRendering)
+            {
+                // project.settings asks for forward. createRenderer turned deferred on.
                 rendererDisableDeferred(renderer);
             }
             // The lighting shader reads lightCount from this buffer. Upload an empty list so it
@@ -523,6 +614,17 @@ DAPI void runtimeUpdate(GameRuntime *rt, f32 dt)
     rt->scene = sceneRuntime;
 
     if (!rt->standaloneMode) return;
+
+    // Ready: once per system, before any system's first update. By now every
+    // runtimeAddSystem has filled its archetype from the scene, so a ready function can
+    // read its own rows and other archetypes' rows.
+    for (u32 s = 0; s < rt->systemCount; s++)
+    {
+        RuntimeSystem *sys = &rt->systems[s];
+        if (sys->readyCalled) continue;
+        sys->readyCalled = true;
+        if (sys->plugin.ready) sys->plugin.ready(&sys->arch);
+    }
 
     // Archetype systems (the editor runs its own in play mode)
     for (u32 s = 0; s < rt->systemCount; s++)
